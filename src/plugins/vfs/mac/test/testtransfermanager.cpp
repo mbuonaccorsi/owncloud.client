@@ -154,6 +154,103 @@ private:
     int _tick = 0;
 };
 
+/// A 200 whose body arrives in fixed-size chunks, one readyRead per event-loop turn (like a real socket).
+class ChunkedReply : public FakeReply
+{
+public:
+    ChunkedReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, const QByteArray &body, qint64 chunk,
+        const QList<std::pair<QByteArray, QByteArray>> &headers)
+        : FakeReply(parent)
+        , _body(body)
+        , _chunk(chunk)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setOperation(op);
+        open(QIODevice::ReadOnly);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setRawHeader("ETag", "\"chunked\"");
+        setRawHeader("Content-Length", QByteArray::number(body.size()));
+        for (const auto &[name, value] : headers) {
+            setRawHeader(name, value);
+        }
+        QMetaObject::invokeMethod(this, [this] { Q_EMIT metaDataChanged(); next(); }, Qt::QueuedConnection);
+    }
+
+    qint64 readData(char *buf, qint64 max) override
+    {
+        max = std::min<qint64>(max, _available);
+        memcpy(buf, _body.constData() + _read, max);
+        _read += max;
+        _available -= max;
+        return max;
+    }
+    qint64 bytesAvailable() const override { return _available + QIODevice::bytesAvailable(); }
+
+private:
+    void next()
+    {
+        if (_delivered < _body.size()) {
+            const qint64 n = std::min<qint64>(_chunk, _body.size() - _delivered);
+            _delivered += n;
+            _available += n;
+            Q_EMIT downloadProgress(_delivered, _body.size());
+            Q_EMIT readyRead();
+            QMetaObject::invokeMethod(this, [this] { next(); }, Qt::QueuedConnection);
+        } else {
+            checkedFinished();
+        }
+    }
+
+    QByteArray _body;
+    qint64 _chunk;
+    qint64 _delivered = 0;
+    qint64 _read = 0;
+    qint64 _available = 0;
+};
+
+/// A reply that stays open until release() is called, then delivers a small 200.
+class GatedReply : public FakeReply
+{
+public:
+    GatedReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent)
+        : FakeReply(parent)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setOperation(op);
+        open(QIODevice::ReadOnly);
+    }
+
+    void release()
+    {
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setRawHeader("ETag", "\"gated\"");
+        _body = "ok";
+        Q_EMIT metaDataChanged();
+        Q_EMIT downloadProgress(2, 2);
+        Q_EMIT readyRead();
+        checkedFinished();
+    }
+
+    void abort() override
+    {
+        setError(QNetworkReply::OperationCanceledError, QStringLiteral("aborted"));
+        checkedFinished();
+    }
+    qint64 readData(char *buf, qint64 max) override
+    {
+        max = std::min<qint64>(max, _body.size());
+        memcpy(buf, _body.constData(), max);
+        _body.remove(0, max);
+        return max;
+    }
+    qint64 bytesAvailable() const override { return _body.size() + QIODevice::bytesAvailable(); }
+
+private:
+    QByteArray _body;
+};
+
 QByteArray checksumOf(const QByteArray &data, CheckSums::Algorithm algorithm)
 {
     QBuffer buffer;
@@ -977,6 +1074,269 @@ private Q_SLOTS:
         // the deferred deletions of the jobs run without touching the manager
         QTest::qWait(50);
         QCOMPARE(calls, 1);
+    }
+
+    void testLargeChunkedDownloadChecksums_data()
+    {
+        QTest::addColumn<int>("algorithm");
+        QTest::newRow("ADLER32") << int(CheckSums::Algorithm::ADLER32);
+        QTest::newRow("SHA1") << int(CheckSums::Algorithm::SHA1);
+        QTest::newRow("MD5") << int(CheckSums::Algorithm::MD5);
+        QTest::newRow("SHA256") << int(CheckSums::Algorithm::SHA256);
+    }
+
+    // multi-MB body in odd-sized pieces: the incremental checksum must equal the one libsync computes over the written file
+    void testLargeChunkedDownloadChecksums()
+    {
+        QFETCH(int, algorithm);
+        const auto type = static_cast<CheckSums::Algorithm>(algorithm);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QByteArray body(5 * 1024 * 1024 + 123, Qt::Uninitialized);
+        quint32 state = 12345;
+        for (auto &c : body) {
+            state = state * 1664525u + 1013904223u;
+            c = static_cast<char>(state >> 24);
+        }
+        const QByteArray expected = CheckSums::toQString(type).toUtf8() + ":" + checksumOf(body, type);
+
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new ChunkedReply(op, request, fakeAm(account), body, 7919, {{"OC-Checksum", expected}});
+        });
+        Outcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("big"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 60000);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(outcome.size, body.size());
+        QCOMPARE(outcome.checksum, expected);
+        QCOMPARE(outcome.etag, QStringLiteral("chunked"));
+
+        QFile written(path);
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        QCOMPARE(written.size(), body.size());
+        QCOMPARE(ComputeChecksum::computeNow(&written, type), checksumOf(body, type));
+        written.seek(0);
+        QVERIFY(written.readAll() == body);
+    }
+
+    void testChecksumHeaderSpelling_data()
+    {
+        QTest::addColumn<QByteArray>("headerValue");
+
+        const QByteArray body = "checksum spelling";
+        const QByteArray sha1 = checksumOf(body, CheckSums::Algorithm::SHA1);
+        QTest::newRow("canonical") << "SHA1:" + sha1;
+        QTest::newRow("lowercase algorithm") << "sha1:" + sha1;
+        QTest::newRow("mixed case algorithm") << "Sha1:" + sha1;
+        QTest::newRow("uppercase hex") << "SHA1:" + sha1.toUpper();
+        QTest::newRow("lowercase algorithm, uppercase hex") << "sha1:" + sha1.toUpper();
+        QTest::newRow("unknown algorithm") << "FOO:" + sha1;
+        QTest::newRow("no colon") << sha1;
+    }
+
+    // Pins what the transfer manager does with unusual spellings and checks that it agrees with libsync's
+    // ValidateChecksumHeader (the verdict of the propagator) for each.
+    void testChecksumHeaderSpelling()
+    {
+        QFETCH(QByteArray, headerValue);
+        const QByteArray body = "checksum spelling";
+
+        // libsync's verdict, through the same findBestChecksum the propagator uses
+        const QByteArray best = findBestChecksum(headerValue);
+        bool libsyncAccepts = false;
+        if (!best.isEmpty()) {
+            ValidateChecksumHeader validator;
+            QSignalSpy validated(&validator, &ValidateChecksumHeader::validated);
+            QSignalSpy failed(&validator, &ValidateChecksumHeader::validationFailed);
+            auto buffer = std::make_unique<QBuffer>();
+            buffer->setData(body);
+            buffer->open(QIODevice::ReadOnly);
+            validator.start(std::move(buffer), best);
+            QTRY_VERIFY(validated.count() + failed.count() > 0);
+            libsyncAccepts = validated.count() == 1;
+        }
+
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new ScriptedReply(op, request, fakeAm(account), 200, body, {{"ETag", "\"e\""}, {"OC-Checksum", headerValue}});
+        });
+        Outcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY(outcome.fdClosedAtCompletion);
+
+        const bool accepted = !outcome.error;
+        const QByteArray spelling = QTest::currentDataTag();
+        // as-is: the algorithm name is case-insensitive; uppercase hex is a mismatch (a byte comparison, as in libsync);
+        // a header findBestChecksum can't read is ignored, so the body is accepted unvalidated, as the propagator does
+        const bool expectAccepted = spelling != "uppercase hex" && spelling != "lowercase algorithm, uppercase hex";
+        QCOMPARE(accepted, expectAccepted);
+        QCOMPARE(accepted, best.isEmpty() || libsyncAccepts);
+        if (accepted) {
+            QCOMPARE(outcome.checksum, best);
+            QCOMPARE(contents(path), body);
+        } else {
+            QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+            QCOMPARE(outcome.checksum, QByteArray());
+        }
+    }
+
+    // cap 2, ten transfers; cancels of queued and running ones and completions in mixed order:
+    // never more than two live requests, queued ones start strictly in FIFO order, every completion exactly once
+    void testConcurrencyCapWithMixedOrdering()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QList<QPointer<GatedReply>> replies;
+        QStringList started;
+        const auto live = [&] {
+            int n = 0;
+            for (const auto &reply : replies) {
+                if (reply && !reply->isFinished()) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new GatedReply(op, request, fakeAm(account));
+            replies.append(reply);
+            started.append(request.url().path().section(QLatin1Char('/'), -1));
+            return reply;
+        });
+
+        constexpr int count = 10;
+        std::array<Outcome, count> outcomes;
+        TransferManager manager;
+        manager.setMaxConcurrent(2);
+        for (int i = 0; i < count; ++i) {
+            const int fd = newDestination().first;
+            manager.download(account, account->davUrl(), QStringLiteral("f%1").arg(i), fd, {}, QStringLiteral("t%1").arg(i), recorder(outcomes[i], fd));
+        }
+        const auto check = [&](int running, int queued) {
+            QCOMPARE(manager.runningCount(), running);
+            QCOMPARE(manager.queuedCount(), queued);
+            QVERIFY(live() <= manager.maxConcurrent());
+        };
+        QTRY_COMPARE(started.size(), 2);
+        QCOMPARE(started, (QStringList{"f0", "f1"}));
+        check(2, 8);
+
+        // cancel a queued one (f3): nothing starts, it never will
+        manager.cancel(QStringLiteral("t3"));
+        QCOMPARE(outcomes[3].calls, 1);
+        QCOMPARE(outcomes[3].error.code, ErrorCode::Cancelled);
+        QVERIFY(outcomes[3].fdClosedAtCompletion);
+        check(2, 7);
+        QTest::qWait(20);
+        QCOMPARE(started.size(), 2);
+
+        // complete the second running one (f1): f2 takes its slot
+        replies[1]->release();
+        QTRY_COMPARE(outcomes[1].calls, 1);
+        QVERIFY2(!outcomes[1].error, qPrintable(outcomes[1].error.message));
+        QTRY_COMPARE(started.size(), 3);
+        QCOMPARE(started.last(), QStringLiteral("f2"));
+        check(2, 6);
+
+        // cancel a running one (f0): f4 (f3 is gone) takes the slot
+        manager.cancel(QStringLiteral("t0"));
+        QCOMPARE(outcomes[0].error.code, ErrorCode::Cancelled);
+        QTRY_COMPARE(started.size(), 4);
+        QCOMPARE(started.last(), QStringLiteral("f4"));
+        check(2, 5);
+
+        // cancel two queued ones (f5, f7) and complete f2: f6 starts
+        manager.cancel(QStringLiteral("t5"));
+        manager.cancel(QStringLiteral("t7"));
+        check(2, 3);
+        QCOMPARE(started.size(), 4);
+        replies[2]->release();
+        QTRY_COMPARE(outcomes[2].calls, 1);
+        QTRY_COMPARE(started.size(), 5);
+        QCOMPARE(started.last(), QStringLiteral("f6"));
+        check(2, 2);
+
+        // raising the cap starts the queued ones in order, lowering it afterwards starts nothing new
+        manager.setMaxConcurrent(3);
+        QTRY_COMPARE(started.size(), 6);
+        QCOMPARE(started.last(), QStringLiteral("f8"));
+        check(3, 1);
+        manager.setMaxConcurrent(1);
+        QTest::qWait(20);
+        QCOMPARE(started.size(), 6);
+        QCOMPARE(manager.runningCount(), 3);
+
+        // drain: release whatever runs until nothing is left; f9 starts only after a slot frees
+        for (int round = 0; round < 10 && (manager.runningCount() || manager.queuedCount()); ++round) {
+            for (const auto &reply : replies) {
+                if (reply && !reply->isFinished()) {
+                    reply->release();
+                    break;
+                }
+            }
+            QTest::qWait(20);
+            QVERIFY(live() <= 3);
+        }
+        QTRY_COMPARE(manager.runningCount() + manager.queuedCount(), 0);
+        QCOMPARE(started, (QStringList{"f0", "f1", "f2", "f4", "f6", "f8", "f9"}));
+        for (int i = 0; i < count; ++i) {
+            QCOMPARE(outcomes[i].calls, 1);
+            QVERIFY(outcomes[i].fdClosedAtCompletion);
+        }
+        for (int i : {0, 3, 5, 7}) {
+            QCOMPARE(outcomes[i].error.code, ErrorCode::Cancelled);
+        }
+        for (int i : {1, 2, 4, 6, 8, 9}) {
+            QVERIFY2(!outcomes[i].error, qPrintable(QStringLiteral("%1: %2").arg(i).arg(outcomes[i].error.message)));
+        }
+    }
+
+    void testFakeAmIfMatchSpellings()
+    {
+        FileInfo root;
+        root.insert(QStringLiteral("f"), 10_B, 'a');
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        auto am = fakeAm(account);
+        am->setHonourIfMatch(true);
+        // a successful PUT changes the etag: each case reads the current one
+        const auto currentEtag = [&] { return am->currentRemoteState().find(QStringLiteral("f"))->etag; };
+
+        const auto put = [&](const QByteArray &ifMatch) {
+            QNetworkRequest request(Utility::concatUrlPath(account->davUrl(), QStringLiteral("f")));
+            request.setRawHeader("If-Match", ifMatch);
+            auto reply = am->put(request, QByteArrayLiteral("bbbb"));
+            if (!QTest::qWaitFor([&] { return reply->isFinished(); }, 5s)) {
+                return -1;
+            }
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            reply->deleteLater();
+            return status;
+        };
+        // as-is: quotes are optional and surrounding blanks are ignored
+        QCOMPARE(put(currentEtag()), 200);
+        QCOMPARE(put('"' + currentEtag() + '"'), 200);
+        QCOMPARE(put("  \"" + currentEtag() + "\"  "), 200);
+        // a weak etag: Utility::normalizeEtag drops the W/ prefix, so the fake treats it as the strong one
+        QCOMPARE(put("W/\"" + currentEtag() + "\""), 200);
+        QCOMPARE(put("W/\"nope\""), 412);
+        QCOMPARE(put("\"nope\""), 412);
+        QCOMPARE(put(QByteArrayLiteral("nope")), 412);
+        // a prefix is not a match
+        QByteArray etag = currentEtag();
+        QCOMPARE(put('"' + etag.left(etag.size() - 1) + '"'), 412);
+        // a list of etags is not parsed: only the whole value is compared
+        etag = currentEtag();
+        QCOMPARE(put('"' + etag + "\", \"other\""), 412);
+        // a refused PUT leaves the etag alone
+        QCOMPARE(currentEtag(), etag);
     }
 
     void testFakeAmHonoursIfMatchWhenAsked()
