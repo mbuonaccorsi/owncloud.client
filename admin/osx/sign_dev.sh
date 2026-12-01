@@ -11,8 +11,13 @@
 #                       <Name>.appex in Contents/PlugIns
 #
 # Inside out, without --deep and without the hardened runtime: the extensions with their
-# own entitlements, then the loose code (the VFS plugins), then the app. Release signing
-# and notarisation are not done here.
+# own entitlements, then the loose code (the VFS plugins), then the File Provider probe
+# (Contents/MacOS/owncloud-fpprobe, when built) with the app's identifier and entitlements,
+# so the system takes it for the app, then the app. Release signing and notarisation are
+# not done here.
+#
+# Every build relinks the app and the probe and re-copies the extensions, which drops these
+# signatures: build the mac_sign_dev target again after every build.
 set -euo pipefail
 
 die() { echo "sign_dev.sh: $*" >&2; exit 1; }
@@ -25,6 +30,9 @@ entitlements_dir="$3"
 [ -f "$app/Contents/Info.plist" ] || die "not an app bundle: $app"
 [ -f "$entitlements_dir/app.entitlements" ] || die "missing $entitlements_dir/app.entitlements"
 main_executable="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+# test/fileprovider: the live gates' probe
+probe="$app/Contents/MacOS/owncloud-fpprobe"
 
 shopt -s nullglob
 
@@ -59,15 +67,23 @@ for appex in "$app"/Contents/PlugIns/*.appex; do
     sign "$appex" --entitlements "$entitlements_dir/$name.entitlements"
 done
 
-# 2. Loose code outside the extensions, except the main executable (signed with the app).
+# 2. Loose code outside the extensions, except the main executable (signed with the app) and
+#    the probe (step 3).
 while IFS= read -r -d '' file; do
     [ "$file" != "$main_executable" ] || continue
+    [ "$file" != "$probe" ] || continue
     if file -b "$file" | grep -q '^Mach-O'; then
         sign "$file"
     fi
 done < <(find "$app/Contents" -name '*.appex' -prune -o -type f -print0)
 
-# 3. The app.
+# 3. The probe, as the app: the extension's peer check requires the app's identifier, and the
+#    domain it adds should belong to the app (whether fileproviderd agrees is a live gate question).
+if [ -f "$probe" ]; then
+    sign "$probe" --identifier "$bundle_id" --entitlements "$entitlements_dir/app.entitlements"
+fi
+
+# 4. The app.
 sign "$app" --entitlements "$entitlements_dir/app.entitlements"
 
 # The peer team must be the team the identity actually signs with: the certificate's
