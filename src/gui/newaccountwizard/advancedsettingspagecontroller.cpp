@@ -318,5 +318,8 @@ void AdvancedSettingsPageController::syncTypeChanged(int id)
 
     _rootDirEdit->setEnabled(enableFolderEditors);
     _folderButton->setEnabled(enableFolderEditors);
+    // an error about a download location that isn't used is stale
+    if (usesFileProvider(id))
+        _errorField->setText({});
 }
 }

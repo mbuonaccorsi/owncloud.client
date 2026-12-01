@@ -77,6 +77,14 @@ configure_file(test_journal.db "${PROJECT_BINARY_DIR}/bin/test_journal.db" COPYO
 
 owncloud_add_test(JobQueue)
 
+# the wizard sources aren't exported from owncloudGui, so the test builds them itself
+owncloud_add_test(FileProviderOptIn ../src/gui/newaccountwizard/advancedsettingspagecontroller.cpp ../src/gui/newaccountwizard/newaccountmodel.cpp ../src/gui/newaccountwizard/newaccountenums.h)
+if(BUILD_FILE_PROVIDER)
+    # with the option the File Provider cases must run, not skip
+    add_dependencies(FileProviderOptInTest vfs_macfileprovider)
+    target_compile_definitions(FileProviderOptInTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
+endif()
+
 add_subdirectory(modeltests)
 
 if(WIN32)

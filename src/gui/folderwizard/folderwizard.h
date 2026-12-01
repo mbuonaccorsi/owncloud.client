@@ -47,16 +47,41 @@ public:
 
     explicit FolderWizard(Account *account, QWidget *parent);
 
-    /**
-     * Whether the new folder uses the macOS File Provider (mode is VfsPluginManager::preferredVfsModeForNewFolders()).
-     *
-     * Its files live in the File Provider domain: the wizard has no local path and no selective sync page for it. The user
-     * opts in when creating the account, so it is used when the account's folders already use it (as FolderMan does for new
-     * spaces), or when the theme forces virtual files.
-     */
-    static bool usesFileProvider(Vfs::Mode mode, bool themeForcesVfs, bool accountUsesFileProvider)
+    /// What the wizard asks for, decided when it is created
+    struct Setup
     {
-        return mode == Vfs::MacFileProvider && (themeForcesVfs || accountUsesFileProvider);
+        /// the new folder uses the macOS File Provider: its files live in the File Provider domain
+        bool useFileProvider = false;
+        bool showLocalPathPage = true;
+        bool showSelectiveSyncPage = true;
+        /// the vfs mode a folder with a local path can use
+        Vfs::Mode localVfsMode = Vfs::Off;
+    };
+
+    /**
+     * mode is VfsPluginManager::preferredVfsModeForNewFolders(), accountUsesFileProvider FolderMan::accountUsesFileProvider().
+     *
+     * An account's folders all use the File Provider or none does: the account decides, the theme only when the account
+     * is created. A File Provider folder has neither a local path nor selective sync.
+     */
+    static Setup setup(Vfs::Mode mode, bool themeForcesVfs, bool accountUsesFileProvider)
+    {
+        Setup setup;
+        setup.useFileProvider = mode == Vfs::MacFileProvider && accountUsesFileProvider;
+        setup.localVfsMode = mode == Vfs::MacFileProvider ? Vfs::Off : mode;
+        setup.showLocalPathPage = !setup.useFileProvider;
+        // When VFS is available, and it is forced on, Spaces are meant to be synced as a whole.
+        setup.showSelectiveSyncPage = !setup.useFileProvider && (setup.localVfsMode == Vfs::Off || !themeForcesVfs);
+        return setup;
+    }
+
+    /// The result for a File Provider folder: FolderMan gives it its (stub) local path, it has no selective sync
+    static FolderMan::SyncConnectionDescription fileProviderResult(FolderMan::SyncConnectionDescription description)
+    {
+        description.localPath.clear();
+        description.useVirtualFiles = true;
+        description.selectiveSyncBlackList.clear();
+        return description;
     }
 
     FolderMan::SyncConnectionDescription result();
