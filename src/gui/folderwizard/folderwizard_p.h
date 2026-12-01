@@ -58,6 +58,8 @@ private:
     FolderWizard *q_ptr;
 
     QPointer<Account> _account;
+    Vfs::Mode _vfsMode = Vfs::Off;
+    bool _useFileProvider = false;
     class SpacesPage *_spacesPage = nullptr;
     class FolderWizardLocalPath *_folderWizardSourcePage = nullptr;
     class FolderWizardSelectiveSync *_folderWizardSelectiveSyncPage = nullptr;

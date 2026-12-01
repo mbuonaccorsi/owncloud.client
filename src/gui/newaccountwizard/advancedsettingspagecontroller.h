@@ -13,6 +13,7 @@
  */
 #pragma once
 
+#include "common/vfs.h"
 #include "newaccountenums.h"
 #include "wizardpagevalidator.h"
 
@@ -38,6 +39,15 @@ class AdvancedSettingsPageController : public QObject, public WizardPageValidato
     Q_OBJECT
 
 public:
+    /// The sync types the page offers for the vfs mode of new folders, see VfsPluginManager::preferredVfsModeForNewFolders()
+    struct SyncOptions
+    {
+        bool vfsIsAvailable = false;
+        bool forceVfs = false;
+        NewAccount::SyncType defaultSyncType = NewAccount::SyncType::SYNC_ALL;
+    };
+    static SyncOptions syncOptions(Vfs::Mode mode, bool themeForcesVfs);
+
     explicit AdvancedSettingsPageController(QWizardPage *page, QObject *parent);
     bool validate() override;
     AdvancedSettingsResult defaultResult();
@@ -53,7 +63,10 @@ private:
     void onRootDirFieldEdited();
     void syncTypeChanged(int id);
     bool validateSyncRoot(const QString &rootPath);
+    // virtual files of the File Provider live in its domain, not below a download location
+    bool usesFileProvider(int syncType) const;
 
+    Vfs::Mode _vfsMode = Vfs::Off;
     NewAccount::SyncType _defaultSyncType = NewAccount::SyncType::NONE;
     QString _defaultSyncRoot;
     bool _vfsIsAvailable = false;

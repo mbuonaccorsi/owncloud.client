@@ -24,6 +24,7 @@
 #include "common/asserts.h"
 #include "common/vfs.h"
 #include "gui/application.h"
+#include "gui/folder.h"
 #include "theme.h"
 
 #include "gui/folderman.h"
@@ -80,18 +81,32 @@ QUuid FolderWizardPrivate::uuid() const
 FolderWizardPrivate::FolderWizardPrivate(FolderWizard *q, Account *account)
     : q_ptr(q)
     , _account(account)
-    , _folderWizardSourcePage(new FolderWizardLocalPath(this))
+    , _vfsMode(VfsPluginManager::instance().preferredVfsModeForNewFolders())
+    , _folderWizardSourcePage(nullptr)
     , _folderWizardSelectiveSyncPage(nullptr)
 {
+    const bool forceVfs = Theme::instance()->forceVirtualFilesOption();
     if (_account) {
+        const auto accountFolders = FolderMan::instance()->foldersForAccount(_account->uuid());
+        const bool accountUsesFileProvider = std::any_of(accountFolders.cbegin(), accountFolders.cend(),
+            [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; });
+        _useFileProvider = FolderWizard::usesFileProvider(_vfsMode, forceVfs, accountUsesFileProvider);
+
         _spacesPage = new SpacesPage(account->spacesManager(), q);
         q->setPage(FolderWizard::Page_Space, _spacesPage);
     }
 
+    // the File Provider presents the Space as a whole in its domain: choosing the Space is all there is to it
+    if (_useFileProvider) {
+        qCInfo(lcFolderWizard) << "The new folder uses the File Provider: no local path and no selective sync";
+        return;
+    }
+
+    _folderWizardSourcePage = new FolderWizardLocalPath(this);
     q->setPage(FolderWizard::Page_Source, _folderWizardSourcePage);
 
-    // When VFS is available (currently only with Windows' CFApi), and it is forced on, Spaces are meant to be synced as a whole.
-    const bool showPage = VfsPluginManager::instance().bestAvailableVfsMode() != Vfs::WindowsCfApi || !Theme::instance()->forceVirtualFilesOption();
+    // When VFS is available, and it is forced on, Spaces are meant to be synced as a whole.
+    const bool showPage = _vfsMode == Vfs::Off || !forceVfs;
     if (showPage) {
         _folderWizardSelectiveSyncPage = new FolderWizardSelectiveSync(_account, this);
         q->setPage(FolderWizard::Page_SelectiveSync, _folderWizardSelectiveSyncPage);
@@ -130,10 +145,12 @@ bool FolderWizardPrivate::useVirtualFiles() const
     // todo: see other todo's related to DC-219. Basically we should simply not allow user to pick a local path that is not supported
     // for vfs if vfs is generally available. "Use virtual files" should not rely on the folder path check at all, as we should
     // block use of unsupported paths from the start (generally via account wizard and folder wizard gui's)
-    const auto mode = VfsPluginManager::instance().bestAvailableVfsMode();
-    const bool useVirtualFiles = (Theme::instance()->forceVirtualFilesOption() && mode == Vfs::WindowsCfApi) || (_folderWizardSelectiveSyncPage && _folderWizardSelectiveSyncPage->useVirtualFiles());
+    // the File Provider has no local path to check
+    if (_useFileProvider)
+        return true;
+    const bool useVirtualFiles = (Theme::instance()->forceVirtualFilesOption() && _vfsMode != Vfs::Off) || (_folderWizardSelectiveSyncPage && _folderWizardSelectiveSyncPage->useVirtualFiles());
     if (useVirtualFiles) {
-        QString vfsSupported = Vfs::pathSupportDetail(initialLocalPath(), mode);
+        QString vfsSupported = Vfs::pathSupportDetail(initialLocalPath(), _vfsMode);
         if (!vfsSupported.isEmpty()) {
             auto msg = new QMessageBox(QMessageBox::Warning, FolderWizard::tr("Virtual files are not available for the selected folder"), vfsSupported,
                 QMessageBox::Ok, ocApp()->mainWindow());
@@ -166,6 +183,22 @@ void FolderWizard::sendResult()
 FolderMan::SyncConnectionDescription FolderWizard::result()
 {
     Q_D(FolderWizard);
+    // the files live in the File Provider domain: FolderMan gives the folder its (stub) local path, there is no selective sync
+    if (d->_useFileProvider) {
+        // clang-format off
+        return {
+            d->davUrl(),
+            d->spaceId(),
+            QString(),
+            d->remotePath(),
+            d->displayName(),
+            d->useVirtualFiles(),
+            d->priority(),
+            QSet<QString>{}
+        };
+        // clang-format on
+    }
+
     // DC-219 todo:
     // check this local path to see if it supports vfs if vfs is in play - this check should happen before the wizard is completed,
     //     eg validate whatever page has the user choice of local path

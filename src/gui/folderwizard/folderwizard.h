@@ -17,6 +17,7 @@
 #include <QUrl>
 #include <QWizard>
 
+#include "common/vfs.h"
 #include "gui/folderman.h"
 
 class QCheckBox;
@@ -45,6 +46,18 @@ public:
     Q_ENUM(PageType)
 
     explicit FolderWizard(Account *account, QWidget *parent);
+
+    /**
+     * Whether the new folder uses the macOS File Provider (mode is VfsPluginManager::preferredVfsModeForNewFolders()).
+     *
+     * Its files live in the File Provider domain: the wizard has no local path and no selective sync page for it. The user
+     * opts in when creating the account, so it is used when the account's folders already use it (as FolderMan does for new
+     * spaces), or when the theme forces virtual files.
+     */
+    static bool usesFileProvider(Vfs::Mode mode, bool themeForcesVfs, bool accountUsesFileProvider)
+    {
+        return mode == Vfs::MacFileProvider && (themeForcesVfs || accountUsesFileProvider);
+    }
 
     FolderMan::SyncConnectionDescription result();
     Q_DECLARE_PRIVATE(FolderWizard)
