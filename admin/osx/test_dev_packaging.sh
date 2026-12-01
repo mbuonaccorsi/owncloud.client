@@ -16,9 +16,9 @@
 #               settings: Info.plist, entitlements, peer team: a minute or two
 #   build       the real bundle in $OC_TEST_BUILD_DIR after the mac_sign_dev target (ad hoc only):
 #               signed entitlements of the extension, the app, Finder Sync and the probe
-#   toggle      BUILD_FILE_PROVIDER ON -> OFF in $OC_TEST_BUILD_DIR: leftovers are removed, and
-#               kept when "mac" is requested explicitly. REWRITES that build dir's configuration
-#               (restored to ON at the end) and rebuilds: slow
+#   toggle      BUILD_FILE_PROVIDER ON -> OFF, and BUILD_TESTING off, in $OC_TEST_BUILD_DIR:
+#               leftovers are removed, and kept when "mac" is requested explicitly. REWRITES that
+#               build dir's configuration (restored to ON at the end) and rebuilds: slow
 #   all         every stage
 #
 # Env:
@@ -431,6 +431,7 @@ test_live_gate_l0() {
     ditto "$d/build/App.app" "$apps/App.app"; app="$apps/App.app"
 
     l0; assert_rc_refused "no arguments are refused" "usage"
+    assert_eq "a usage error exits 100 (never a number of failed steps)" "100" "$RC"
     l0 --dry-run; assert_rc_refused "--dry-run alone is refused" "usage"
     l0 --dry-run "$app" "$app"; assert_rc_refused "two bundles are refused" "usage"
     l0 --bogus "$app"; assert_rc_refused "an unknown option is refused" "unknown option"
@@ -439,6 +440,7 @@ test_live_gate_l0() {
     # the guard
     mkbundle "$d/stock" Stock com.owncloud.desktopclient plain
     l0_in "$d/stock" --dry-run "$d/stock/Stock.app"; assert_rc_refused "the stock bundle id is refused, wherever it is" "stock bundle id com.owncloud.desktopclient"
+    assert_eq "a guard refusal exits 100" "100" "$RC"
     l0 --dry-run "$app"; assert_rc_refused "a bundle outside /Applications is refused" "is not under /Applications"
     l0_in "$apps" --dry-run "$d/build/App.app"; assert_rc_refused "a bundle outside the stand-in is refused" "is not under $apps"
     ln -s "$apps" "$d/link"
@@ -780,7 +782,16 @@ test_toggle() {
         assert_absent "OFF + explicit mac: still no extension" "$app/Contents/PlugIns/FileProviderExt.appex"
     fi
 
-    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=ON "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win"
+    # BUILD_TESTING off (test/ isn't processed): the probe goes, the extension stays
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=ON "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win" -DBUILD_TESTING=OFF
+    if [ $? -ne 0 ]; then fail "toggle: ON without BUILD_TESTING build" "$(tail -15 "$work/build.out")"; else
+        pass
+        assert_absent "ON without BUILD_TESTING: the probe is removed from the bundle" "$app/Contents/MacOS/$PROBE"
+        assert_exists "ON without BUILD_TESTING: the extension stays" "$app/Contents/PlugIns/FileProviderExt.appex"
+        run codesign --verify --strict --deep "$app"; assert_rc_ok "ON without BUILD_TESTING: the signed app verifies"
+    fi
+
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=ON "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win" -DBUILD_TESTING=ON
     if [ $? -eq 0 ]; then pass; assert_exists "restored: the extension is back" "$app/Contents/PlugIns/FileProviderExt.appex"
         assert_exists "restored: the probe is back" "$app/Contents/MacOS/$PROBE"
     else fail "toggle: restoring ON" "$(tail -15 "$work/build.out")"; fi

@@ -29,15 +29,26 @@
 #      system must ask the extension), CONNECTED again without restarting the probe
 #   9  stop the probe, owncloud-fpprobe --remove: the CloudStorage dir is gone
 # Whatever fails, the probe is stopped and the domain removed at the end (also on Ctrl-C).
+# --remove is tried up to 3 times (10 s, then 20 s apart) while it answers DOMAIN_NOT_FOUND or
+# fails: an addDomain whose probe was stopped may still register the domain. The report states
+# the outcome: removed, absent (not found, and no add can be pending), or CLEANUP FAILED with
+# what to check by hand.
 # Then the File Provider log of the run, the TCC log and the dial routes go into the report.
+#
+# Duration: a passing run takes a few minutes. The worst case, every step running into its
+# timeout, three removal tries and a slow log capture, is about 23 minutes.
 #
 # The script runs only the probe and ls/cat: it never starts the app and never runs pluginkit.
 # Run it from a normal Terminal session (not a sandboxed one): it needs ~/Library/CloudStorage,
-# the File Provider daemon and the unified log. A permission dialog may appear on screen (TCC);
+# the File Provider daemon and the unified log. A permission dialog may appear on screen (TCC),
+# most likely at the first access (step 2, which waits up to 180 s for it): click Allow, and
 # write its text down, the log only says that one was shown.
 #
-# Exit status: 0 when every step passed, else the number of failed steps; 2 for a usage or
-# guard error.
+# Exit status:
+#   0       every step passed and the domain is removed
+#   1..99   the number of failures: failed steps, plus 1 for an interrupted run, plus 1 when
+#           the cleanup could not confirm the domain is gone
+#   100     usage or guard error (nothing was run)
 #
 # Env: OC_L0_DRY_RUN_APPS_DIR  stands in for /Applications, with --dry-run only (for
 #      admin/osx/test_dev_packaging.sh, which has no bundle in /Applications)
@@ -53,17 +64,21 @@ STOCK_ID=com.owncloud.desktopclient
 
 # timeouts, seconds
 T_ROOT_PATH=60     # step 1: the first addDomain may take a while
+T_FIRST_LS=180     # step 2: the first access may wait for a TCC dialog
+T_SLOW_FIRST_LS=10 # step 2 taking longer is reported (a dialog, or a slow first enumeration)
 T_LS=60
 T_CAT=60
 T_EXIT=10          # the probe to exit after SIGTERM
 T_CONNECT=15       # steps 7 and 8
 T_EVENTS=10        # step 5: events still on their way after the ls/cat that caused them
 T_DISCONNECT=10    # step 8: the probe to notice the killed extension
-T_REMOVE=90
+T_REMOVE=90        # one --remove (the probe's own watchdog is 60 s)
+REMOVE_RETRY_WAITS="10 20"   # pauses before the 2nd and 3rd --remove
 T_GONE=30          # step 9: the CloudStorage dir to disappear
 T_LOG=180          # each log show
 
-die() { echo "live_gate_l0.sh: $*" >&2; exit 2; }
+# 100: never a number of failed steps
+die() { echo "live_gate_l0.sh: $*" >&2; exit 100; }
 
 # ---------------------------------------------------------------------------------------------
 # arguments and guard
@@ -170,6 +185,8 @@ RC=0; LINE=""
 probe_pid=""; probe_out=""; probe_err=""; probe_run=0; probe_started=0
 stuck=""               # pids that survived SIGKILL (blocked in the kernel)
 domain_removed=0; root=""
+removal=""             # removed | absent | uncertain | failed, after remove_domain
+removal_attempted=0    # remove_domain ran all its tries
 
 # run_timed <seconds> <label> <command...>: RC (124 when timed out); stdout+stderr in $out/<label>.txt
 run_timed() {
@@ -243,12 +260,65 @@ stop_probe() {
     [ "$status" = 0 ]
 }
 
-# remove_domain <label>: owncloud-fpprobe --remove; status 0 when it reported DOMAIN_REMOVED
+# pending_adds: the probe runs whose addDomain never reported (neither DOMAIN_ADDED nor an
+# error): their add may still register the domain
+pending_adds() {
+    local f
+    for f in "$out"/probe-*.out; do
+        [ -f "$f" ] || continue
+        grep -qE '^(DOMAIN_ADDED$|ERROR adding the domain)' "$f" || printf '%s ' "$(basename "$f" .out)"
+    done
+}
+
+# remove_domain <label>: owncloud-fpprobe --remove, until DOMAIN_REMOVED, at most 3 tries.
+# Sets removal and domain_removed (1 for removed or absent); status 0 only for DOMAIN_REMOVED.
 remove_domain() {
-    run_timed "$T_REMOVE" "$1" env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --remove
-    attach "$PROBE_NAME --remove (exit $RC)" "$out/$1.txt"
-    if [ "$RC" = 0 ] && grep -q '^DOMAIN_REMOVED$' "$out/$1.txt"; then domain_removed=1; return 0; fi
+    local label="$1" try=0 last="" pause pending
+    for pause in 0 $REMOVE_RETRY_WAITS; do
+        if [ "$pause" -gt 0 ]; then
+            note "waiting ${pause}s before trying --remove again (an addDomain may still be in flight)"
+            sleep "$pause"
+        fi
+        try=$((try + 1))
+        run_timed "$T_REMOVE" "$label-$try" env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --remove
+        attach "$PROBE_NAME --remove, try $try (exit $RC)" "$out/$label-$try.txt"
+        if [ "$RC" = 0 ] && grep -q '^DOMAIN_REMOVED$' "$out/$label-$try.txt"; then
+            last=removed; note "--remove try $try: DOMAIN_REMOVED"; break
+        elif [ "$RC" = 0 ] && grep -q '^DOMAIN_NOT_FOUND$' "$out/$label-$try.txt"; then
+            last=not-found; note "--remove try $try: DOMAIN_NOT_FOUND"
+        else
+            last=error; note "--remove try $try failed (exit $RC): $(tail -1 "$out/$label-$try.txt" 2>/dev/null)"
+        fi
+    done
+    removal_attempted=1
+    case "$last" in
+        removed) removal=removed; domain_removed=1; return 0 ;;
+        not-found)
+            pending="$(pending_adds)"; pending="${pending% }"
+            if [ -z "$pending" ]; then
+                removal=absent; domain_removed=1
+                note "not found in $try tries; every addDomain had reported, so none is pending: the domain is absent"
+            else
+                removal=uncertain
+                note "not found in $try tries, but the addDomain of $pending never reported: it may still register the domain"
+            fi
+            ;;
+        *) removal=failed ;;
+    esac
     return 1
+}
+
+# the domain's state for the report, and what to do when it isn't certainly gone
+removal_report() {
+    case "$removal" in
+        removed) note "domain fpprobe-static: removed" ;;
+        absent) note "domain fpprobe-static: absent (never found by --remove, no add pending)" ;;
+        *)
+            note "CLEANUP FAILED: domain fpprobe-static is not confirmed gone (${removal:-no --remove ran})"
+            note "  check: ls ~/Library/CloudStorage (an entry for \"Probe\"), or fileproviderctl dump"
+            note "  then:  '$probe' --remove   (until it prints DOMAIN_REMOVED or DOMAIN_NOT_FOUND)"
+            ;;
+    esac
 }
 
 check() { # <description> <0|1>: one sub-check of a step; sets step_ok=0 on failure
@@ -267,17 +337,13 @@ finish() {
     say ""
     say "== Cleanup"
     if [ -n "$probe_pid" ]; then stop_probe; fi
-    if [ "$domain_removed" = 0 ]; then
-        # also when step 1 failed: removing a domain that isn't registered succeeds
-        if remove_domain cleanup-remove; then
-            note "the domain fpprobe-static is removed"
-        else
-            note "FAILED to remove the domain fpprobe-static: run '$probe --remove' by hand"
-            note "(fileproviderctl dump lists the domains)"
-        fi
+    if [ "$removal_attempted" = 0 ]; then
+        # interrupted before step 9 finished its removal
+        remove_domain cleanup-remove
     else
-        note "the domain was removed in step 9"
+        note "removal already tried in step 9"
     fi
+    removal_report
     if [ -n "$stuck" ]; then
         note "WARNING: processes that ignored SIGKILL (blocked on the File Provider):$stuck"
         note "         $(ps -o pid=,stat=,command= -p "$(echo $stuck | tr ' ' ',')" 2>/dev/null | tr '\n' ';')"
@@ -318,8 +384,10 @@ finish() {
     if [ "${#step_names[@]}" -lt 9 ]; then
         say "(interrupted after step $current_step)"; failed=$((failed + 1))
     fi
-    if [ "$domain_removed" = 0 ]; then say "CLEANUP FAILED: the domain may still be registered"; failed=$((failed + 1)); fi
+    if [ "$domain_removed" = 0 ]; then say "CLEANUP FAILED: domain fpprobe-static is not confirmed gone (${removal:-no --remove ran}; see Cleanup)"; failed=$((failed + 1)); fi
+    say "Domain fpprobe-static: ${removal:-not removed (no --remove ran)}"
     say "Live Gate L0: $([ "$failed" = 0 ] && echo PASS || echo "FAIL ($failed)")"
+    say "Exit status: $failed (0 pass; 1..99 failures; 100 is reserved for usage/guard errors)"
     say "Report: $report"
     exit "$failed"
 }
@@ -346,10 +414,21 @@ fi
 if [ -z "$root" ] || [ ! -d "$root" ]; then
     for s in 2 3 4 5 6 7 8; do begin "$s" "skipped"; result SKIP "no domain root"; done
 else
-    begin 2 "ls the domain root (${T_LS}s)"
-    run_timed "$T_LS" ls-root ls -1A "$root"
+    app_name="$("$PB" -c 'Print :CFBundleName' "$app/Contents/Info.plist" 2>/dev/null || basename "$app" .app)"
+    say ""
+    say ">>> If macOS asks whether ${TERM_PROGRAM:-this terminal} may access files in \"Probe\" (from \"$app_name\"),"
+    say ">>> click Allow now. Step 2 waits up to ${T_FIRST_LS}s for it."
+    begin 2 "ls the domain root, the first access (${T_FIRST_LS}s)"
+    first_ls_start=$SECONDS
+    run_timed "$T_FIRST_LS" ls-root ls -1A "$root"
+    first_ls_took=$((SECONDS - first_ls_start))
     attach "ls root" "$out/ls-root.txt"
-    if [ "$RC" = 0 ] && grep -qx 'probe' "$out/ls-root.txt"; then result PASS "lists probe"; else result FAIL "exit $RC: $(head -3 "$out/ls-root.txt" | tr '\n' ' ')"; fi
+    if [ "$first_ls_took" -gt "$T_SLOW_FIRST_LS" ]; then
+        note "NOTE: the first access took ${first_ls_took}s (over ${T_SLOW_FIRST_LS}s): a permission dialog, or a slow first enumeration"
+    else
+        note "the first access took ${first_ls_took}s"
+    fi
+    if [ "$RC" = 0 ] && grep -qx 'probe' "$out/ls-root.txt"; then result PASS "lists probe (${first_ls_took}s)"; else result FAIL "exit $RC after ${first_ls_took}s: $(head -3 "$out/ls-root.txt" | tr '\n' ' ')"; fi
 
     begin 3 "ls root/probe (${T_LS}s)"
     run_timed "$T_LS" ls-probe ls -1A "$root/probe"
@@ -456,7 +535,7 @@ fi
 begin 9 "stop the probe, remove the domain, the CloudStorage dir is gone"
 step_ok=1
 if [ -n "$probe_pid" ]; then stop_probe; check "the probe exits 0 on SIGTERM" $?; fi
-remove_domain remove; check "$PROBE_NAME --remove reports DOMAIN_REMOVED (exit $RC)" $?
+remove_domain remove; check "$PROBE_NAME --remove reports DOMAIN_REMOVED (${removal})" $?
 if [ -n "$root" ]; then
     deadline=$((SECONDS + T_GONE))
     while [ -e "$root" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done

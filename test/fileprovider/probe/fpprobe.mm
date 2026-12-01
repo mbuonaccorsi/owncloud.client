@@ -9,18 +9,23 @@
  *
  *   owncloud-fpprobe --static   add the domain "fpprobe-static" (display name "Probe"),
  *                               serve StaticBackend to its extension until SIGTERM/SIGINT
- *   owncloud-fpprobe --remove   remove that domain and exit
+ *   owncloud-fpprobe --remove   remove that domain and exit: DOMAIN_REMOVED, or
+ *                               DOMAIN_NOT_FOUND when the system doesn't list it (an
+ *                               addDomain still in flight may register it later)
  *
  * stdout carries one line per event, flushed at once (live_gate_l0.sh waits for them):
  *   DOMAIN_ADDED, ROOT_PATH=<path>, CONNECTED, DISCONNECTED, HELLO version=<n>,
- *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, ERROR <text>
+ *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>
  * stderr carries the log (the host's dial route, bell, every backend call).
  *
- * Exit status: 0 after a clean SIGTERM/SIGINT or a removal, 1 when the domain could
- * not be added or removed, 2 for a usage error, 3 when a removal timed out.
+ * Exit status: 0 after a clean SIGTERM/SIGINT, a removal or DOMAIN_NOT_FOUND, 1 when the
+ * domain could not be added, listed or removed, 2 for a usage error, 3 when a removal
+ * timed out.
  */
 
 #import "OCFileProviderKeys.h"
+
+#import <FileProvider/FileProvider.h>
 
 #include "fileproviderhost.h"
 #include "staticbackend.h"
@@ -85,6 +90,61 @@ void onTerminationSignal(std::function<void()> handler)
     }
 }
 
+void removeDomain(FileProviderHost *host)
+{
+    host->removeDomain(FileProviderHost::RemovalMode::RemoveAll, [](const QString &error, const QString &preservedPath) {
+        if (!error.isEmpty()) {
+            printEvent(QStringLiteral("ERROR removing the domain: %1").arg(error));
+            QCoreApplication::exit(1);
+            return;
+        }
+        if (!preservedPath.isEmpty()) {
+            qCInfo(lcProbe) << "Preserved data at" << preservedPath;
+        }
+        printEvent(QStringLiteral("DOMAIN_REMOVED"));
+        QCoreApplication::exit(0);
+    });
+}
+
+/** Removes the domain if the system lists it, else reports DOMAIN_NOT_FOUND.
+ *
+ * FileProviderHost::removeDomain() also succeeds for a domain that isn't registered; the gate
+ * has to tell "removed" from "not there (yet)", because an addDomain() whose probe was stopped
+ * may still register the domain afterwards.
+ */
+void removeIfRegistered(FileProviderHost *host)
+{
+    if (qEnvironmentVariableIsSet("OWNCLOUD_FILEPROVIDER_TEST_ROOT")) {
+        // the loopback host has no system domains to list
+        removeDomain(host);
+        return;
+    }
+    NSString *identifier = staticDomainId.toNSString();
+    [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *error) {
+        bool found = false;
+        for (NSFileProviderDomain *domain in domains) {
+            found = found || [domain.identifier isEqualToString:identifier];
+        }
+        const QString listError = error ? QString::fromNSString(error.localizedDescription) : QString();
+        if (auto *app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                app,
+                [host, found, listError] {
+                    if (!listError.isEmpty()) {
+                        printEvent(QStringLiteral("ERROR listing the domains: %1").arg(listError));
+                        QCoreApplication::exit(1);
+                    } else if (!found) {
+                        printEvent(QStringLiteral("DOMAIN_NOT_FOUND"));
+                        QCoreApplication::exit(0);
+                    } else {
+                        removeDomain(host);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }];
+}
+
 int usage()
 {
     std::fputs("usage: owncloud-fpprobe --static | --remove\n", stderr);
@@ -118,20 +178,7 @@ int main(int argc, char *argv[])
             QCoreApplication::exit(3);
         });
         // from the event loop: a completion may be synchronous, and exit() before exec() is lost
-        QTimer::singleShot(0, &app, [h = host.get()] {
-            h->removeDomain(FileProviderHost::RemovalMode::RemoveAll, [](const QString &error, const QString &preservedPath) {
-                if (!error.isEmpty()) {
-                    printEvent(QStringLiteral("ERROR removing the domain: %1").arg(error));
-                    QCoreApplication::exit(1);
-                    return;
-                }
-                if (!preservedPath.isEmpty()) {
-                    qCInfo(lcProbe) << "Preserved data at" << preservedPath;
-                }
-                printEvent(QStringLiteral("DOMAIN_REMOVED"));
-                QCoreApplication::exit(0);
-            });
-        });
+        QTimer::singleShot(0, &app, [h = host.get()] { removeIfRegistered(h); });
         return app.exec();
     }
 

@@ -36,6 +36,17 @@ add_custom_command(TARGET mac_overlayplugin POST_BUILD COMMAND ${CMAKE_COMMAND}
 include(OCMacDevSign)
 oc_mac_dev_sign_appex(mac_overlayplugin FinderSyncExt "${CMAKE_SOURCE_DIR}/shell_integration/MacOSX/OwnCloudFinderSync/FinderSyncExt/FinderSyncExt.entitlements")
 
+# The live gates' probe (test/fileprovider) is built only with both options. Switched off in an
+# existing build dir (test/ isn't even processed without BUILD_TESTING), an earlier probe would
+# stay in Contents/MacOS, outdated, and mac_sign_dev would sign it as the app: remove it.
+if(NOT (BUILD_TESTING AND BUILD_FILE_PROVIDER))
+    add_custom_target(fpprobe_remove ALL
+        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:owncloud>/owncloud-fpprobe"
+        VERBATIM)
+    add_dependencies(fpprobe_remove owncloud)
+    add_dependencies(mac_sign_dev fpprobe_remove)
+endif()
+
 if(BUILD_FILE_PROVIDER)
     add_subdirectory(OwnCloudFileProvider)
 else()
