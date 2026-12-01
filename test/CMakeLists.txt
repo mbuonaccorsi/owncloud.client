@@ -69,6 +69,18 @@ if(BUILD_FILE_PROVIDER)
     # loads the mac vfs plugin; the test points OWNCLOUD_FILEPROVIDER_TEST_ROOT at a temp dir so the skeleton starts
     owncloud_add_test(FolderManFileProvider)
     add_dependencies(FolderManFileProviderTest vfs_macfileprovider)
+    # the live gates' probe, in the app bundle
+    add_subdirectory(fileprovider)
+elseif(APPLE)
+    # BUILD_FILE_PROVIDER switched off in an existing build dir: an earlier probe must not stay in
+    # the bundle, where mac_sign_dev would sign it as the app
+    add_custom_target(fpprobe_remove ALL
+        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:owncloud>/owncloud-fpprobe"
+        VERBATIM)
+    add_dependencies(fpprobe_remove owncloud)
+    if(TARGET mac_sign_dev)
+        add_dependencies(mac_sign_dev fpprobe_remove)
+    endif()
 endif()
 
 owncloud_add_test(OAuth ../src/gui/creds/oauth.cpp ../src/gui/networkadapters/userinfoadapter.cpp ../src/gui/creds/oauthhtmlpage.cpp)
