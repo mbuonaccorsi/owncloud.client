@@ -12,7 +12,10 @@ namespace OCC::FileProvider {
 /** A host for tests: the domain is a plain directory, and every call is recorded.
  *
  * createFileProviderHost() returns it when OWNCLOUD_FILEPROVIDER_TEST_ROOT is set.
- * The domain root is <test root>/<domainId>/. Completions are invoked synchronously;
+ * The domain root is <test root>/<domainId>/. A domainId that is not a single path
+ * component (empty, ".", "..", or containing '/') is refused: addDomain(),
+ * domainRootPath() and removeDomain() complete with an error and touch nothing
+ * on disk, and rootPath() is empty. Completions are invoked synchronously;
  * connectBackend() emits backendConnected() / backendDisconnected() synchronously.
  *
  * calls() holds one entry per call, in order:
@@ -51,7 +54,7 @@ public:
 
     /// The connected backend, for tests that play the extension; nullptr when none.
     BackendService *backend() const;
-    /// <test root>/<domainId>/, ending with '/'.
+    /// <test root>/<domainId>/, ending with '/'; empty for a refused domainId.
     QString rootPath() const;
     /// Between a successful addDomain() and removeDomain().
     bool isDomainAdded() const;
@@ -62,6 +65,7 @@ public:
     static QString errorCodeName(ErrorCode code);
 
 private:
+    QString _domainId;
     QString _rootPath;
     QString _displayName;
     QStringList _calls;

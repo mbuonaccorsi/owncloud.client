@@ -32,6 +32,10 @@ namespace OCC::FileProvider {
  * synchronously: a slot must not delete the host (use deleteLater()).
  *
  * Constructing it touches no system API; that starts with addDomain() or connectBackend().
+ *
+ * A domainId that is not a single path component (empty, ".", "..", or
+ * containing '/') is refused before any system call: addDomain(),
+ * removeDomain(), domainRootPath() and every dial complete with an error.
  */
 class MacFileProviderHost : public FileProviderHost
 {

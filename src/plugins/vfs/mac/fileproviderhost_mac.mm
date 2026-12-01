@@ -56,6 +56,18 @@ NSError *hostError(const QString &message)
     return [NSError errorWithDomain:@"OCFPHostErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey : message.toNSString()}];
 }
 
+/// Domain ids are account uuids; the system keeps per-domain data under them, so they must be one path component.
+bool isSinglePathComponent(const QString &domainId)
+{
+    return !domainId.isEmpty() && domainId != QLatin1String(".") && domainId != QLatin1String("..") && !domainId.contains(QLatin1Char('/'))
+        && !domainId.contains(QChar::Null);
+}
+
+QString invalidDomainIdError(const QString &domainId)
+{
+    return QStringLiteral("Invalid domain id \"%1\"").arg(domainId);
+}
+
 /** A message for the user; empty for no error.
  *
  * Main thread only (Theme). Completion handlers of the system run on other
@@ -183,6 +195,10 @@ struct MacFileProviderHost::Private
     /// Calls callback on the main thread with the domain's manager, or nil and an error. Always calls it, also when q is gone.
     static void withManager(MacFileProviderHost *q, ManagerCallback callback)
     {
+        if (!isSinglePathComponent(q->d->domainId)) {
+            callback(nil, hostError(invalidDomainIdError(q->d->domainId)));
+            return;
+        }
         if (NSFileProviderDomain *domain = q->d->domain) {
             NSFileProviderManager *manager = [NSFileProviderManager managerForDomain:domain];
             callback(manager, manager ? nil : hostError(QStringLiteral("No File Provider manager for domain %1").arg(q->d->domainId)));
@@ -313,6 +329,11 @@ MacFileProviderHost::~MacFileProviderHost()
 
 void MacFileProviderHost::addDomain(const QString &displayName, std::function<void(const QString &error)> completion)
 {
+    if (!isSinglePathComponent(d->domainId)) {
+        qCWarning(lcFpHost) << "Refusing to add domain" << d->domainId << ": not a single path component";
+        completion(invalidDomainIdError(d->domainId));
+        return;
+    }
     NSFileProviderDomain *domain = [[NSFileProviderDomain alloc] initWithIdentifier:d->domainId.toNSString() displayName:displayName.toNSString()];
     QPointer<MacFileProviderHost> host(this);
     [NSFileProviderManager addDomain:domain completionHandler:^(NSError *error) {
@@ -331,6 +352,10 @@ void MacFileProviderHost::addDomain(const QString &displayName, std::function<vo
 
 void MacFileProviderHost::removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion)
 {
+    if (!isSinglePathComponent(d->domainId)) {
+        completion(invalidDomainIdError(d->domainId), {});
+        return;
+    }
     NSFileProviderDomainRemovalMode sdkMode = NSFileProviderDomainRemovalModeRemoveAll;
     switch (mode) {
     case RemovalMode::RemoveAll:

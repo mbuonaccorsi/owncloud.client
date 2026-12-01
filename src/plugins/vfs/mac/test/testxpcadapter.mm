@@ -1211,22 +1211,55 @@ private Q_SLOTS:
         QVERIFY(QFileInfo::exists(other.rootPath() + QStringLiteral("keep.txt")));
     }
 
-    void testLoopbackRemoveDomainWithEmptyDomainId()
+    void testLoopbackRefusesPathLikeDomainId_data()
     {
-        // DEFECT (reported, not fixed): an empty domainId makes rootPath() the test root itself, and
-        // removeDomain() then deletes the whole test root, including other domains. The test pins what
-        // should hold; QEXPECT_FAIL flips to an unexpected pass once production code refuses it.
+        QTest::addColumn<QString>("domainId");
+        QTest::newRow("empty") << QString();
+        QTest::newRow("dot") << QStringLiteral(".");
+        QTest::newRow("dot-dot") << QStringLiteral("..");
+        QTest::newRow("nested") << QStringLiteral("a/b");
+        QTest::newRow("escaping") << QStringLiteral("../dom-2");
+        QTest::newRow("absolute") << QStringLiteral("/tmp");
+    }
+
+    void testLoopbackRefusesPathLikeDomainId()
+    {
+        // An id that is not one path component would make rootPath() the test root itself, a parent,
+        // a neighbour or a nested directory; removeDomain() would then delete what isn't the domain's.
+        QFETCH(QString, domainId);
         QTemporaryDir root;
         LoopbackFileProviderHost neighbour(QStringLiteral("dom-2"), root.path(), nullptr);
         neighbour.addDomain(QStringLiteral("other"), [](const QString &) {});
         QVERIFY(QFile(neighbour.rootPath() + QStringLiteral("keep.txt")).open(QIODevice::WriteOnly));
+        const QStringList before = QDir(root.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
 
-        LoopbackFileProviderHost host(QString(), root.path(), nullptr);
-        host.addDomain(QStringLiteral("empty id"), [](const QString &) {});
-        host.removeDomain(FileProviderHost::RemovalMode::RemoveAll, [](const QString &, const QString &) {});
+        LoopbackFileProviderHost host(domainId, root.path(), nullptr);
+        QVERIFY(host.rootPath().isEmpty());
 
-        QEXPECT_FAIL("", "defect: removeDomain() with an empty domainId deletes the whole test root", Continue);
+        QString addError;
+        host.addDomain(QStringLiteral("bad id"), [&](const QString &error) { addError = error; });
+        QVERIFY(!addError.isEmpty());
+        QVERIFY(!host.isDomainAdded());
+
+        QString rootError;
+        QString rootPath = QStringLiteral("unset");
+        host.domainRootPath([&](const QString &error, const QString &path) {
+            rootError = error;
+            rootPath = path;
+        });
+        QVERIFY(!rootError.isEmpty());
+        QVERIFY(rootPath.isEmpty());
+
+        QString removeError;
+        host.removeDomain(FileProviderHost::RemovalMode::RemoveAll, [&](const QString &error, const QString &) { removeError = error; });
+        QVERIFY(!removeError.isEmpty());
+
+        // nothing on disk changed, the neighbour survives
         QVERIFY(QFileInfo::exists(neighbour.rootPath() + QStringLiteral("keep.txt")));
+        QCOMPARE(QDir(root.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), before);
+        // the calls are still recorded
+        QCOMPARE(host.calls(),
+            (QStringList{QStringLiteral("addDomain(bad id)"), QStringLiteral("domainRootPath()"), QStringLiteral("removeDomain(RemoveAll)")}));
     }
 
     void testLoopbackCallLog()

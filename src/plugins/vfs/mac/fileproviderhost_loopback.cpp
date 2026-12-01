@@ -10,10 +10,31 @@ using namespace OCC::FileProvider;
 
 Q_LOGGING_CATEGORY(lcFpLoopback, "plugins.vfs.mac.loopback", QtInfoMsg)
 
+namespace {
+
+/// The domain directory is <test root>/<domainId>/: the id must be exactly one path component.
+bool isSinglePathComponent(const QString &domainId)
+{
+    return !domainId.isEmpty() && domainId != QLatin1String(".") && domainId != QLatin1String("..") && !domainId.contains(QLatin1Char('/'))
+        && !domainId.contains(QChar::Null);
+}
+
+QString refusedError(const QString &domainId)
+{
+    return QStringLiteral("Invalid domain id \"%1\"").arg(domainId);
+}
+
+} // namespace
+
 LoopbackFileProviderHost::LoopbackFileProviderHost(const QString &domainId, const QString &testRoot, QObject *parent)
     : FileProviderHost(parent)
-    , _rootPath(QDir::cleanPath(QDir(testRoot).filePath(domainId)) + QLatin1Char('/'))
+    , _domainId(domainId)
 {
+    if (isSinglePathComponent(domainId)) {
+        _rootPath = QDir::cleanPath(QDir(testRoot).filePath(domainId)) + QLatin1Char('/');
+    } else {
+        qCWarning(lcFpLoopback) << "Refusing domain id" << domainId << ": not a single path component";
+    }
 }
 
 LoopbackFileProviderHost::~LoopbackFileProviderHost() = default;
@@ -21,6 +42,10 @@ LoopbackFileProviderHost::~LoopbackFileProviderHost() = default;
 void LoopbackFileProviderHost::addDomain(const QString &displayName, std::function<void(const QString &error)> completion)
 {
     _calls.append(QStringLiteral("addDomain(%1)").arg(displayName));
+    if (_rootPath.isEmpty()) {
+        completion(refusedError(_domainId));
+        return;
+    }
     if (!QDir().mkpath(_rootPath)) {
         completion(QStringLiteral("Could not create the directory %1").arg(_rootPath));
         return;
@@ -43,6 +68,10 @@ void LoopbackFileProviderHost::removeDomain(RemovalMode mode, std::function<void
         break;
     }
     _calls.append(QStringLiteral("removeDomain(%1)").arg(modeName));
+    if (_rootPath.isEmpty()) {
+        completion(refusedError(_domainId), {});
+        return;
+    }
     _domainAdded = false;
     // a plain directory has no unsynced data to preserve
     if (!QDir(_rootPath).removeRecursively()) {
@@ -55,6 +84,10 @@ void LoopbackFileProviderHost::removeDomain(RemovalMode mode, std::function<void
 void LoopbackFileProviderHost::domainRootPath(std::function<void(const QString &error, const QString &path)> completion)
 {
     _calls.append(QStringLiteral("domainRootPath()"));
+    if (_rootPath.isEmpty()) {
+        completion(refusedError(_domainId), {});
+        return;
+    }
     if (!_domainAdded) {
         completion(QStringLiteral("The domain is not added"), {});
         return;
