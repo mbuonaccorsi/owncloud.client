@@ -835,6 +835,15 @@ QNetworkReply *FakeAM::createRequest(QNetworkAccessManager::Operation op, const 
             reply = new FakeHangingReply(op, newRequest, this);
         } else if (_errorPaths.contains(fileName)) {
             reply = new FakeErrorReply { op, newRequest, this, _errorPaths[fileName] };
+        } else if (_honourIfMatch && newRequest.hasRawHeader("If-Match")
+            && (op == QNetworkAccessManager::PutOperation || newRequest.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PUT"))) {
+            const QString ifMatch = QString::fromUtf8(newRequest.rawHeader("If-Match")).trimmed();
+            const FileInfo *existing = _remoteRootFileInfo.find(fileName);
+            const bool matches = existing
+                && (ifMatch == QLatin1String("*") || OCC::Utility::normalizeEtag(ifMatch) == OCC::Utility::normalizeEtag(QString::fromUtf8(existing->etag)));
+            if (!matches) {
+                reply = new FakeErrorReply { op, newRequest, this, 412 };
+            }
         }
     }
     if (!reply) {
