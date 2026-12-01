@@ -555,7 +555,9 @@ public:
     }
 
     OCC::AccessManager *createAccessManager() const override { return _am; }
-    bool ready() const override { return true; }
+    bool ready() const override { return _ready; }
+    /// For tests of a sign-out: ready() is true unless set otherwise.
+    void setReady(bool ready) { _ready = ready; }
     void fetchFromKeychain() override { }
     void askFromUser() override { }
     bool stillValid(QNetworkReply *) override { return true; }
@@ -566,6 +568,7 @@ public:
 
 private:
     OCC::AccessManager *_am;
+    bool _ready = true;
 };
 
 class FakeFolder : public QObject

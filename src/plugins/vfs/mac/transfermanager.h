@@ -32,10 +32,11 @@ namespace OCC::FileProvider {
  *
  * Network jobs are not children of the manager; an ended transfer's job is aborted and deleted, so a
  * job parked in the account's JobQueue for a credential refresh is never retried for it.
- * Credentials: AbstractCredentials::authenticationFailed ends every running download of that account
- * with NotAuthenticated; a download that makes no progress for watchdogInterval(timeout())
- * (remotelisting.h; time parked in the JobQueue included) ends with NotAuthenticated while the
- * account waits for credentials, else ServerUnreachable. Owners should still call
+ * Credentials: AbstractCredentials::authenticationFailed (every failed refresh attempt) ends the
+ * downloads parked in the JobQueue for that refresh: NotAuthenticated when the credentials are gone
+ * (signed out), else ServerUnreachable; streaming downloads carry on. A download that makes no
+ * progress for watchdogInterval(timeout()) (remotelisting.h; time parked in the JobQueue included)
+ * ends with NotAuthenticated while the account waits for credentials, else ServerUnreachable. Owners should still call
  * abortAll({ErrorCode::NotAuthenticated}) when the account is signed out, so that transfers end at once.
  */
 class TransferManager : public QObject
@@ -104,11 +105,12 @@ Q_SIGNALS:
 private:
     struct Download;
 
-    /// Marks code running inside a network job's or the credentials' signal: jobs are then deleted later.
+    /// Marks code running inside a signal of job (nullptr: of unknown origin, e.g. the credentials'):
+    /// that job (nullptr: every job) is then deleted later, any other at once.
     class JobCallbackScope
     {
     public:
-        explicit JobCallbackScope(TransferManager *manager);
+        JobCallbackScope(TransferManager *manager, const QObject *job);
         ~JobCallbackScope();
 
     private:
@@ -127,7 +129,8 @@ private:
     int _maxConcurrent = DefaultMaxConcurrent;
     std::chrono::seconds _timeout;
     bool _shuttingDown = false;
-    int _jobCallbackDepth = 0;
+    /// the jobs whose signals are being handled, innermost last
+    std::vector<const QObject *> _emittingJobs;
 };
 
 }

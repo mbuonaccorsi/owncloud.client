@@ -70,7 +70,7 @@ class ScriptedReply : public FakeReply
 {
 public:
     ScriptedReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, int status, const QByteArray &body,
-        const QList<std::pair<QByteArray, QByteArray>> &headers)
+        const QList<std::pair<QByteArray, QByteArray>> &headers, std::chrono::milliseconds delay = 0ms)
         : FakeReply(parent)
         , _body(body)
     {
@@ -82,16 +82,13 @@ public:
         for (const auto &[name, value] : headers) {
             setRawHeader(name, value);
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this] {
-                Q_EMIT metaDataChanged();
-                if (bytesAvailable()) {
-                    Q_EMIT readyRead();
-                }
-                checkedFinished();
-            },
-            Qt::QueuedConnection);
+        QTimer::singleShot(delay, this, [this] {
+            Q_EMIT metaDataChanged();
+            if (bytesAvailable()) {
+                Q_EMIT readyRead();
+            }
+            checkedFinished();
+        });
     }
 
     qint64 readData(char *buf, qint64 max) override
@@ -427,9 +424,19 @@ private Q_SLOTS:
         QVERIFY(!job);
     }
 
-    // review round 1, defect 3
+    // review round 1, defect 3; round 2: the code depends on whether the account was signed out
+    void testParkedAndCredentialsRejected_data()
+    {
+        QTest::addColumn<bool>("signedOut");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("transient refresh failure") << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("signed out") << true << ErrorCode::NotAuthenticated;
+    }
+
     void testParkedAndCredentialsRejected()
     {
+        QFETCH(bool, signedOut);
+        QFETCH(ErrorCode, expected);
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
         auto credentials = account->credentials();
@@ -440,11 +447,35 @@ private Q_SLOTS:
         Outcome outcome;
         startListing(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
         QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        if (signedOut) {
+            // as Credentials::finishFailedRefresh: forgets the credentials, then fails
+            static_cast<FakeCredentials *>(credentials)->setReady(false);
+        }
         Q_EMIT credentials->authenticationFailed();
         QCOMPARE(outcome.calls, 1);
-        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QCOMPARE(outcome.error.code, expected);
         QTest::qWait(50);
         QCOMPARE(outcome.calls, 1);
+    }
+
+    // review round 2, 1: a failed refresh attempt for some other request leaves a running listing alone
+    void testRunningListingSurvivesFailedRefresh()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new ScriptedReply(op, request, fakeAm(account), 207,
+                multistatusBody(response("/owncloud/remote.php/dav/files/admin/A", "<d:resourcetype><d:collection/></d:resourcetype><oc:id>a-id</oc:id>")),
+                {{"Content-Type", "application/xml; charset=utf-8"}}, 400ms);
+        });
+        Outcome outcome;
+        startListing(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
+        QTest::qWait(100);
+        Q_EMIT account->credentials()->authenticationFailed();
+        QCOMPARE(outcome.calls, 0);
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.self.id, QStringLiteral("a-id"));
     }
 
     void testWatchdog_data()

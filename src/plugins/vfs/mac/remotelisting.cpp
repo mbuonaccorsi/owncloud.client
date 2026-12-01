@@ -143,6 +143,26 @@ std::chrono::milliseconds watchdogInterval(std::chrono::seconds networkTimeout)
 
 namespace {
 
+/// A PropfindJob that knows its current reply, to tell a job parked in the JobQueue (its reply
+/// finished, no finishedSignal yet) from one that is running or not sent yet.
+class ListingPropfindJob : public PropfindJob
+{
+public:
+    using PropfindJob::PropfindJob;
+
+    bool isParked() const { return _currentReply && _currentReply->isFinished(); }
+
+protected:
+    void newReplyHook(QNetworkReply *reply) override
+    {
+        PropfindJob::newReplyHook(reply);
+        _currentReply = reply;
+    }
+
+private:
+    QPointer<QNetworkReply> _currentReply;
+};
+
 // marks code running inside a signal of the network job or the credentials
 class JobCallbackScope
 {
@@ -230,7 +250,7 @@ void RemoteListingJob::start()
         return;
     }
 
-    _job = new PropfindJob(_account, _davUrl, _relPath, _depth);
+    _job = new ListingPropfindJob(_account, _davUrl, _relPath, _depth);
     _job->setTimeout(_timeout);
     _job->setProperties(properties());
     connect(_job, &PropfindJob::directoryListingIterated, this, [this](const QString &href, const QMap<QString, QString> &properties) {
@@ -259,10 +279,24 @@ void RemoteListingJob::start()
     // A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends,
     // and nothing at all when JobQueue::clear() drops it: never rely on the job finishing.
     if (auto credentials = _account->credentials()) {
+        // Emitted for every failed refresh attempt, also a transient one that schedules another
+        // (Credentials::handleRefreshError), after Account has run JobQueue::clear(): only a job
+        // parked for the refresh is dead now. A running one carries on; one queued before it was
+        // sent is deleted by JobQueue::clear() and ends in the destroyed() handler.
         _authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this] {
-            // may be emitted from inside a network job's slotFinished
+            // may be emitted from inside a network job's slotFinished: the job is deleted later
             const JobCallbackScope scope(this, _jobCallbackDepth);
-            finish({ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
+            if (!_job || !static_cast<ListingPropfindJob *>(_job.data())->isParked()) {
+                return;
+            }
+            const auto credentials = _account ? _account->credentials() : nullptr;
+            if (credentials && credentials->ready()) {
+                // a transient refresh failure, another refresh is scheduled
+                finish({ErrorCode::ServerUnreachable, tr("The credentials could not be refreshed"), {}});
+            } else {
+                // signed out (Credentials::finishFailedRefresh forgets the credentials first)
+                finish({ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
+            }
         });
     }
     _watchdog = new QTimer;

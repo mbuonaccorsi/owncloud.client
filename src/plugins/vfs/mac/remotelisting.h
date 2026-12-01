@@ -88,7 +88,9 @@ std::chrono::milliseconds watchdogInterval(std::chrono::seconds networkTimeout);
  * errorForFailedRequest()), other 2xx → CannotSynchronize. abort() emits finished() with Cancelled
  * right away. Destroying a running job emits nothing.
  *
- * Credentials: AbstractCredentials::authenticationFailed ends the listing with NotAuthenticated.
+ * Credentials: AbstractCredentials::authenticationFailed (every failed refresh attempt) ends a
+ * listing parked in the JobQueue for that refresh: NotAuthenticated when the credentials are gone
+ * (signed out), else ServerUnreachable; a running listing carries on.
  * A listing that hasn't finished after watchdogInterval(timeout()) ends with NotAuthenticated while
  * the account waits for credentials, else ServerUnreachable.
  */

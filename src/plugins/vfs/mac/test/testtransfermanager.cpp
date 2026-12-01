@@ -103,6 +103,57 @@ private:
     QByteArray _body;
 };
 
+/// A 200 whose body arrives after a number of progress ticks; ignores the FakeAM's own
+/// (total-time) transfer timeout, which real Qt restarts on progress.
+class StreamingReply : public FakeReply
+{
+public:
+    StreamingReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, const QByteArray &body, int ticks,
+        std::chrono::milliseconds interval)
+        : FakeReply(parent)
+        , _body(body)
+        , _ticks(ticks)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setOperation(op);
+        open(QIODevice::ReadOnly);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setRawHeader("ETag", "\"streamed\"");
+        setRawHeader("Content-Length", QByteArray::number(body.size()));
+        QMetaObject::invokeMethod(this, [this] { Q_EMIT metaDataChanged(); }, Qt::QueuedConnection);
+        auto timer = new QTimer(this);
+        timer->setInterval(interval);
+        QObject::connect(timer, &QTimer::timeout, this, [this, timer] {
+            if (_tick < _ticks) {
+                ++_tick;
+                Q_EMIT downloadProgress(_tick, _ticks + 1);
+                return;
+            }
+            timer->stop();
+            Q_EMIT downloadProgress(_ticks + 1, _ticks + 1);
+            Q_EMIT readyRead();
+            checkedFinished();
+        });
+        timer->start();
+    }
+
+    void abort() override { }
+    qint64 readData(char *buf, qint64 max) override
+    {
+        max = std::min<qint64>(max, _body.size());
+        memcpy(buf, _body.constData(), max);
+        _body.remove(0, max);
+        return max;
+    }
+    qint64 bytesAvailable() const override { return _body.size() + QIODevice::bytesAvailable(); }
+
+private:
+    QByteArray _body;
+    int _ticks;
+    int _tick = 0;
+};
+
 QByteArray checksumOf(const QByteArray &data, CheckSums::Algorithm algorithm)
 {
     QBuffer buffer;
@@ -645,9 +696,20 @@ private Q_SLOTS:
         QCOMPARE(contents(path), QByteArray());
     }
 
-    // review round 1, defect 3: a failed refresh drops the parked job without a signal
+    // review round 1, defect 3: a failed refresh drops the parked job without a signal;
+    // round 2: the code depends on whether the account was signed out
+    void testParkedAndCredentialsRejected_data()
+    {
+        QTest::addColumn<bool>("signedOut");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("transient refresh failure") << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("signed out") << true << ErrorCode::NotAuthenticated;
+    }
+
     void testParkedAndCredentialsRejected()
     {
+        QFETCH(bool, signedOut);
+        QFETCH(ErrorCode, expected);
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
         auto credentials = account->credentials();
@@ -674,9 +736,13 @@ private Q_SLOTS:
 
         // Account clears the JobQueue (aborting nothing: the reply finished), we end the download
         reject = false;
+        if (signedOut) {
+            // as Credentials::finishFailedRefresh: forgets the credentials, then fails
+            static_cast<FakeCredentials *>(credentials)->setReady(false);
+        }
         Q_EMIT credentials->authenticationFailed();
         QCOMPARE(outcome.calls, 1);
-        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QCOMPARE(outcome.error.code, expected);
         QVERIFY(outcome.fdClosedAtCompletion);
         // the slot is free again
         QTRY_COMPARE(next.calls, 1);
@@ -684,6 +750,97 @@ private Q_SLOTS:
         QCOMPARE(contents(path2).size(), 16);
         QTest::qWait(50);
         QCOMPARE(outcome.calls, 1);
+    }
+
+    // review round 2, 1: a failed refresh attempt for some other request leaves a streaming download alone
+    void testStreamingSurvivesFailedRefresh()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        const QByteArray body(1000, 's');
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new StreamingReply(op, request, fakeAm(account), body, 6, 100ms);
+        });
+        Outcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTest::qWait(250);
+        QCOMPARE(manager.runningCount(), 1);
+        Q_EMIT account->credentials()->authenticationFailed();
+        QCOMPARE(outcome.calls, 0);
+        QCOMPARE(manager.runningCount(), 1);
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(contents(path), body);
+    }
+
+    // review round 2, 3: progress restarts the watchdog (a slow but moving download survives it)
+    void testProgressRestartsWatchdog()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        const QByteArray body(100, 'p');
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            // ~3 s in all, progress every 300 ms
+            return new StreamingReply(op, request, fakeAm(account), body, 10, 300ms);
+        });
+        Outcome outcome;
+        TransferManager manager;
+        manager.setTimeout(1s); // watchdog: 2 s without progress
+        const auto [fd, path] = newDestination();
+        QElapsedTimer timer;
+        timer.start();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 10000);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(timer.elapsed() > 2500);
+        QCOMPARE(contents(path), body);
+    }
+
+    // review round 2, 2: a parked job cancelled from inside another job's signal is gone before
+    // the JobQueue can retry it, even when the refresh ends in that same call stack
+    void testCancelParkedFromAnotherCompletion()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        auto am = fakeAm(account);
+        JobQueueGuard guard(account->jobQueue());
+        int parkedGets = 0;
+        am->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (request.url().path().endsWith(QLatin1String("/B/b1"))) {
+                if (++parkedGets == 1) {
+                    guard.block();
+                    return new FakeErrorReply(op, request, am, 401);
+                }
+                return nullptr;
+            }
+            // A: already sent when the queue blocks, answers later
+            return new DelayedReply<FakeGetReply>(300ms, am->currentRemoteState(), op, request, am);
+        });
+
+        Outcome parked;
+        Outcome first;
+        TransferManager manager;
+        const auto [fdA, pathA] = newDestination();
+        const auto [fdB, pathB] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fdA, {}, QStringLiteral("A"),
+            [&, fdA = fdA](const Error &error, const QString &etag, qint64 size, qint64 mtime, const QByteArray &checksum) {
+                recorder(first, fdA)(error, etag, size, mtime, checksum);
+                // B is parked: cancel it and let the refresh succeed, all inside A's finishedSignal
+                QCOMPARE(account->jobQueue()->size(), size_t(1));
+                manager.cancel(QStringLiteral("B"));
+                guard.unblock();
+            });
+        manager.download(account, account->davUrl(), QStringLiteral("B/b1"), fdB, {}, QStringLiteral("B"), recorder(parked, fdB));
+        QTRY_COMPARE(first.calls, 1);
+        QVERIFY2(!first.error, qPrintable(first.error.message));
+        QCOMPARE(parked.calls, 1);
+        QCOMPARE(parked.error.code, ErrorCode::Cancelled);
+        QTest::qWait(200);
+        QCOMPARE(parkedGets, 1);
+        QCOMPARE(parked.calls, 1);
+        QCOMPARE(contents(pathB), QByteArray());
     }
 
     void testWatchdog_data()
