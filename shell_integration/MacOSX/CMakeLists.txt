@@ -7,6 +7,12 @@ else()
     set(XCODE_CONFIG "Release")
 endif()
 
+# The project hard-codes a team; override it only when one is configured.
+set(_findersync_team_arg)
+if(OC_EFFECTIVE_DEVELOPMENT_TEAM)
+    set(_findersync_team_arg "DEVELOPMENT_TEAM=${OC_EFFECTIVE_DEVELOPMENT_TEAM}")
+endif()
+
 # The bundle identifier and application group need to have compatible values with the client
 # to be able to open a Mach port across the extension's sandbox boundary.
 # Pass the info through the xcodebuild command line and make sure that the project uses
@@ -20,11 +26,19 @@ add_custom_target( mac_overlayplugin ALL
         "OC_APPLICATION_REV_DOMAIN=${APPLICATION_REV_DOMAIN}"
         "OC_SOCKETAPI_TEAM_IDENTIFIER_PREFIX=${SOCKETAPI_TEAM_IDENTIFIER_PREFIX}"
         "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+        ${_findersync_team_arg}
     COMMENT building Mac Overlay icons
     VERBATIM)
 add_dependencies(mac_overlayplugin owncloud) # for the ownCloud.icns to be generated
 add_custom_command(TARGET mac_overlayplugin POST_BUILD COMMAND ${CMAKE_COMMAND}
     ARGS -E copy_directory "${CMAKE_CURRENT_BINARY_DIR}/${XCODE_CONFIG}/FinderSyncExt.appex" "$<TARGET_FILE_DIR:owncloud>/../PlugIns/FinderSyncExt.appex" MAIN_DEPENDENCY "${mac_overlayplugin}")
+
+include(OCMacDevSign)
+oc_mac_dev_sign_appex(mac_overlayplugin FinderSyncExt "${CMAKE_SOURCE_DIR}/shell_integration/MacOSX/OwnCloudFinderSync/FinderSyncExt/FinderSyncExt.entitlements")
+
+if(BUILD_FILE_PROVIDER)
+    add_subdirectory(OwnCloudFileProvider)
+endif()
 
 endif()
 
