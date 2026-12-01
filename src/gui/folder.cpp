@@ -307,7 +307,9 @@ void Folder::setSyncPaused(bool paused)
     _definition.setPaused(paused);
 
     Q_EMIT syncPausedChanged(this, paused);
-    if (!paused) {
+    if (!_vfs->usesSyncEngine()) {
+        updateEngineLessSyncState();
+    } else if (!paused) {
         setSyncState(SyncResult::NotYetStarted);
     } else {
         setSyncState(SyncResult::Paused);
@@ -321,6 +323,11 @@ void Folder::setAvailable(bool available)
         return;
 
     _available = available;
+    if (!_vfs->usesSyncEngine()) {
+        updateEngineLessSyncState();
+        emit canSyncChanged();
+        return;
+    }
     _syncResult.reset();
     if (!_available) {
         _syncResult.setStatus(SyncResult::Status::Unavailable);
@@ -331,6 +338,34 @@ void Folder::setAvailable(bool available)
 
     emit syncStateChange();
     emit canSyncChanged();
+}
+
+void Folder::updateEngineLessSyncState()
+{
+    Q_ASSERT(!_vfs->usesSyncEngine());
+    // only a restart recovers from a vfs that failed to start
+    if (hasSetupError()) {
+        return;
+    }
+
+    // nothing ever syncs here: the state follows the folder's own conditions
+    SyncResult::Status status = SyncResult::NotYetStarted;
+    if (syncPaused()) {
+        status = SyncResult::Paused;
+    } else if (!_available) {
+        status = SyncResult::Unavailable;
+    } else if (_vfsIsReady) {
+        status = SyncResult::Success;
+    }
+
+    if (status != _syncResult.status()) {
+        _syncResult.reset();
+        _syncResult.setStatus(status);
+        if (status == SyncResult::Unavailable) {
+            _syncResult.appendErrorString(tr("The folder has been disabled or removed from the server"));
+        }
+        Q_EMIT syncStateChange();
+    }
 }
 
 bool Folder::isConnected()
@@ -485,7 +520,7 @@ void Folder::startVfs()
             // The plugin does its own server I/O: the journal and engine stay idle, so there are no temporaries to mark,
             // no folder watcher and nothing to schedule.
             _vfsIsReady = true;
-            setSyncState(syncPaused() ? SyncResult::Paused : SyncResult::Success);
+            updateEngineLessSyncState();
             return;
         }
 
@@ -835,9 +870,10 @@ void Folder::wipeForRemoval()
     _vfs->stop();
     _vfs->unregisterFolder();
 
-    // A File Provider folder's local path is the private stub holding the journal: remove it too. Never anything outside
-    // the stub area, whatever the settings say.
-    if (!_vfs->usesSyncEngine() && FolderManagementUtils::isInFileProviderStubArea(_definition.localPath())) {
+    // A File Provider folder's local path is the private stub holding the journal: remove it too. Only the exact stub of
+    // this folder, never through a symlink, whatever the settings say.
+    if (!_vfs->usesSyncEngine() && _accountState && _accountState->account()
+        && FolderManagementUtils::isFileProviderStubPath(_definition.localPath(), _accountState->account()->uuid(), _definition.id())) {
         if (QDir(_definition.localPath()).removeRecursively()) {
             qCInfo(lcFolder) << "wipe: Removed File Provider stub directory" << _definition.localPath();
         } else {

@@ -189,6 +189,7 @@ void FolderMan::shutdown()
     }
     _folders.clear();
     _unsyncedSpaces.clear();
+    _keptFileProviderSpaces.clear();
     Q_ASSERT(_folders.isEmpty());
 }
 
@@ -266,8 +267,8 @@ bool FolderMan::addFoldersFromConfigByAccount(QSettings &settings, AccountState 
 
         const bool isFileProviderFolder = folderDefinition.virtualFilesMode() == Vfs::MacFileProvider;
         if (isFileProviderFolder) {
-            // the local path is a private stub that may have been cleaned away: re-create it (never anything outside the stub area)
-            if (FolderManagementUtils::isInFileProviderStubArea(folderDefinition.localPath())
+            // the local path is a private stub that may have been cleaned away: re-create it (only the folder's exact stub)
+            if (FolderManagementUtils::isFileProviderStubPath(folderDefinition.localPath(), account->account()->uuid(), folderDefinition.id())
                 && FolderManagementUtils::prepareFolder(folderDefinition.localPath())) {
                 // canonicalise again, now that the directory exists
                 folderDefinition.setLocalPath(folderDefinition.localPath());
@@ -280,6 +281,8 @@ bool FolderMan::addFoldersFromConfigByAccount(QSettings &settings, AccountState 
             // missing from this build) doesn't mean the folder is dead: keep its settings for the next launch.
             qCWarning(lcFolderMan) << "Unable to rebuild File Provider folder associated with space display name:" << folderDefinition.displayName()
                                    << ". The folder definition is kept in the configuration.";
+            // its space must not get a second folder meanwhile, see hasKeptFileProviderDefinition()
+            _keptFileProviderSpaces[account->account()->uuid()].insert(folderDefinition.spaceId());
             settings.endGroup(); // folder alias
             continue;
         }
@@ -362,8 +365,9 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         settings.beginGroup("Accounts");
 
         // File Provider folders get their local (stub) path in addFolderFromScratch and have no sync root
-        const bool useFileProvider = (useVfs && VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider)
-            || accountUsesFileProvider(accountState->account()->uuid());
+        const QUuid accountId = accountState->account()->uuid();
+        const bool fileProviderAvailable = VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider;
+        const bool useFileProvider = (useVfs && fileProviderAvailable) || accountUsesFileProvider(accountId);
 
         // prepare the root - reality check this as I think the user can change this from default? Yes they can but not for auto-loaded
         // folders eg on account creation, which is what is happening here.
@@ -377,6 +381,15 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         }
 
         for (auto *space : std::as_const(spaces)) {
+            if (hasKeptFileProviderDefinition(accountId, space->id())) {
+                qCInfo(lcFolderMan) << "Not adding a folder for space" << space->displayName() << ": it has a File Provider folder that could not be loaded";
+                continue;
+            }
+            if (useFileProvider && !fileProviderAvailable) {
+                qCWarning(lcFolderMan) << "Not adding a folder for space" << space->displayName()
+                                       << ": the account uses the File Provider, which is not available";
+                continue;
+            }
             FolderDefinition folderDef(space->webDavUrl(), space->id(), space->displayName());
 
             folderDef.setPriority(space->sortPriority());
@@ -469,6 +482,9 @@ void FolderMan::onSpacesAdded(const QUuid &accountId, QList<GraphApi::Space *> s
         else if (_folders.contains(accountId) && _folders[accountId].contains(space->id())) {
             newUnsyncedSpaces.remove(space);
             _folders[accountId][space->id()]->setAvailable(true);
+        } else if (hasKeptFileProviderDefinition(accountId, space->id())) {
+            // neither offered nor added: the space already has a folder, it just couldn't be loaded
+            newUnsyncedSpaces.remove(space);
         }
     }
 
@@ -683,6 +699,10 @@ void FolderMan::setSyncEnabled(bool enabled)
 
 void FolderMan::slotRemoveFoldersForAccount(AccountState *accountState)
 {
+    if (accountState && accountState->account()) {
+        // their settings are removed with the account
+        _keptFileProviderSpaces.remove(accountState->account()->uuid());
+    }
     if (!accountState || !accountState->account() || !_folders.contains(accountState->account()->uuid())) {
         return;
     }
@@ -1265,9 +1285,17 @@ bool FolderMan::isSpaceSynced(GraphApi::Space *space) const
 
 bool FolderMan::accountUsesFileProvider(const QUuid &accountId) const
 {
+    if (!_keptFileProviderSpaces.value(accountId).isEmpty()) {
+        return true;
+    }
     const auto accountFolders = _folders.value(accountId);
     return std::any_of(accountFolders.cbegin(), accountFolders.cend(),
         [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; });
+}
+
+bool FolderMan::hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const
+{
+    return _keptFileProviderSpaces.value(accountId).contains(spaceId);
 }
 
 Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefinition &&folderDefinition, bool useVfs)
@@ -1283,7 +1311,8 @@ Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefini
         }
         // the files live in the File Provider domain, the local path is a private stub holding the idle journal
         const QString stubPath = FolderManagementUtils::fileProviderStubPath(accountState->account()->uuid(), folderDefinition.id());
-        if (!FolderManagementUtils::prepareFolder(stubPath)) {
+        if (!FolderManagementUtils::isFileProviderStubPath(stubPath, accountState->account()->uuid(), folderDefinition.id())
+            || !FolderManagementUtils::prepareFolder(stubPath)) {
             return nullptr;
         }
         // set once the directory exists, so the canonical path is resolved

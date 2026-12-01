@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 ownCloud GmbH
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -67,6 +70,60 @@ bool hasFolderWatcher(Folder *folder)
 QString folderSettingsKey(Account *account, const QByteArray &folderId, const QString &key)
 {
     return QStringLiteral("Accounts/%1/Folders/%2/%3").arg(account->groupIndex(), QString::fromUtf8(folderId), key);
+}
+
+// the account's directory in the stub area, which also holds the plugin's items.db
+QString accountDataDir(const QUuid &accountUuid)
+{
+    return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/');
+}
+
+bool writeFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    return file.write("data") == 4;
+}
+
+// Serves GET /graph/v1.0/me/drives with one project drive per (id, webDavUrl), so the account's SpacesManager gets real spaces
+bool serveDrives(Account *account, const QList<std::pair<QString, QUrl>> &drives)
+{
+    auto *am = dynamic_cast<FakeAM *>(account->accessManager());
+    if (!am) {
+        return false;
+    }
+    QJsonArray value;
+    for (const auto &[id, webDavUrl] : drives) {
+        value.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), id}, {QStringLiteral("driveType"), QStringLiteral("project")},
+            {QStringLiteral("root"),
+                // Space::id() is the root's id
+                QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("eTag"), QStringLiteral("\"%1\"").arg(id)},
+                    {QStringLiteral("webDavUrl"), webDavUrl.toString()}}}});
+    }
+    const QByteArray json = QJsonDocument(QJsonObject{{QStringLiteral("value"), value}}).toJson();
+    am->setOverride([am, json](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+        if (op == QNetworkAccessManager::GetOperation && request.url().path().endsWith(QLatin1String("/graph/v1.0/me/drives"))) {
+            return new FakePayloadReply(op, request, json, am);
+        }
+        return nullptr;
+    });
+    return true;
+}
+
+// the number of folder definitions in the settings for the space
+int definitionsForSpace(Account *account, const QString &spaceId)
+{
+    auto settings = ConfigFile::makeQSettings();
+    settings.beginGroup(QStringLiteral("Accounts/%1/Folders").arg(account->groupIndex()));
+    int count = 0;
+    for (const auto &group : settings.childGroups()) {
+        if (settings.value(group + QStringLiteral("/spaceId")).toString() == spaceId) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void saveDefinition(Account *account, const FolderDefinition &definition)
@@ -208,12 +265,17 @@ private Q_SLOTS:
         const QString journal = folder->definition().absoluteJournalPath();
         const QString userVisiblePath = folder->userVisiblePath();
         QVERIFY(QFileInfo::exists(journal));
+        // the plugin's store next to the stubs
+        const QString itemsDb = accountDataDir(account->uuid()) + QStringLiteral("items.db");
+        QVERIFY(writeFile(itemsDb));
 
         folderMan->removeFolderFromGui(folder);
 
         QVERIFY(!folderMan->folder(account->uuid(), spaceId));
         QVERIFY(!QFileInfo::exists(journal));
         QVERIFY(!QFileInfo::exists(stub));
+        QVERIFY(QFileInfo(accountDataDir(account->uuid())).isDir());
+        QVERIFY(QFileInfo::exists(itemsDb));
         // the files the user sees are the plugin's business
         QVERIFY(QFileInfo(userVisiblePath).isDir());
         auto settings = ConfigFile::makeQSettings();
@@ -238,9 +300,121 @@ private Q_SLOTS:
         QVERIFY(QFileInfo(dir.path()).isDir());
     }
 
-    void testReloadKeepsFileProviderFolders()
+    void testRemovalKeepsTheAccountDirectory()
     {
         auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        const QString accountDir = accountDataDir(account->uuid());
+        QVERIFY(QDir().mkpath(accountDir));
+        const QString itemsDb = accountDir + QStringLiteral("items.db");
+        QVERIFY(writeFile(itemsDb));
+
+        // inside the stub area, but the account's directory rather than a stub
+        FolderDefinition definition = TestUtils::createDummyFolderDefinition(account, accountDir);
+        definition.setVirtualFilesMode(Vfs::MacFileProvider);
+        Folder *folder = folderMan->addFolder(accountState.get(), definition);
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        folderMan->removeFolderFromGui(folder);
+        QVERIFY(QFileInfo(accountDir).isDir());
+        QVERIFY(QFileInfo::exists(itemsDb));
+
+        // a folder id that climbs out of the account's directory names no stub
+        FolderDefinition climbing(QByteArrayLiteral(".."), account->davUrl(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Up"));
+        climbing.setLocalPath(accountDir + QStringLiteral(".."));
+        climbing.setJournalPath(SyncJournalDb::makeDbName(climbing.localPath()));
+        climbing.setVirtualFilesMode(Vfs::MacFileProvider);
+        folder = folderMan->addFolder(accountState.get(), climbing);
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        folderMan->removeFolderFromGui(folder);
+        QVERIFY(QFileInfo(accountDir).isDir());
+        QVERIFY(QFileInfo::exists(itemsDb));
+    }
+
+    void testSymlinkedStubIsNotFollowed()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto target = TestUtils::createTempDir();
+        QVERIFY(target.isValid());
+        const QString keep = target.path() + QStringLiteral("/keep.txt");
+        QVERIFY(writeFile(keep));
+
+        // the stub itself is a symlink to a directory elsewhere
+        FolderDefinition definition(account->davUrl(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Linked"));
+        const QString stub = expectedStubPath(account->uuid(), definition.id());
+        QVERIFY(QDir().mkpath(accountDataDir(account->uuid())));
+        QVERIFY(QFile::link(target.path(), QDir::cleanPath(stub)));
+        definition.setLocalPath(stub);
+        definition.setJournalPath(SyncJournalDb::makeDbName(stub));
+        definition.setVirtualFilesMode(Vfs::MacFileProvider);
+
+        Folder *folder = folderMan->addFolder(accountState.get(), definition);
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        folderMan->removeFolderFromGui(folder);
+
+        QVERIFY(QFileInfo(target.path()).isDir());
+        QVERIFY(QFileInfo::exists(keep));
+    }
+
+    void testPauseAndResumeReturnToSuccess()
+    {
+        auto accountState = createDummyAccount();
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        QVERIFY(!folder->canSync());
+    }
+
+    void testInitialFoldersSkipSpacesWithKeptDefinitions()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+
+        // a File Provider definition the last launch couldn't load (no journal path, as if the plugin had been missing)
+        FolderDefinition kept(account->davUrl(), QStringLiteral("space-kept"), QStringLiteral("Kept"));
+        kept.setVirtualFilesMode(Vfs::MacFileProvider);
+        kept.setLocalPath(expectedStubPath(account->uuid(), kept.id()));
+        saveDefinition(account, kept);
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+
+        const QUrl newDavUrl = Utility::concatUrlPath(account->url(), QStringLiteral("/dav/spaces/space-new"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-kept"), kept.webDavUrl()}, {QStringLiteral("space-new"), newDavUrl}}));
+        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
+
+        // initial folders without "use vfs": the kept definition makes the account a File Provider account
+        folderMan->setUpInitialSyncFolders(accountState.get(), false);
+        Q_EMIT account->credentialsFetched();
+
+        QTRY_VERIFY(folderMan->folder(account->uuid(), QStringLiteral("space-new")));
+        Folder *added = folderMan->folder(account->uuid(), QStringLiteral("space-new"));
+        QCOMPARE(added->definition().virtualFilesMode(), Vfs::MacFileProvider);
+        QCOMPARE(added->definition().localPath(), expectedStubPath(account->uuid(), added->id()));
+        QTRY_COMPARE(added->syncResult().status(), SyncResult::Success);
+
+        // the kept space gets no second folder and isn't offered
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+        QCOMPARE(definitionsForSpace(account, QStringLiteral("space-kept")), 1);
+        QTRY_VERIFY(!unsynced.isEmpty());
+        QCOMPARE(unsynced.last().at(1).toInt(), 0);
+        QCOMPARE(unsynced.last().at(2).toInt(), 2);
+    }
+
+    void testReloadKeepsFileProviderFolders()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
         Account *account = accountState->account();
         FolderMan *folderMan = TestUtils::folderMan();
         const QString spaceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -286,6 +460,8 @@ private Q_SLOTS:
         QTRY_VERIFY(reloaded->isReady());
         QVERIFY(!reloaded->canSync());
         QVERIFY(!hasFolderWatcher(reloaded));
+        // its space isn't known yet
+        QCOMPARE(reloaded->syncResult().status(), SyncResult::Unavailable);
 
         QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-broken")));
         QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-dead")));
@@ -294,6 +470,20 @@ private Q_SLOTS:
         QVERIFY(settings.contains(folderSettingsKey(account, folderId, QStringLiteral("localPath"))));
         QCOMPARE(settings.value(folderSettingsKey(account, broken.id(), QStringLiteral("virtualFilesMode"))).toString(), QStringLiteral("macfileprovider"));
         QVERIFY(!settings.contains(folderSettingsKey(account, dead.id(), QStringLiteral("localPath"))));
+
+        // the spaces arrive: the loaded folder becomes available, the kept one is neither added nor offered, a new one is offered
+        const QUrl newDavUrl = Utility::concatUrlPath(account->url(), QStringLiteral("/dav/spaces/space-new"));
+        QVERIFY(serveDrives(account,
+            {{spaceId, reloaded->definition().webDavUrl()}, {QStringLiteral("space-broken"), broken.webDavUrl()}, {QStringLiteral("space-new"), newDavUrl}}));
+        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(!unsynced.isEmpty());
+        QCOMPARE(unsynced.last().at(1).toInt(), 1);
+        QCOMPARE(unsynced.last().at(2).toInt(), 3);
+        QVERIFY(reloaded->isAvailable());
+        QCOMPARE(reloaded->syncResult().status(), SyncResult::Success);
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-broken")));
+        QCOMPARE(definitionsForSpace(account, QStringLiteral("space-broken")), 1);
     }
 
     void testVirtualFilesSwitchRefused()

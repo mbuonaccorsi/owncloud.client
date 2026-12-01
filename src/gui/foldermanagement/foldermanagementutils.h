@@ -73,7 +73,12 @@ public:
      */
     static QString fileProviderStubPath(const QUuid &accountUuid, const QByteArray &folderId);
 
-    /// Whether path is inside <ConfigFile::configPath()>fileprovider/, where all File Provider stub directories live
-    static bool isInFileProviderStubArea(const QString &path);
+    /**
+     * Whether path is exactly fileProviderStubPath(accountUuid, folderId) and may be created or deleted as such.
+     *
+     * False for a folder id that isn't a single path component, and when the stub or any directory between it and
+     * <ConfigFile::configPath()>fileprovider/ (included) is a symlink.
+     */
+    static bool isFileProviderStubPath(const QString &path, const QUuid &accountUuid, const QByteArray &folderId);
 };
 }

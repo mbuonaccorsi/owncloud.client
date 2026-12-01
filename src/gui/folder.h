@@ -548,6 +548,13 @@ private:
 
     void changeVfsMode(Vfs::Mode newMode);
 
+    /** Sets the sync state of a folder whose vfs doesn't use the sync engine.
+     *
+     * Such a folder never syncs, so its state is derived from its conditions alone: Paused if paused, Unavailable if its
+     * space is gone, Success once the vfs has started, NotYetStarted before. A setup error is kept.
+     */
+    void updateEngineLessSyncState();
+
     QPointer<AccountState> _accountState;
     FolderDefinition _definition;
 

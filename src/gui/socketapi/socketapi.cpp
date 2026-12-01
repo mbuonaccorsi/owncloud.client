@@ -762,6 +762,12 @@ SocketApi::FileData SocketApi::FileData::get(const QString &localFile)
     data.folder = FolderMan::instance()->folderForPath(data.localPath, &data.folderRelativePath);
     if (!data.folder)
         return data;
+    // the path of a folder whose vfs doesn't use the sync engine is a private stub, not the user's files: nothing to act on there
+    if (!data.folder->vfs().usesSyncEngine()) {
+        data.folder = nullptr;
+        data.folderRelativePath.clear();
+        return data;
+    }
 
     data.serverRelativePath = QDir(data.folder->remotePath()).filePath(data.folderRelativePath);
     return data;
