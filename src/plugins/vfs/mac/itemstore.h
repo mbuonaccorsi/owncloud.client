@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/ownsql.h"
 #include "common/pinstate.h"
 #include "common/result.h"
 #include "common/vfs.h"
@@ -212,6 +213,34 @@ public:
 
     /// Deletes tombstones with change_seq < belowSeq; anchors before that answer expired. Returns the count, -1 on error.
     int pruneTombstones(qint64 belowSeq);
+
+private:
+    /// Joins the caller's Transaction, or runs a write in its own.
+    class ImplicitTransaction;
+
+    bool beginTransaction();
+    bool commitTransaction();
+    void rollbackTransaction();
+
+    bool setPragmas();
+    bool createSchema();
+    bool loadMeta(qint64 *schemaVersion);
+
+    /// The next change_seq, taken; -1 on error. Call inside a transaction.
+    qint64 takeSeq();
+    /// The last change_seq taken; -1 on error.
+    qint64 lastSeq();
+    /// false on a database error; out is nullopt for an unknown id.
+    bool loadItem(const QString &id, bool includeDeleted, std::optional<StoredItem> *out);
+    /// Tombstones the rows with these ids, one change_seq each; the count, -1 on error.
+    int tombstoneIds(const QStringList &ids);
+    /// The ids of the subtree rooted at id (id included); nullopt on error.
+    std::optional<QStringList> subtreeIds(const QString &id, bool includeDeleted);
+
+    SqlDatabase _db;
+    QString _storeUuid;
+    bool _fresh = false;
+    bool _inTransaction = false;
 };
 
 } // namespace OCC::FileProvider
