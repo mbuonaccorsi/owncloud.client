@@ -5,6 +5,8 @@
 */
 
 #include <QtTest>
+
+#include <memory>
 #include <QTemporaryDir>
 
 #include "filesystem.h"
@@ -12,6 +14,7 @@
 
 #include "common/filesystembase.h"
 #include "common/utility.h"
+#include "common/vfs.h"
 #ifdef Q_OS_WIN
 #include "common/utility_win.h"
 #endif
@@ -346,6 +349,35 @@ private Q_SLOTS:
         QCOMPARE(out.QuadPart, 137930652000000000);
     }
 #endif
+
+    void testVfsModeStrings()
+    {
+        // the strings are stored in users' configs
+        QCOMPARE(enumToString(OCC::Vfs::MacFileProvider), QStringLiteral("macfileprovider"));
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("macfileprovider")), OCC::Vfs::MacFileProvider);
+        // unknown strings (matching is exact) fall back to off
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("nonsense")), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QString()), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("MacFileProvider")), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("suffix")), OCC::Vfs::Off);
+    }
+
+    void testMacFileProviderPluginAvailability()
+    {
+        // holds in builds with and without the plugin: a plugin that is not built is neither available nor preferred
+        const auto &manager = OCC::VfsPluginManager::instance();
+        const bool available = manager.isVfsPluginAvailable(OCC::Vfs::MacFileProvider);
+#ifndef Q_OS_MACOS
+        QVERIFY(!available);
+#endif
+        std::unique_ptr<OCC::Vfs> vfs(manager.createVfsFromPlugin(OCC::Vfs::MacFileProvider, nullptr));
+        QCOMPARE(bool(vfs), available);
+        if (!available) {
+            QVERIFY(manager.preferredVfsModeForNewFolders() != OCC::Vfs::MacFileProvider);
+        }
+        // the default for existing folders never becomes the File Provider
+        QVERIFY(manager.bestAvailableVfsMode() != OCC::Vfs::MacFileProvider);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestUtility)

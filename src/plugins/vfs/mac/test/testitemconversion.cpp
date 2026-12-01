@@ -138,6 +138,73 @@ private Q_SLOTS:
         QCOMPARE(toItem(item, true).caps, readOnly);
     }
 
+    void testMetaRevChangesMetadataVersionOnly()
+    {
+        for (auto item : {file(), dir()}) {
+            const auto before = versionOf(item);
+            item.metaRev += 1;
+            const auto after = versionOf(item);
+            QCOMPARE(after.contentVersion, before.contentVersion);
+            QVERIFY(after.metadataVersion != before.metadataVersion);
+        }
+    }
+
+    void testEtagChangeOfFileChangesBothVersionsWithoutChecksum()
+    {
+        auto item = file();
+        const auto before = versionOf(item);
+        item.etag = QStringLiteral("etag2");
+        QVERIFY(versionOf(item).contentVersion != before.contentVersion);
+        QVERIFY(versionOf(item).metadataVersion != before.metadataVersion);
+    }
+
+    void testFileGetsNoWriteFromDirectoryLetters()
+    {
+        auto item = file();
+        // C and K on a file grant neither writing nor adding (AllowsWriting aliases AllowsAddingSubItems)
+        item.perms = QStringLiteral("DNVRCK");
+        QCOMPARE(toItem(item, true).caps,
+            Capability::AllowsReading | Capability::AllowsEvicting | Capability::AllowsDeleting | Capability::AllowsRenaming | Capability::AllowsReparenting);
+        // W grants writing, and a file stays evictable
+        item.perms = QStringLiteral("WCK");
+        QCOMPARE(toItem(item, true).caps, Capability::AllowsReading | Capability::AllowsEvicting | Capability::AllowsWriting);
+    }
+
+    void testNotWritableGrantsNothingBeyondReading()
+    {
+        auto item = file();
+        item.perms = QStringLiteral("WDNVRCK");
+        QCOMPARE(toItem(item, false).caps, Capability::AllowsReading | Capability::AllowsEvicting);
+        item = dir();
+        item.perms = QStringLiteral("WDNVRCK");
+        QCOMPARE(toItem(item, false).caps, Capability::AllowsReading | Capability::AllowsContentEnumerating);
+    }
+
+    void testSpaceRootNeverRenamesMovesOrDeletes()
+    {
+        auto item = spaceRoot();
+        item.perms = QStringLiteral("WDNVRCK");
+        const auto caps = toItem(item, true).caps;
+        QVERIFY(!caps.testFlag(Capability::AllowsRenaming));
+        QVERIFY(!caps.testFlag(Capability::AllowsReparenting));
+        QVERIFY(!caps.testFlag(Capability::AllowsDeleting));
+        QVERIFY(caps.testFlag(Capability::AllowsAddingSubItems));
+    }
+
+    void testIndividualPermissionLetters()
+    {
+        auto item = file();
+        item.perms = QStringLiteral("N");
+        QCOMPARE(toItem(item, true).caps, Capability::AllowsReading | Capability::AllowsEvicting | Capability::AllowsRenaming);
+        item.perms = QStringLiteral("V");
+        QCOMPARE(toItem(item, true).caps, Capability::AllowsReading | Capability::AllowsEvicting | Capability::AllowsReparenting);
+        item.perms = QStringLiteral("W");
+        QCOMPARE(toItem(item, true).caps, Capability::AllowsReading | Capability::AllowsEvicting | Capability::AllowsWriting);
+        item = dir();
+        item.perms = QStringLiteral("C");
+        QCOMPARE(toItem(item, true).caps, Capability::AllowsReading | Capability::AllowsContentEnumerating | Capability::AllowsAddingSubItems);
+    }
+
     void testPolicy()
     {
         auto item = file();

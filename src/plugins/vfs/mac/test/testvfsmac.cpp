@@ -155,6 +155,48 @@ private Q_SLOTS:
         QVERIFY(vfs.filesystemRoot() != vfs.params().filesystemPath);
     }
 
+    void testTestRootLayoutPerSpace()
+    {
+        auto dir = TestUtils::createTempDir();
+        // a trailing slash in the env var must not double up
+        qputenv(testRootEnv, (dir.path() + QLatin1Char('/')).toUtf8());
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        const QString uuid = account->uuid().toString(QUuid::WithoutBraces);
+        QVERIFY(!uuid.contains(QLatin1Char('{')));
+
+        VfsMac personal;
+        VfsMac project;
+        personal.start(setupParams(account, QStringLiteral("Personal")));
+        project.start(setupParams(account, QStringLiteral("Project X")));
+        QCOMPARE(personal.filesystemRoot(), QDir(dir.path()).filePath(uuid + QStringLiteral("/Personal/")));
+        QCOMPARE(project.filesystemRoot(), QDir(dir.path()).filePath(uuid + QStringLiteral("/Project X/")));
+        QVERIFY(personal.filesystemRoot().endsWith(QLatin1Char('/')));
+        QVERIFY(!personal.filesystemRoot().endsWith(QStringLiteral("//")));
+        QVERIFY(QFileInfo(project.filesystemRoot()).isDir());
+        QVERIFY(!personal.usesSyncEngine());
+        QVERIFY(!personal.socketApiPinStateActionsShown());
+    }
+
+    void testFilesystemRootEmptyAfterFailedStart()
+    {
+        // an unusable test root (a file in the way) reports an error and leaves the root empty
+        auto dir = TestUtils::createTempDir();
+        QFile blocker(dir.path() + QStringLiteral("/blocker"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        qputenv(testRootEnv, blocker.fileName().toUtf8());
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        QSignalSpy error(&vfs, &Vfs::error);
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 0);
+        QCOMPARE(error.count(), 1);
+        QVERIFY(vfs.filesystemRoot().isEmpty());
+    }
+
     void testStartWithoutBackend()
     {
         auto accountState = createDummyAccount();
