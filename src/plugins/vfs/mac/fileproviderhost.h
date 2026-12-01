@@ -38,7 +38,12 @@ public:
     using QObject::QObject;
     ~FileProviderHost() override = default;
 
-    /// Adds the domain, or finds it already present.
+    /** Adds the domain, or finds it already present.
+     *
+     * Does not dial the extension: after a successful addDomain() the caller
+     * must call connectBackend(), also when re-adding a removed domain and to
+     * recover from a failed removeDomain().
+     */
     virtual void addDomain(const QString &displayName, std::function<void(const QString &error)> completion) = 0;
 
     /// Removes the domain. preservedPath is where kept data went, empty if none.
@@ -49,9 +54,18 @@ public:
 
     /** Serves backend to the extension.
      *
-     * Dials now, and dials again when the extension rings the bell or the
-     * connection is invalidated. The backend is not owned and must stay valid
-     * until it is replaced or connectBackend(nullptr) is called.
+     * Call it after a successful addDomain(): at first setup, after re-adding a
+     * removed domain, and after a failed removeDomain() (neither addDomain() nor
+     * removeDomain() dials). The host dials the extension only on three
+     * triggers: this call, the extension's bell, and reconnectDomain(). Each trigger makes at
+     * most 3 attempts, with backoff, then stops until the next trigger; a bell
+     * while a dial is in flight is coalesced into it. A connection that is
+     * interrupted or invalidated emits backendDisconnected() and is not dialled
+     * again until the next trigger. While disconnected, reportTransferProgress()
+     * and requestExtensionTermination() do nothing.
+     *
+     * The backend is not owned and must stay valid until it is replaced or
+     * connectBackend(nullptr) is called.
      */
     virtual void connectBackend(BackendService *backend) = 0;
 
