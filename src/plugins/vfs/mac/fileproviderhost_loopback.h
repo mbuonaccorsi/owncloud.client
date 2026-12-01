@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 ownCloud GmbH
+
+#pragma once
+
+#include "fileproviderhost.h"
+
+#include <QStringList>
+
+namespace OCC::FileProvider {
+
+/** A host for tests: the domain is a plain directory, and every call is recorded.
+ *
+ * createFileProviderHost() returns it when OWNCLOUD_FILEPROVIDER_TEST_ROOT is set.
+ * The domain root is <test root>/<domainId>/. Completions are invoked synchronously;
+ * connectBackend() emits backendConnected() / backendDisconnected() synchronously.
+ *
+ * calls() holds one entry per call, in order:
+ *   addDomain(<displayName>)            removeDomain(RemoveAll|PreserveDirtyUserData)
+ *   domainRootPath()                    connectBackend() / connectBackend(nullptr)
+ *   signalEnumerator(<containerId>)     evictItem(<id>)
+ *   requestDownload(<id>)               disconnectDomain(<reason>, temporary|permanent)
+ *   reconnectDomain()                   signalErrorResolved(<ErrorCode name>)
+ *   reportTransferProgress(<transferId>, <completed>, <total>)
+ *   requestExtensionTermination(<reason>)
+ */
+class LoopbackFileProviderHost : public FileProviderHost
+{
+    Q_OBJECT
+
+public:
+    LoopbackFileProviderHost(const QString &domainId, const QString &testRoot, QObject *parent);
+    ~LoopbackFileProviderHost() override;
+
+    void addDomain(const QString &displayName, std::function<void(const QString &error)> completion) override;
+    void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) override;
+    void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override;
+    void connectBackend(BackendService *backend) override;
+    void signalEnumerator(const QString &containerId) override;
+    void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
+    void requestDownload(const QString &id) override;
+    void disconnectDomain(const QString &reason, bool temporary) override;
+    void reconnectDomain() override;
+    void signalErrorResolved(ErrorCode code) override;
+    void reportTransferProgress(const QString &transferId, qint64 completed, qint64 total) override;
+    void requestExtensionTermination(const QString &reason) override;
+
+    /// The recorded calls, see above.
+    QStringList calls() const;
+    void clearCalls();
+
+    /// The connected backend, for tests that play the extension; nullptr when none.
+    BackendService *backend() const;
+    /// <test root>/<domainId>/, ending with '/'.
+    QString rootPath() const;
+    /// Between a successful addDomain() and removeDomain().
+    bool isDomainAdded() const;
+    /// The display name of the last addDomain().
+    QString displayName() const;
+
+    /// The name of an error code, as recorded by signalErrorResolved().
+    static QString errorCodeName(ErrorCode code);
+
+private:
+    QString _rootPath;
+    QString _displayName;
+    QStringList _calls;
+    BackendService *_backend = nullptr;
+    bool _domainAdded = false;
+};
+
+} // namespace OCC::FileProvider
