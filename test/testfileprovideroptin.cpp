@@ -18,6 +18,7 @@
 #include "configfile.h"
 #include "folderman.h"
 #include "folderwizard/folderwizard.h"
+#include "graphapi/spacesmanager.h"
 #include "newaccountwizard/advancedsettingspagecontroller.h"
 #include "newaccountwizard/newaccountmodel.h"
 #include "theme.h"
@@ -333,20 +334,23 @@ private Q_SLOTS:
         QTest::addColumn<bool>("showLocalPathPage");
         QTest::addColumn<bool>("showSelectiveSyncPage");
         QTest::addColumn<Vfs::Mode>("localVfsMode");
+        QTest::addColumn<bool>("fileProviderUnavailable");
 
         // as before the File Provider
-        QTest::newRow("off") << Vfs::Off << false << false << false << true << true << Vfs::Off;
-        QTest::newRow("off, theme forces vfs") << Vfs::Off << true << false << false << true << true << Vfs::Off;
-        QTest::newRow("cfapi") << Vfs::WindowsCfApi << false << false << false << true << true << Vfs::WindowsCfApi;
-        QTest::newRow("cfapi, theme forces vfs") << Vfs::WindowsCfApi << true << false << false << true << false << Vfs::WindowsCfApi;
+        QTest::newRow("off") << Vfs::Off << false << false << false << true << true << Vfs::Off << false;
+        QTest::newRow("off, theme forces vfs") << Vfs::Off << true << false << false << true << true << Vfs::Off << false;
+        QTest::newRow("cfapi") << Vfs::WindowsCfApi << false << false << false << true << true << Vfs::WindowsCfApi << false;
+        QTest::newRow("cfapi, theme forces vfs") << Vfs::WindowsCfApi << true << false << false << true << false << Vfs::WindowsCfApi << false;
         // the account decides, never mixed
-        QTest::newRow("file provider, classic account") << Vfs::MacFileProvider << false << false << false << true << true << Vfs::Off;
+        QTest::newRow("file provider, classic account") << Vfs::MacFileProvider << false << false << false << true << true << Vfs::Off << false;
         // the theme applies when the account is created only
-        QTest::newRow("file provider, classic account, theme forces vfs") << Vfs::MacFileProvider << true << false << false << true << true << Vfs::Off;
-        QTest::newRow("file provider account") << Vfs::MacFileProvider << false << true << true << false << false << Vfs::Off;
-        QTest::newRow("file provider account, theme forces vfs") << Vfs::MacFileProvider << true << true << true << false << false << Vfs::Off;
-        // the File Provider plugin is gone: the wizard offers what is there
-        QTest::newRow("file provider account, plugin missing") << Vfs::Off << false << true << false << true << true << Vfs::Off;
+        QTest::newRow("file provider, classic account, theme forces vfs") << Vfs::MacFileProvider << true << false << false << true << true << Vfs::Off << false;
+        QTest::newRow("file provider account") << Vfs::MacFileProvider << false << true << true << false << false << Vfs::Off << false;
+        QTest::newRow("file provider account, theme forces vfs") << Vfs::MacFileProvider << true << true << true << false << false << Vfs::Off << false;
+        // the File Provider plugin is gone: no classic folder in the account, no folder at all
+        QTest::newRow("file provider account, plugin missing") << Vfs::Off << false << true << false << false << false << Vfs::Off << true;
+        QTest::newRow("file provider account, plugin missing, theme forces vfs") << Vfs::Off << true << true << false << false << false << Vfs::Off << true;
+        QTest::newRow("file provider account, cfapi only") << Vfs::WindowsCfApi << false << true << false << false << false << Vfs::Off << true;
     }
 
     void testFolderWizardSetup()
@@ -360,6 +364,7 @@ private Q_SLOTS:
         QTEST(setup.showLocalPathPage, "showLocalPathPage");
         QTEST(setup.showSelectiveSyncPage, "showSelectiveSyncPage");
         QTEST(setup.localVfsMode, "localVfsMode");
+        QTEST(setup.fileProviderUnavailable, "fileProviderUnavailable");
     }
 
     void testFolderWizardFileProviderResult()
@@ -505,6 +510,56 @@ private Q_SLOTS:
         QVERIFY(setup.showLocalPathPage);
         QVERIFY(setup.localVfsMode != Vfs::MacFileProvider);
         folderMan->removeFolderFromGui(folder);
+    }
+
+    void testKeptSpaceIsSynced()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+
+        // a File Provider definition the launch couldn't load (no journal path, as when the plugin is missing): kept in the settings
+        FolderDefinition kept(Utility::concatUrlPath(account->url(), QStringLiteral("/dav/spaces/space-kept")), QStringLiteral("space-kept"), QStringLiteral("Kept"));
+        kept.setVirtualFilesMode(Vfs::MacFileProvider);
+        kept.setLocalPath(ConfigFile::configPath() + QStringLiteral("fileprovider/") + account->uuid().toString(QUuid::WithoutBraces) + QLatin1Char('/')
+            + QString::fromUtf8(kept.id()) + QLatin1Char('/'));
+        {
+            auto settings = ConfigFile::makeQSettings();
+            settings.beginGroup(QStringLiteral("Accounts/%1/Folders/%2").arg(account->groupIndex(), QString::fromUtf8(kept.id())));
+            FolderDefinition::save(settings, kept);
+        }
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+
+        QVERIFY(serveDrives(account, {QStringLiteral("space-kept"), QStringLiteral("space-other")}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-kept")));
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-other")));
+
+        // the kept space is synced (the spaces list doesn't offer it), the other one isn't
+        QVERIFY(folderMan->isSpaceSynced(account->spacesManager()->space(QStringLiteral("space-kept"))));
+        QVERIFY(!folderMan->isSpaceSynced(account->spacesManager()->space(QStringLiteral("space-other"))));
+    }
+
+    void testFileProviderAccountGetsNoClassicFolder()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        folderMan->setAccountUsesFileProvider(accountState.get(), true);
+
+        // what the folder wizard of a classic account would hand over
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        auto description = wizardDescription(account, QStringLiteral("space-classic"), {});
+        description.localPath = dir.path() + QStringLiteral("/classic");
+        folderMan->addFolderFromGui(accountState.get(), description);
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-classic")));
+        QVERIFY(folderMan->foldersForAccount(account->uuid()).isEmpty());
+
+        // the refusing wizard's empty result, too
+        folderMan->addFolderFromGui(accountState.get(), FolderMan::SyncConnectionDescription{});
+        QVERIFY(folderMan->foldersForAccount(account->uuid()).isEmpty());
     }
 };
 

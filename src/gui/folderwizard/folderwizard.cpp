@@ -33,13 +33,37 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QLabel>
 #include <QMessageBox>
 #include <QUrl>
+#include <QVBoxLayout>
 
 
 namespace OCC {
 
 Q_LOGGING_CATEGORY(lcFolderWizard, "gui.folderwizard", QtInfoMsg)
+
+namespace {
+    // shown instead of the spaces when the account's folders use the File Provider and this build can't load it: never complete
+    class FileProviderUnavailablePage : public QWizardPage
+    {
+    public:
+        explicit FileProviderUnavailablePage(QWidget *parent)
+            : QWizardPage(parent)
+        {
+            auto *label = new QLabel(FolderWizard::tr("The folders of this account use the macOS File Provider, which is not available in this "
+                                                      "version of %1. No folder can be added to the account until it is.")
+                                         .arg(Theme::instance()->appNameGUI()),
+                this);
+            label->setWordWrap(true);
+            auto *layout = new QVBoxLayout(this);
+            layout->addWidget(label);
+            layout->addStretch(1);
+        }
+
+        bool isComplete() const override { return false; }
+    };
+}
 
 QString FolderWizardPrivate::formatWarnings(const QStringList &warnings, bool isError)
 {
@@ -85,6 +109,13 @@ FolderWizardPrivate::FolderWizardPrivate(FolderWizard *q, Account *account)
     , _folderWizardSourcePage(nullptr)
     , _folderWizardSelectiveSyncPage(nullptr)
 {
+    // mixing classic folders into the account is no way out
+    if (_setup.fileProviderUnavailable) {
+        qCWarning(lcFolderWizard) << "The account's folders use the File Provider, which is not available: no folder can be added";
+        q->setPage(FolderWizard::Page_Space, new FileProviderUnavailablePage(q));
+        return;
+    }
+
     if (_account) {
         _spacesPage = new SpacesPage(account->spacesManager(), q);
         q->setPage(FolderWizard::Page_Space, _spacesPage);
@@ -177,6 +208,12 @@ void FolderWizard::sendResult()
 FolderMan::SyncConnectionDescription FolderWizard::result()
 {
     Q_D(FolderWizard);
+    // its only page never completes, so this is a safety net: an empty description, which FolderMan refuses for the account
+    if (d->_setup.fileProviderUnavailable) {
+        qCWarning(lcFolderWizard) << "No result: the account's folders use the File Provider, which is not available";
+        return {};
+    }
+
     // the files live in the File Provider domain: FolderMan gives the folder its (stub) local path, there is no selective sync
     if (d->_setup.useFileProvider) {
         // clang-format off

@@ -56,6 +56,8 @@ public:
         bool showSelectiveSyncPage = true;
         /// the vfs mode a folder with a local path can use
         Vfs::Mode localVfsMode = Vfs::Off;
+        /// the account's folders use the File Provider, which this build can't load: the wizard adds no folder at all
+        bool fileProviderUnavailable = false;
     };
 
     /**
@@ -67,6 +69,12 @@ public:
     static Setup setup(Vfs::Mode mode, bool themeForcesVfs, bool accountUsesFileProvider)
     {
         Setup setup;
+        if (accountUsesFileProvider && mode != Vfs::MacFileProvider) {
+            setup.fileProviderUnavailable = true;
+            setup.showLocalPathPage = false;
+            setup.showSelectiveSyncPage = false;
+            return setup;
+        }
         setup.useFileProvider = mode == Vfs::MacFileProvider && accountUsesFileProvider;
         setup.localVfsMode = mode == Vfs::MacFileProvider ? Vfs::Off : mode;
         setup.showLocalPathPage = !setup.useFileProvider;

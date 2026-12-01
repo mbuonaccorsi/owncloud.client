@@ -1291,7 +1291,8 @@ void FolderMan::updateMoveToTrash(bool trashIt)
 
 bool FolderMan::isSpaceSynced(GraphApi::Space *space) const
 {
-    return (space && folder(space->accountId(), space->id()) != nullptr);
+    // a kept File Provider definition is the space's folder, it just couldn't be loaded
+    return (space && (folder(space->accountId(), space->id()) != nullptr || hasKeptFileProviderDefinition(space->accountId(), space->id())));
 }
 
 bool FolderMan::accountUsesFileProvider(const QUuid &accountId) const
@@ -1386,6 +1387,14 @@ void FolderMan::addFolderFromGui(AccountState *accountState, const SyncConnectio
 {
     if (!accountState || !accountState->account())
         return;
+
+    // no mixed accounts: every folder of a File Provider account is a File Provider folder, or there is none
+    if (accountUsesFileProvider(accountState->account()->uuid())
+        && !(description.useVirtualFiles && VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider)) {
+        qCWarning(lcFolderMan) << "Not adding a folder for space" << description.displayName
+                               << ": the account's folders use the File Provider, the new one would not";
+        return;
+    }
 
     setSyncEnabled(false);
 

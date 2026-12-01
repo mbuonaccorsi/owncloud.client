@@ -67,7 +67,10 @@ void AccountFoldersController::onUnsyncedSpaceCountChanged(const QUuid &accountI
     if (accountId != _accountId)
         return;
 
-    _view->enableAddFolder(unsyncedSpaceCount > 0);
+    // a File Provider account can't get folders while this build can't load the File Provider, see FolderWizard::Setup
+    const bool fileProviderUnavailable = FolderMan::instance()->accountUsesFileProvider(_accountId)
+        && VfsPluginManager::instance().preferredVfsModeForNewFolders() != Vfs::MacFileProvider;
+    _view->enableAddFolder(unsyncedSpaceCount > 0 && !fileProviderUnavailable);
     // sometimes we have folders that are related to a space which has been removed server side. Because of this,
     // sometimes the total "synced" count can be larger than the space count, so min the diff to get something reasonable
     int reasonableCount = qMin(totalSpaceCount - unsyncedSpaceCount, totalSpaceCount);
