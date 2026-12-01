@@ -258,6 +258,10 @@ void SpaceBackend::onScanFinished(const Error &error, bool changed)
         return;
     }
     recordWithheld(_scanner->lastWithheld());
+    if (_scanner->followUpNeeded()) {
+        // the pass skipped what changed while it walked
+        _scanQueued = true;
+    }
     if (changed) {
         signalWorkingSet();
     }
@@ -384,7 +388,8 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
             takePending(requestId);
             if (error) {
                 if (error.code == ErrorCode::NoSuchItem) {
-                    forget(containerId);
+                    // maybe renamed or moved rather than deleted: a scan decides, nothing is tombstoned here
+                    requestScan();
                 }
                 completion(error, {}, {});
                 return;
@@ -396,9 +401,19 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
                 completion({ErrorCode::CannotSynchronize, tr("The folder changed on the server, please try again"), {}}, {}, {});
                 return;
             }
-            const auto result = applyListings(_store, _space, {DirectoryListing{containerId, self, children, true}}, true, QString());
+            DirectoryListing listing;
+            listing.dirId = containerId;
+            listing.self = self;
+            listing.children = children;
+            const auto result = applyListings(_store, _space, {listing}, ApplyOptions{});
             if (!result.ok) {
                 completion({ErrorCode::CannotSynchronize, tr("Could not store the folder listing"), {}}, {}, {});
+                return;
+            }
+            if (result.skipped) {
+                // tombstoned while it was listed
+                requestScan();
+                completion(noSuchItem(containerId), {}, {});
                 return;
             }
             recordWithheld(result.withheld);

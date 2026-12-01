@@ -10,6 +10,7 @@
 
 #include <QtTest>
 
+#include <functional>
 #include <memory>
 
 using namespace OCC;
@@ -52,6 +53,15 @@ QString idOf(FileInfo &remote, const QString &path)
     return info ? QString::fromUtf8(info->fileId) : QString();
 }
 
+QStringList idsOf(const QList<StoredItem> &items)
+{
+    QStringList ids;
+    for (const auto &item : items) {
+        ids.append(item.id);
+    }
+    return ids;
+}
+
 RemoteItem remoteItem(const QString &id, const QString &name, bool isDir = false)
 {
     RemoteItem item;
@@ -61,6 +71,23 @@ RemoteItem remoteItem(const QString &id, const QString &name, bool isDir = false
     item.isDir = isDir;
     item.perms = RemotePermissions::fromServerString(QStringLiteral("RDNVCKW"));
     return item;
+}
+
+/// An unguarded listing of the directory dirId with these children.
+DirectoryListing listingOf(const QString &dirId, const QList<RemoteItem> &children)
+{
+    DirectoryListing listing;
+    listing.dirId = dirId;
+    listing.self = remoteItem(dirId, QString(), true);
+    listing.children = children;
+    return listing;
+}
+
+ApplyOptions withLastRootEtag(const QString &etag)
+{
+    ApplyOptions options;
+    options.lastRootEtag = etag;
+    return options;
 }
 
 /// A Space backed by a FakeAM account and a real ItemStore, scanned with a RemoteChangeScanner.
@@ -77,6 +104,11 @@ public:
                 verb = "GET";
             }
             requests.append({verb, getFilePathFromUrl(request.url()), request.rawHeader("Depth")});
+            if (onRequest) {
+                // may replace itself
+                const auto hook = onRequest;
+                hook(getFilePathFromUrl(request.url()));
+            }
             return nullptr;
         });
         _scanner = std::make_unique<RemoteChangeScanner>(account(), spaceId, &_store);
@@ -132,6 +164,13 @@ public:
             if (!_store.item(id) || !_store.setChildrenEtag(id, QStringLiteral("seed"))) {
                 return false;
             }
+            // the walk reaches dir only through ancestors that look changed
+            const auto components = dir.split(QLatin1Char('/'));
+            for (qsizetype i = 1; i < components.size(); ++i) {
+                if (!_store.setChildrenEtag(idOf(remote(), components.mid(0, i).join(QLatin1Char('/'))), QStringLiteral("seed"))) {
+                    return false;
+                }
+            }
             resetLastRootEtag();
             if (!scan() || lastError) {
                 return false;
@@ -153,6 +192,8 @@ public:
     std::optional<StoredItem> row(const QString &path) { return _store.item(idOf(remote(), path)); }
 
     QList<Request> requests;
+    /// Called with the path of each request, before it is answered: changes made here happen "while the scan walks".
+    std::function<void(const QString &path)> onRequest;
     int finishedCount = 0;
     int walkingCount = 0;
     Error lastError;
@@ -385,6 +426,8 @@ private Q_SLOTS:
         const QString c1Id = idOf(space.remote(), QStringLiteral("C/c1"));
         const QString c2Id = idOf(space.remote(), QStringLiteral("C/c2"));
         const QString cChildrenEtag = space.row(QStringLiteral("C"))->childrenEtag;
+        const QString aChildrenEtag = space.row(QStringLiteral("A"))->childrenEtag;
+        const QString a2Before = idOf(space.remote(), QStringLiteral("A/a2"));
 
         space.remote().insert(QStringLiteral("A/new"), 3_B);
         space.remote().remove(QStringLiteral("A/a2"));
@@ -396,24 +439,251 @@ private Q_SLOTS:
 
         // last_root_etag untouched: the next poll retries
         QCOMPARE(space.lastRootEtag(), lastRootEtag);
-        // what was listed is committed and delivered
+        // the upserts of what was listed are committed and delivered
         QVERIFY(space.lastChanged);
         QVERIFY(space.row(QStringLiteral("A/new")));
-        QVERIFY(!space.store().item(idOf(space.remote(), QStringLiteral("A/a2"))));
-        // C's rows are as before
+        // but nothing is deleted on the strength of a partial view
+        QVERIFY(space.store().item(a2Before));
         QVERIFY(space.store().item(c1Id));
         QVERIFY(space.store().item(c2Id));
         QCOMPARE(space.row(QStringLiteral("C"))->childrenEtag, cChildrenEtag);
-        // no children_etag was recorded, so the next pass lists A again
-        QVERIFY(space.row(QStringLiteral("A"))->childrenEtag != QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+        // no children_etag was recorded, not even for A, so the next pass lists A again
+        QCOMPARE(space.row(QStringLiteral("A"))->childrenEtag, aChildrenEtag);
 
         fakeAm(space.account())->errorPaths().clear();
         space.requests.clear();
         QVERIFY(space.scan());
         QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
         QCOMPARE(propfindPaths(space.requests), QStringList({QString(), QStringLiteral("A"), QStringLiteral("C")}));
+        QVERIFY(!space.store().item(a2Before));
         QVERIFY(!space.store().item(c1Id));
         QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+        QCOMPARE(space.row(QStringLiteral("A"))->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+    }
+
+    void testMoveIntoAFailedDirectoryLosesNothing()
+    {
+        // a listed D moves from A to C while C's listing fails: nothing may be tombstoned
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/D"));
+        remote.insert(QStringLiteral("A/D/d1"), 4_B);
+        remote.insert(QStringLiteral("A/D/d2"), 4_B);
+        remote.mkdir(QStringLiteral("C"));
+        remote.insert(QStringLiteral("C/c1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/D"), QStringLiteral("C")}));
+        const QString dId = idOf(space.remote(), QStringLiteral("A/D"));
+        const QString d1Id = idOf(space.remote(), QStringLiteral("A/D/d1"));
+        QVERIFY(space.store().item(d1Id));
+        const QByteArray anchor = space.store().currentAnchor();
+
+        space.remote().rename(QStringLiteral("A/D"), QStringLiteral("C/D"));
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 500);
+        QVERIFY(space.scan());
+        QCOMPARE(space.lastError.code, ErrorCode::CannotSynchronize);
+        QVERIFY(space.store().item(dId));
+        QVERIFY(space.store().item(d1Id));
+        QVERIFY(space.store().changesSince(anchor, 100).deletedIds.isEmpty());
+
+        fakeAm(space.account())->errorPaths().clear();
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QCOMPARE(space.store().item(dId)->parentId, idOf(space.remote(), QStringLiteral("C")));
+        QVERIFY(space.store().item(d1Id));
+        QCOMPARE(space.store().relativePath(d1Id), QStringLiteral("C/D/d1"));
+        // D stays listed: a later change inside it is still found
+        QVERIFY(!space.store().item(dId)->childrenEtag.isNull());
+        const auto batch = space.store().changesSince(anchor, 100);
+        QVERIFY(batch.deletedIds.isEmpty());
+        QCOMPARE(idsOf(batch.updated), QStringList({dId}));
+
+        space.remote().insert(QStringLiteral("C/D/d3"), 1_B);
+        QVERIFY(space.scan());
+        QVERIFY(space.row(QStringLiteral("C/D/d3")));
+    }
+
+    void testRevivedDirectoryIsUnlisted()
+    {
+        // D was tombstoned (e.g. after a 404 on its old path) and comes back under its new name
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/D"));
+        remote.insert(QStringLiteral("A/D/d1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/D")}));
+        const QString dId = idOf(space.remote(), QStringLiteral("A/D"));
+        const QString d1Id = idOf(space.remote(), QStringLiteral("A/D/d1"));
+        QVERIFY(!space.store().item(dId)->childrenEtag.isNull());
+
+        space.remote().rename(QStringLiteral("A/D"), QStringLiteral("A/E"));
+        QCOMPARE(space.store().tombstoneSubtree(dId), 2);
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+
+        // revived under its new name, but unlisted: the system enumerates it again instead of
+        // trusting an empty listing, and the scan never treats it as listed
+        const auto d = space.store().item(dId);
+        QVERIFY(d);
+        QCOMPARE(d->name, QStringLiteral("E"));
+        QVERIFY(d->childrenEtag.isNull());
+        QVERIFY(!space.store().item(d1Id));
+
+        // a change inside it is not walked into (nobody listed it), the scan stays clean
+        space.remote().insert(QStringLiteral("A/E/d2"), 1_B);
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QCOMPARE(propfindPaths(space.requests), QStringList({QString(), QStringLiteral("A")}));
+    }
+
+    void testDirectoryChangedDuringTheWalkIsNotOverwritten()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString aId = idOf(space.remote(), QStringLiteral("A"));
+        const QString lastRootEtag = space.lastRootEtag();
+        const QString cChildrenEtag = space.row(QStringLiteral("C"))->childrenEtag;
+        space.remote().setContents(QStringLiteral("A/a1"), 10_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        // after the scan listed A, a remote add under A is stored by enumerateItems(A)
+        space.onRequest = [&](const QString &path) {
+            if (path != QStringLiteral("C")) {
+                return;
+            }
+            space.onRequest = nullptr;
+            space.remote().insert(QStringLiteral("A/new"), 3_B);
+            const FileInfo *a = space.remote().find(QStringLiteral("A"));
+            const FileInfo *added = space.remote().find(QStringLiteral("A/new"));
+            StoredItem row;
+            row.id = QString::fromUtf8(added->fileId);
+            row.spaceId = spaceId;
+            row.parentId = aId;
+            row.name = QStringLiteral("new");
+            row.size = 3;
+            row.etag = QString::fromUtf8(added->etag);
+            QVERIFY(space.store().upsert(row) > 0);
+            // the rest of that listing: a1's edit
+            auto a1 = *space.store().item(idOf(space.remote(), QStringLiteral("A/a1")));
+            a1.size = 10;
+            a1.etag = QString::fromUtf8(space.remote().find(QStringLiteral("A/a1"))->etag);
+            QVERIFY(space.store().upsert(a1) > 0);
+            QVERIFY(space.store().setChildrenEtag(aId, QString::fromUtf8(a->etag)));
+        };
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QCOMPARE(propfindPaths(space.requests), QStringList({QString(), QStringLiteral("A"), QStringLiteral("C")}));
+
+        // A's older listing was skipped whole: the newer row survives
+        QVERIFY(space.row(QStringLiteral("A/new")));
+        QCOMPARE(space.row(QStringLiteral("A"))->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+        // C's listing is applied
+        QCOMPARE(space.row(QStringLiteral("C/c1"))->size, 10);
+        // the pass is incomplete: no children_etag, no last_root_etag, another pass wanted
+        QVERIFY(space.scanner().followUpNeeded());
+        QCOMPARE(space.lastRootEtag(), lastRootEtag);
+        QCOMPARE(space.row(QStringLiteral("C"))->childrenEtag, cChildrenEtag);
+
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(!space.scanner().followUpNeeded());
+        QVERIFY(space.row(QStringLiteral("A/new")));
+        QCOMPARE(space.row(QStringLiteral("A/a1"))->size, 10);
+        QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+    }
+
+    void testRowChangedDuringTheWalkIsNotOverwritten()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString a1Id = idOf(space.remote(), QStringLiteral("A/a1"));
+        space.remote().setContents(QStringLiteral("A/a1"), 10_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        // after the scan listed A, a1 changes again and fetchContents stores the newer version
+        space.onRequest = [&](const QString &path) {
+            if (path != QStringLiteral("C")) {
+                return;
+            }
+            space.onRequest = nullptr;
+            space.remote().setContents(QStringLiteral("A/a1"), 20_B);
+            space.remote().find(QStringLiteral("A/a1"))->checksums = "SHA1:fetched";
+            auto row = *space.store().item(a1Id);
+            row.size = 20;
+            row.etag = QString::fromUtf8(space.remote().find(QStringLiteral("A/a1"))->etag);
+            row.checksum = "SHA1:fetched";
+            QVERIFY(space.store().upsert(row) > 0);
+        };
+        const QByteArray anchor = space.store().currentAnchor();
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+
+        const auto a1 = space.store().item(a1Id);
+        QCOMPARE(a1->size, 20);
+        QCOMPARE(a1->checksum, QByteArray("SHA1:fetched"));
+        QVERIFY(space.scanner().followUpNeeded());
+        // the other rows of A's listing were applied; a1 reported once, with its newer version
+        const auto batch = space.store().changesSince(anchor, 100);
+        QCOMPARE(idsOf(batch.updated).count(a1Id), 1);
+        QCOMPARE(space.row(QStringLiteral("C/c1"))->size, 10);
+    }
+
+    void testRowChangedDuringTheWalkIsNotTombstoned()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString a2Id = idOf(space.remote(), QStringLiteral("A/a2"));
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        // after the scan listed A (without a2), a2's row is written again (here: pinned)
+        space.onRequest = [&](const QString &path) {
+            if (path != QStringLiteral("C")) {
+                return;
+            }
+            space.onRequest = nullptr;
+            QVERIFY(space.store().setPin(a2Id, PinState::AlwaysLocal) > 0);
+        };
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(space.store().item(a2Id));
+        QVERIFY(space.scanner().followUpNeeded());
+
+        // the follow-up pass, with nothing changing meanwhile, deletes it
+        QVERIFY(space.scan());
+        QVERIFY(!space.scanner().followUpNeeded());
+        QVERIFY(!space.store().item(a2Id));
+    }
+
+    void testDirectoryTombstonedDuringTheWalkGetsNoChildren()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString aId = idOf(space.remote(), QStringLiteral("A"));
+        space.remote().insert(QStringLiteral("A/new"), 1_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        space.onRequest = [&](const QString &path) {
+            if (path != QStringLiteral("C")) {
+                return;
+            }
+            space.onRequest = nullptr;
+            QVERIFY(space.store().tombstoneSubtree(aId) > 0);
+        };
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(space.scanner().followUpNeeded());
+        // no rows under a tombstone, and A isn't revived by the stale root listing either
+        QVERIFY(!space.store().item(idOf(space.remote(), QStringLiteral("A/new")), true));
+        QVERIFY(!space.store().item(aId));
+
+        // the follow-up revives A, unlisted
+        QVERIFY(space.scan());
+        QVERIFY(space.store().item(aId));
+        QVERIFY(space.store().item(aId)->childrenEtag.isNull());
     }
 
     void testFailedRootListingWritesNothing()
@@ -551,8 +821,8 @@ private Q_SLOTS:
     void testClashKey()
     {
         QCOMPARE(clashKey(QStringLiteral("Readme.TXT")), clashKey(QStringLiteral("readme.txt")));
-        // NFD and NFC of "é"
-        QCOMPARE(clashKey(QStringLiteral("caf") + QStringLiteral("é")), clashKey(QStringLiteral("café")));
+        // NFD and NFC of "\u00e9"
+        QCOMPARE(clashKey(QStringLiteral("caf") + QStringLiteral("e\u0301")), clashKey(QStringLiteral("caf\u00e9")));
         QVERIFY(clashKey(QStringLiteral("a")) != clashKey(QStringLiteral("b")));
     }
 
@@ -571,16 +841,15 @@ private Q_SLOTS:
         root.isDir = true;
         QVERIFY(store.upsert(root) > 0);
 
-        DirectoryListing listing{QStringLiteral("root"), remoteItem(QStringLiteral("root"), QString(), true),
+        DirectoryListing listing = listingOf(QStringLiteral("root"),
             {remoteItem(QStringLiteral("1"), QStringLiteral("Report.txt")), remoteItem(QStringLiteral("2"), QStringLiteral("report.txt")),
-                remoteItem(QStringLiteral("3"), QStringLiteral("café")), remoteItem(QStringLiteral("4"), QStringLiteral("café")),
-                remoteItem(QStringLiteral("5"), QStringLiteral("other"))},
-            true};
-        auto result = applyListings(&store, space, {listing}, true, QString());
+                remoteItem(QStringLiteral("3"), QStringLiteral("caf\u00e9")), remoteItem(QStringLiteral("4"), QStringLiteral("cafe\u0301")),
+                remoteItem(QStringLiteral("5"), QStringLiteral("other"))});
+        auto result = applyListings(&store, space, {listing}, ApplyOptions{});
         QVERIFY(result.ok);
         QVERIFY(result.changed);
         // the first of each clash in the server's order is kept
-        QCOMPARE(result.withheld.value(QStringLiteral("root")), QStringList({QStringLiteral("report.txt"), QStringLiteral("café")}));
+        QCOMPARE(result.withheld.value(QStringLiteral("root")), QStringList({QStringLiteral("report.txt"), QStringLiteral("cafe\u0301")}));
         QVERIFY(store.item(QStringLiteral("1")));
         QVERIFY(!store.item(QStringLiteral("2"), true));
         QVERIFY(store.item(QStringLiteral("3")));
@@ -593,7 +862,7 @@ private Q_SLOTS:
         // the stored one keeps its place even when the server now lists the other first
         listing.children = {remoteItem(QStringLiteral("2"), QStringLiteral("report.txt")), remoteItem(QStringLiteral("1"), QStringLiteral("Report.txt")),
             remoteItem(QStringLiteral("5"), QStringLiteral("other"))};
-        result = applyListings(&store, space, {listing}, true, QString());
+        result = applyListings(&store, space, {listing}, ApplyOptions{});
         QVERIFY(result.ok);
         QCOMPARE(result.withheld.value(QStringLiteral("root")), QStringList({QStringLiteral("report.txt")}));
         QVERIFY(store.item(QStringLiteral("1")));
@@ -603,7 +872,7 @@ private Q_SLOTS:
 
         // without a clash, nothing is withheld
         listing.children = {remoteItem(QStringLiteral("1"), QStringLiteral("Report.txt")), remoteItem(QStringLiteral("5"), QStringLiteral("other"))};
-        result = applyListings(&store, space, {listing}, true, QStringLiteral("root-etag"));
+        result = applyListings(&store, space, {listing}, withLastRootEtag(QStringLiteral("root-etag")));
         QVERIFY(result.ok);
         QVERIFY(result.withheld.contains(QStringLiteral("root")));
         QVERIFY(result.withheld.value(QStringLiteral("root")).isEmpty());
@@ -628,9 +897,8 @@ private Q_SLOTS:
 
         // an item without id fails its upsert: nothing of the listing persists
         auto broken = remoteItem(QString(), QStringLiteral("broken"));
-        const DirectoryListing listing{
-            QStringLiteral("root"), remoteItem(QStringLiteral("root"), QString(), true), {remoteItem(QStringLiteral("1"), QStringLiteral("ok")), broken}, true};
-        const auto result = applyListings(&store, space, {listing}, true, QStringLiteral("root-etag"));
+        const DirectoryListing listing = listingOf(QStringLiteral("root"), {remoteItem(QStringLiteral("1"), QStringLiteral("ok")), broken});
+        const auto result = applyListings(&store, space, {listing}, withLastRootEtag(QStringLiteral("root-etag")));
         QVERIFY(!result.ok);
         QVERIFY(!store.item(QStringLiteral("1"), true));
         QCOMPARE(store.currentSeq(), seq);

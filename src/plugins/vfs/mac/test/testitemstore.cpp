@@ -982,6 +982,43 @@ private Q_SLOTS:
         QVERIFY(batch.deletedIds.isEmpty());
     }
 
+    void testTombstonedOrRevivedDirectoryIsUnlisted()
+    {
+        addTree();
+        for (const auto &id : {QStringLiteral("docs"), QStringLiteral("sub"), QStringLiteral("root")}) {
+            QVERIFY(_store->setChildrenEtag(id, QStringLiteral("listed-") + id));
+        }
+        QVERIFY(_store->setMaterialized({QStringLiteral("docs"), QStringLiteral("a"), QStringLiteral("c")}));
+
+        // tombstoneSubtree clears children_etag and materialized of every row it tombstones
+        QCOMPARE(_store->tombstoneSubtree(QStringLiteral("docs")), 4);
+        for (const auto &id : {QStringLiteral("docs"), QStringLiteral("sub"), QStringLiteral("a")}) {
+            const auto row = _store->item(id, /*includeDeleted=*/true);
+            QVERIFY2(row->childrenEtag.isNull(), qPrintable(id));
+            QVERIFY2(!row->materialized, qPrintable(id));
+        }
+        // tombstone() too
+        QVERIFY(_store->tombstone(QStringLiteral("c")) > 0);
+        QVERIFY(!_store->item(QStringLiteral("c"), true)->materialized);
+        // untouched rows keep theirs
+        QCOMPARE(_store->item(QStringLiteral("root"))->childrenEtag, QStringLiteral("listed-root"));
+
+        // a revived directory stays unlisted, also after its children_etag was set behind the tombstone
+        QVERIFY(_store->setChildrenEtag(QStringLiteral("sub"), QStringLiteral("stale")));
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("docs"), QStringLiteral("root"), QStringLiteral("docs"), true)) > 0);
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("sub"), QStringLiteral("docs"), QStringLiteral("sub"), true)) > 0);
+        QVERIFY(_store->item(QStringLiteral("docs"))->childrenEtag.isNull());
+        QVERIFY(_store->item(QStringLiteral("sub"))->childrenEtag.isNull());
+        // a live row's children_etag survives an upsert
+        QVERIFY(_store->setChildrenEtag(QStringLiteral("docs"), QStringLiteral("relisted")));
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("docs"), QStringLiteral("root"), QStringLiteral("Documents"), true)) > 0);
+        QCOMPARE(_store->item(QStringLiteral("docs"))->childrenEtag, QStringLiteral("relisted"));
+
+        // removeSpace tombstones the same way
+        QVERIFY(_store->removeSpace(spaceA));
+        QVERIFY(_store->item(QStringLiteral("root"), true)->childrenEtag.isNull());
+    }
+
     void testTombstoneSubtree()
     {
         addTree();

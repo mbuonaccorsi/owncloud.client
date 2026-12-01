@@ -44,10 +44,13 @@ class TransferManager;
  * - fetchContents(): downloads the current version (requestedVersion is not enforced). When the
  *   download's etag equals the stored one the row is left alone (the transmission checksum is
  *   never stored); otherwise a depth-0 listing refreshes the row and the reply is that row.
- *   404 tombstones the item, replies NoSuchItem and signals the working set.
+ *   404 tombstones the item, replies NoSuchItem and signals the working set (plan §4.4).
+ *   A 404 on a directory listing (enumerateItems) replies NoSuchItem and requests a scan, but
+ *   tombstones nothing: the directory may have been renamed or moved.
  * - requestScan(): one RemoteChangeScanner pass at a time; a trigger during a pass, before
- *   start() succeeded or while not Online queues exactly one follow-up. A pass that took a
- *   change_seq signals the working set. stateChanged(): Busy when a pass walks, then Idle,
+ *   start() succeeded or while not Online queues exactly one follow-up, as does a pass whose
+ *   commit skipped what changed while it walked (RemoteChangeScanner::followUpNeeded()). A pass
+ *   that took a change_seq signals the working set. stateChanged(): Busy when a pass walks, then Idle,
  *   Offline (ServerUnreachable) or Error, emitted on transitions only.
  * - setHostState(): while not Online every new request fails with ServerUnreachable
  *   (NotAuthenticated when SignedOut) and scans wait; SignedOut also ends running transfers.

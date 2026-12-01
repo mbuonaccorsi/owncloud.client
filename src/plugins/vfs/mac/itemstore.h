@@ -107,6 +107,10 @@ struct ChangeBatch
  *   stored mtime best-effort, see itemconversion.h).
  * childrenEtag and materialized are never wire-visible.
  *
+ * A tombstoned or revived directory is unlisted: tombstoning clears children_etag
+ * (and materialized) on every row it tombstones, and an upsert that revives a
+ * tombstone leaves children_etag NULL, so its children are listed again.
+ *
  * Write methods outside a Transaction run in their own implicit transaction.
  * Methods returning a sequence number return the new change_seq, 0 when nothing
  * wire-visible changed, and -1 on a database error.
@@ -182,15 +186,18 @@ public:
     /** Inserts or updates the server columns of item.
      *
      * For an existing row the local columns are kept, except that deleted is
-     * cleared; a new row gets the local column defaults. Takes a new change_seq
+     * cleared and a revived tombstone keeps children_etag NULL (a tombstoned or
+     * revived directory is unlisted); a new row gets the local column defaults. Takes a new change_seq
      * only when a wire-visible field changed (also: a tombstone revived). A
      * directory whose etag, size or mtime alone changed is stored and returns 0.
      * Returns the sequence number, see the class documentation.
      */
     qint64 upsert(const StoredItem &item);
-    /// Marks one item deleted. Returns the sequence number (0: already deleted or unknown).
+    /// Marks one item deleted, clearing its children_etag and materialized. Returns the sequence number (0: already deleted or unknown).
     qint64 tombstone(const QString &id);
     /** Marks id and all its descendants deleted, one change_seq per row actually tombstoned.
+     *
+     * Each tombstoned row's children_etag and materialized are cleared.
      *
      * Walks through rows that are already tombstoned. Returns the number of rows tombstoned, -1 on error.
      */

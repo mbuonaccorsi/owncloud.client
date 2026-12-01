@@ -69,7 +69,7 @@ class ScriptedReply : public FakeReply
 {
 public:
     ScriptedReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, int status, const QByteArray &body,
-        const QList<std::pair<QByteArray, QByteArray>> &headers)
+        const QList<std::pair<QByteArray, QByteArray>> &headers, std::chrono::milliseconds delay = 0ms)
         : FakeReply(parent)
         , _body(body)
     {
@@ -81,17 +81,14 @@ public:
         for (const auto &[name, value] : headers) {
             setRawHeader(name, value);
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this] {
-                Q_EMIT metaDataChanged();
-                Q_EMIT downloadProgress(_body.size(), _body.size());
-                if (bytesAvailable()) {
-                    Q_EMIT readyRead();
-                }
-                checkedFinished();
-            },
-            Qt::QueuedConnection);
+        QTimer::singleShot(delay, this, [this] {
+            Q_EMIT metaDataChanged();
+            Q_EMIT downloadProgress(_body.size(), _body.size());
+            if (bytesAvailable()) {
+                Q_EMIT readyRead();
+            }
+            checkedFinished();
+        });
     }
 
     qint64 readData(char *buf, qint64 max) override
@@ -106,6 +103,14 @@ public:
 private:
     QByteArray _body;
 };
+
+/// A PROPFIND answered after delay, with the remote state as it was when the request was made.
+QNetworkReply *delayedPropfind(FakeAM *am, QNetworkAccessManager::Operation op, const QNetworkRequest &request, std::chrono::milliseconds delay)
+{
+    // builds the multistatus body now; destroyed before its own (queued) reply would run
+    const FakePropfindReply snapshot(am->currentRemoteState(), op, request, nullptr);
+    return new ScriptedReply(op, request, am, 207, snapshot.payload, {{"Content-Type", "application/xml; charset=utf-8"}}, delay);
+}
 
 QByteArray checksumOf(const QByteArray &data, CheckSums::Algorithm algorithm)
 {
@@ -520,7 +525,7 @@ private Q_SLOTS:
         QVERIFY(space.requests.isEmpty());
     }
 
-    void testEnumerate404TombstonesTheDirectory()
+    void testEnumerate404RequestsAScan()
     {
         Space space(FileInfo::A12_B12_C12_S12());
         QVERIFY(space.opened());
@@ -529,17 +534,188 @@ private Q_SLOTS:
         QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
         const QString a = space.idOf(QStringLiteral("A"));
         const QString a1 = space.idOf(QStringLiteral("A/a1"));
-        const int signalled = space.workingSetSignals();
+        const auto scans = space.scans.size();
 
         space.remote().remove(QStringLiteral("A"));
         const auto outcome = space.enumerate(a);
         QCOMPARE(outcome->error.code, ErrorCode::NoSuchItem);
+        // nothing tombstoned by the listing itself: it may have been a rename
+        QVERIFY(space.store.item(a));
+        QVERIFY(space.store.item(a1));
+        // the scan it requested finds A gone
+        QTRY_COMPARE(space.scans.size(), scans + 1);
+        QVERIFY(!space.scans.last());
         QVERIFY(!space.store.item(a));
         QVERIFY(!space.store.item(a1));
-        QCOMPARE(space.workingSetSignals(), signalled + 1);
 
         // unknown containers
         QCOMPARE(space.enumerate(QStringLiteral("unknown"))->error.code, ErrorCode::NoSuchItem);
+    }
+
+    void testRenamedDirectoryHitByAnEnumerate404()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/D"));
+        remote.insert(QStringLiteral("A/D/d1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A/D"))).size(), 1);
+        QVERIFY(space.scan());
+        const QString d = space.idOf(QStringLiteral("A/D"));
+        const QString d1 = space.idOf(QStringLiteral("A/D/d1"));
+        const QByteArray anchor = space.store.currentAnchor();
+        const auto scans = space.scans.size();
+
+        // renamed on the server; the extension still enumerates it by its old path
+        space.remote().rename(QStringLiteral("A/D"), QStringLiteral("A/E"));
+        QCOMPARE(space.enumerate(d)->error.code, ErrorCode::NoSuchItem);
+        QTRY_COMPARE(space.scans.size(), scans + 1);
+        QVERIFY2(!space.scans.last(), qPrintable(space.scans.last().message));
+
+        // one rename, nothing deleted, and the directory keeps its contents and stays listed
+        QCOMPARE(space.store.item(d)->name, QStringLiteral("E"));
+        QVERIFY(space.store.item(d1));
+        QCOMPARE(space.store.relativePath(d1), QStringLiteral("A/E/d1"));
+        QVERIFY(!space.store.item(d)->childrenEtag.isNull());
+        const auto batch = space.store.changesSince(anchor, 100);
+        QVERIFY(batch.deletedIds.isEmpty());
+        QCOMPARE(batch.updated.size(), 1);
+        QCOMPARE(batch.updated.first().id, d);
+        QCOMPARE(namesOf(space.enumerateAll(d)), QStringList({QStringLiteral("d1")}));
+    }
+
+    void testDeleteThenReviveRelists()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/D"));
+        remote.insert(QStringLiteral("A/D/d1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A/D"))).size(), 1);
+        QVERIFY(space.scan());
+        const QString d = space.idOf(QStringLiteral("A/D"));
+        const QString d1 = space.idOf(QStringLiteral("A/D/d1"));
+
+        // deleted on the server: the scan tombstones D and d1
+        const FileInfo saved = *space.remote().find(QStringLiteral("A/D"));
+        space.remote().remove(QStringLiteral("A/D"));
+        QVERIFY(space.scan());
+        QVERIFY(!space.store.item(d));
+        QVERIFY(!space.store.item(d1));
+
+        // restored with the same id: revived, unlisted
+        space.remote().find(QStringLiteral("A"))->children.insert(QStringLiteral("D"), saved);
+        space.remote().findInvalidatingEtags(PathComponents(QStringLiteral("A")));
+        QVERIFY(space.scan());
+        QVERIFY2(!space.scans.last(), qPrintable(space.scans.last().message));
+        QVERIFY(space.store.item(d));
+        QVERIFY(space.store.item(d)->childrenEtag.isNull());
+        QVERIFY(!space.store.item(d1));
+
+        // so the system enumerates it again, which lists it and brings d1 back
+        QCOMPARE(namesOf(space.enumerateAll(d)), QStringList({QStringLiteral("d1")}));
+        QVERIFY(space.store.item(d1));
+        QVERIFY(!space.store.item(d)->childrenEtag.isNull());
+
+        // and later changes inside it are found by scans again
+        space.remote().insert(QStringLiteral("A/D/d2"), 1_B);
+        QVERIFY(space.scan());
+        QVERIFY(space.store.childByName(d, QStringLiteral("d2")));
+    }
+
+    void testEnumerateDuringAScanSurvivesAndQueuesAFollowUp()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("C"))).size(), 2);
+        QVERIFY(space.scan());
+        const auto scans = space.scans.size();
+
+        space.remote().setContents(QStringLiteral("A/a1"), 10_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        // the scan's listing of C is slow
+        bool delayed = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!delayed && getFilePathFromUrl(request.url()) == QStringLiteral("C")) {
+                delayed = true;
+                return delayedPropfind(fakeAm(space.account()), op, request, 300ms);
+            }
+            return nullptr;
+        });
+        space.backend->requestScan();
+        QTRY_VERIFY(delayed);
+
+        // meanwhile a remote add under A, and the user opens A
+        space.remote().insert(QStringLiteral("A/new"), 3_B);
+        QCOMPARE(
+            namesOf(space.enumerateAll(space.idOf(QStringLiteral("A")))), QStringList({QStringLiteral("a1"), QStringLiteral("a2"), QStringLiteral("new")}));
+        QCOMPARE(space.scans.size(), scans);
+        const QString added = space.idOf(QStringLiteral("A/new"));
+        QVERIFY(space.store.item(added));
+
+        // the scan commits its older listing of A without deleting the new item, and runs once more
+        QTRY_COMPARE(space.scans.size(), scans + 2);
+        QVERIFY(!space.scans.at(scans));
+        QVERIFY(!space.scans.last());
+        QVERIFY(space.store.item(added));
+        QCOMPARE(space.store.item(space.idOf(QStringLiteral("C/c1")))->size, 10);
+        QCOMPARE(space.store.space(spaceId)->lastRootEtag, QString::fromUtf8(space.remote().etag));
+        QTest::qWait(50);
+        QCOMPARE(space.scans.size(), scans + 2);
+    }
+
+    void testFetchDuringAScanIsNotOverwritten()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("C"))).size(), 2);
+        QVERIFY(space.scan());
+        const auto scans = space.scans.size();
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+
+        space.remote().setContents(QStringLiteral("A/a1"), 10_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 10_B);
+        bool delayed = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!delayed && getFilePathFromUrl(request.url()) == QStringLiteral("C")) {
+                delayed = true;
+                return delayedPropfind(fakeAm(space.account()), op, request, 300ms);
+            }
+            return nullptr;
+        });
+        space.backend->requestScan();
+        QTRY_VERIFY(delayed);
+
+        // after the scan listed A, a1 changes again and the user opens it
+        space.remote().setContents(QStringLiteral("A/a1"), 20_B, 'f');
+        space.remote().find(QStringLiteral("A/a1"))->checksums = "SHA1:fetched";
+        const auto [fd, path] = space.newDestination();
+        const auto fetched = space.fetch(a1, fd);
+        QVERIFY2(!fetched->error, qPrintable(fetched->error.message));
+        QCOMPARE(fetched->item.contentVersion, QByteArray("SHA1:fetched"));
+        QCOMPARE(space.scans.size(), scans);
+
+        // the scan's older view of a1 doesn't replace it: no contentVersion flip
+        QTRY_COMPARE(space.scans.size(), scans + 2);
+        const auto row = space.store.item(a1);
+        QCOMPARE(row->size, 20);
+        QCOMPARE(row->checksum, QByteArray("SHA1:fetched"));
+        QCOMPARE(toItem(*row, false).contentVersion, fetched->item.contentVersion);
+        QCOMPARE(space.store.space(spaceId)->lastRootEtag, QString::fromUtf8(space.remote().etag));
     }
 
     void testEnumerateFindsAnotherItemAtThePath()
@@ -616,27 +792,27 @@ private Q_SLOTS:
         remote.mkdir(QStringLiteral("A"));
         remote.insert(QStringLiteral("A/X.txt"), 1_B);
         remote.insert(QStringLiteral("A/x.txt"), 2_B);
-        remote.insert(QStringLiteral("A/café"), 3_B);
-        remote.insert(QStringLiteral("A/café"), 4_B);
+        remote.insert(QStringLiteral("A/caf\u00e9"), 3_B);
+        remote.insert(QStringLiteral("A/cafe\u0301"), 4_B);
         remote.insert(QStringLiteral("A/other"), 5_B);
         Space space(remote);
         QVERIFY(space.opened());
         QVERIFY(!space.start()->error);
         QCOMPARE(space.enumerateAll(space.idOf({})).size(), 1);
 
-        // the server lists by name: "X.txt" before "x.txt", "café" before "café"
+        // the server lists by name: "X.txt" before "x.txt", "cafe\u0301" before "caf\u00e9"
         const auto items = space.enumerateAll(space.idOf(QStringLiteral("A")));
-        QCOMPARE(namesOf(items), QStringList({QStringLiteral("X.txt"), QStringLiteral("café"), QStringLiteral("other")}));
-        QCOMPARE(space.backend->withheldNames(), QStringList({QStringLiteral("A/café"), QStringLiteral("A/x.txt")}));
+        QCOMPARE(namesOf(items), QStringList({QStringLiteral("X.txt"), QStringLiteral("cafe\u0301"), QStringLiteral("other")}));
+        QCOMPARE(space.backend->withheldNames(), QStringList({QStringLiteral("A/caf\u00e9"), QStringLiteral("A/x.txt")}));
         QVERIFY(!space.store.item(space.idOf(QStringLiteral("A/x.txt")), true));
 
         // the clash resolved on the server: the other one appears, nothing is withheld for it
         space.remote().remove(QStringLiteral("A/X.txt"));
         const auto after = space.enumerateAll(space.idOf(QStringLiteral("A")));
-        QCOMPARE(namesOf(after), QStringList({QStringLiteral("café"), QStringLiteral("other"), QStringLiteral("x.txt")}));
-        QCOMPARE(space.backend->withheldNames(), QStringList({QStringLiteral("A/café")}));
+        QCOMPARE(namesOf(after), QStringList({QStringLiteral("cafe\u0301"), QStringLiteral("other"), QStringLiteral("x.txt")}));
+        QCOMPARE(space.backend->withheldNames(), QStringList({QStringLiteral("A/caf\u00e9")}));
 
-        space.remote().remove(QStringLiteral("A/café"));
+        space.remote().remove(QStringLiteral("A/caf\u00e9"));
         QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 3);
         QVERIFY(space.backend->withheldNames().isEmpty());
     }

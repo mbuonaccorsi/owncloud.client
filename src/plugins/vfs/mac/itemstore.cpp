@@ -655,7 +655,9 @@ int ItemStore::tombstoneIds(const QStringList &ids)
             return -1;
         }
         SqlQuery query(_db);
-        if (!prepare(query, QByteArrayLiteral("UPDATE items SET deleted = 1, change_seq = ?1 WHERE id = ?2 AND deleted = 0"))) {
+        // a tombstoned directory is unlisted: if it is revived, its children are listed again
+        if (!prepare(query,
+                QByteArrayLiteral("UPDATE items SET deleted = 1, change_seq = ?1, children_etag = NULL, materialized = 0 WHERE id = ?2 AND deleted = 0"))) {
             return -1;
         }
         query.bindValue(1, seq);
@@ -785,9 +787,11 @@ qint64 ItemStore::upsert(const StoredItem &item)
             return -1;
         }
     } else if (wireVisible) {
-        // the local columns are kept, a tombstone is revived
-        if (!prepare(query, QByteArrayLiteral("UPDATE items SET space_id = ?2, parent_id = ?3, name = ?4, is_dir = ?5, size = ?6, mtime = ?7, etag = ?8,"
-                                              " checksum = ?9, perms = ?10, shared = ?11, change_seq = ?12, deleted = 0 WHERE id = ?1"))) {
+        // the local columns are kept, a tombstone is revived (and stays unlisted)
+        if (!prepare(query,
+                QByteArrayLiteral("UPDATE items SET space_id = ?2, parent_id = ?3, name = ?4, is_dir = ?5, size = ?6, mtime = ?7, etag = ?8,"
+                                  " checksum = ?9, perms = ?10, shared = ?11, change_seq = ?12,"
+                                  " children_etag = CASE WHEN deleted != 0 THEN NULL ELSE children_etag END, deleted = 0 WHERE id = ?1"))) {
             return -1;
         }
     } else {
@@ -836,7 +840,8 @@ qint64 ItemStore::tombstone(const QString &id)
         return -1;
     }
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("UPDATE items SET deleted = 1, change_seq = ?1 WHERE id = ?2"))) {
+    // a tombstoned directory is unlisted: if it is revived, its children are listed again
+    if (!prepare(query, QByteArrayLiteral("UPDATE items SET deleted = 1, change_seq = ?1, children_etag = NULL, materialized = 0 WHERE id = ?2"))) {
         return -1;
     }
     query.bindValue(1, seq);
