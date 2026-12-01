@@ -34,10 +34,12 @@ shopt -s nullglob
 # - an extension built with a peer team (OCFPTeamIdentifier, empty when built for ad hoc
 #   signing) requires the app's signature to carry that team, and the app requires the
 #   extension's: the signing identity has to be the one the build was configured with.
+required_team=""; checked_team=0
 for appex in "$app"/Contents/PlugIns/*.appex; do
     name="$(basename "$appex" .appex)"
     [ -f "$entitlements_dir/$name.entitlements" ] || die "no entitlements for $name.appex in $entitlements_dir: it isn't part of this configuration"
     peer_team="$(/usr/libexec/PlistBuddy -c 'Print :OCFPTeamIdentifier' "$appex/Contents/Info.plist" 2>/dev/null)" || continue
+    checked_team=1; required_team="$peer_team"
     if [ "$identity" = "-" ] && [ -n "$peer_team" ]; then
         die "$(basename "$appex") was built to require team $peer_team, but the identity is ad hoc; reconfigure with the same OC_CODESIGN_IDENTITY you sign with, then build again"
     fi
@@ -67,6 +69,16 @@ done < <(find "$app/Contents" -name '*.appex' -prune -o -type f -print0)
 
 # 3. The app.
 sign "$app" --entitlements "$entitlements_dir/app.entitlements"
+
+# The peer team must be the team the identity actually signs with: the certificate's
+# organisational unit, not the ID in parentheses in its name. Ad hoc: both empty.
+if [ "$checked_team" = 1 ]; then
+    signed_team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [ "$signed_team" != "not set" ] || signed_team=""
+    if [ "$signed_team" != "$required_team" ]; then
+        die "'$identity' signs with team '${signed_team}', but the build requires team '${required_team}' (OC_DEVELOPMENT_TEAM, or SOCKETAPI_TEAM_IDENTIFIER_PREFIX without its dot): set it to the certificate's team (its OU, not the ID in its name), reconfigure and build again"
+    fi
+fi
 
 codesign --verify --strict --deep "$app"
 echo "Signed $app with '$identity'"

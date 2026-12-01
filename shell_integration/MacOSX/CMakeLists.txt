@@ -41,12 +41,16 @@ if(BUILD_FILE_PROVIDER)
 else()
     # BUILD_FILE_PROVIDER switched off in an existing build dir: remove what earlier builds
     # put into the bundle, so the app neither offers the mode nor gets the extension signed
-    set(_fp_plugin "${CMAKE_SHARED_MODULE_PREFIX}ownCloud_vfs_macfileprovider${CMAKE_SHARED_MODULE_SUFFIX}")
-    add_custom_target(mac_fileprovider_remove ALL
-        COMMAND ${CMAKE_COMMAND} -E rm -rf
-            "$<TARGET_BUNDLE_CONTENT_DIR:owncloud>/PlugIns/FileProviderExt.appex"
+    set(_fp_leftovers "$<TARGET_BUNDLE_CONTENT_DIR:owncloud>/PlugIns/FileProviderExt.appex")
+    # the plugin stays when the mac plugin was requested explicitly
+    if(NOT "mac" IN_LIST VIRTUAL_FILE_SYSTEM_PLUGINS)
+        set(_fp_plugin "${CMAKE_SHARED_MODULE_PREFIX}ownCloud_vfs_macfileprovider${CMAKE_SHARED_MODULE_SUFFIX}")
+        list(APPEND _fp_leftovers
             "$<TARGET_BUNDLE_CONTENT_DIR:owncloud>/PlugIns/${_fp_plugin}"
-            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_fp_plugin}"
+            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_fp_plugin}")
+    endif()
+    add_custom_target(mac_fileprovider_remove ALL
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${_fp_leftovers}
         VERBATIM)
     add_dependencies(mac_fileprovider_remove owncloud)
     add_dependencies(mac_sign_dev mac_fileprovider_remove)
