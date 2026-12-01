@@ -40,6 +40,13 @@ namespace OCC::FileProvider {
  *
  * Pages and anchors are opaque QByteArrays produced by the backend:
  * - An empty page asks for the first page; an empty next page means the last page was delivered.
+ * - A page token is encodePageToken(storeUuid, startSeq, lastId) (fptypes.h); a token
+ *   that decodePageToken() rejects, or with a foreign store uuid, fails with PageExpired.
+ *   Pages are keyset pages on id (ItemStore::children() / workingSet() after lastId).
+ * - startSeq is ItemStore::currentSeq() when the first page is served. When serving
+ *   the last page, if currentSeq() != startSeq, the server of that page calls
+ *   host->signalEnumerator(workingSetId()). Rows deleted mid-enumeration are absent
+ *   and reported by the change feed.
  * - currentSyncAnchor() returns the store's anchor for every container.
  * - enumerateChanges(workingSetId()) is served from the store; enumerateChanges
  *   for any other container replies SyncAnchorExpired.

@@ -5,6 +5,8 @@
 
 #include <QtTest>
 
+#include <limits>
+
 using namespace OCC;
 using namespace OCC::FileProvider;
 
@@ -229,6 +231,68 @@ private Q_SLOTS:
         QVERIFY(root.isDir);
         QCOMPARE(root.caps, Capability::AllowsReading | Capability::AllowsContentEnumerating);
         QCOMPARE(root.policy, ContentPolicy::Inherited);
+    }
+
+    void testDirectorySizeIsNotSent()
+    {
+        // a directory's size and mtime never trigger an update, so the size isn't sent; the mtime is, best-effort
+        auto stored = dir();
+        stored.size = 123456;
+        stored.mtime = 1700000123;
+        const Item item = toItem(stored, true);
+        QCOMPARE(item.size, qint64(0));
+        QCOMPARE(item.mtime, qint64(1700000123));
+        QCOMPARE(toItem(spaceRoot(), true).size, qint64(0));
+    }
+
+    void testPageTokenRoundTrip_data()
+    {
+        QTest::addColumn<QByteArray>("uuid");
+        QTest::addColumn<qint64>("startSeq");
+        QTest::addColumn<QString>("lastId");
+        QTest::newRow("plain") << QByteArrayLiteral("7c1f0e1a-0000-4000-8000-000000000001") << qint64(42) << QStringLiteral("id-1");
+        QTest::newRow("seq 0") << QByteArrayLiteral("uuid") << qint64(0) << QStringLiteral("x");
+        QTest::newRow("separator in the id") << QByteArrayLiteral("uuid") << qint64(7) << QStringLiteral("a|b||c|");
+        QTest::newRow("unicode id") << QByteArrayLiteral("uuid") << qint64(1) << QStringLiteral("пятницы-ü");
+        QTest::newRow("empty id") << QByteArrayLiteral("uuid") << qint64(3) << QString();
+        QTest::newRow("large seq") << QByteArrayLiteral("uuid") << std::numeric_limits<qint64>::max() << QStringLiteral("z");
+    }
+
+    void testPageTokenRoundTrip()
+    {
+        QFETCH(QByteArray, uuid);
+        QFETCH(qint64, startSeq);
+        QFETCH(QString, lastId);
+
+        const QByteArray token = encodePageToken(uuid, startSeq, lastId);
+        QByteArray decodedUuid;
+        qint64 decodedSeq = -1;
+        QString decodedId;
+        QVERIFY(decodePageToken(token, &decodedUuid, &decodedSeq, &decodedId));
+        QCOMPARE(decodedUuid, uuid);
+        QCOMPARE(decodedSeq, startSeq);
+        QCOMPARE(decodedId, lastId);
+    }
+
+    void testMalformedPageToken_data()
+    {
+        QTest::addColumn<QByteArray>("token");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("no separator") << QByteArrayLiteral("garbage");
+        QTest::newRow("one separator") << QByteArrayLiteral("uuid|12");
+        QTest::newRow("no uuid") << QByteArrayLiteral("|12|id");
+        QTest::newRow("no seq") << QByteArrayLiteral("uuid||id");
+        QTest::newRow("seq not a number") << QByteArrayLiteral("uuid|x|id");
+        QTest::newRow("negative seq") << QByteArrayLiteral("uuid|-1|id");
+    }
+
+    void testMalformedPageToken()
+    {
+        QFETCH(QByteArray, token);
+        QByteArray uuid;
+        qint64 seq = 0;
+        QString lastId;
+        QVERIFY(!decodePageToken(token, &uuid, &seq, &lastId));
     }
 };
 

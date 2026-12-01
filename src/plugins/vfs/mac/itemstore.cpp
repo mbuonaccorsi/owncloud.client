@@ -51,7 +51,10 @@ const QByteArray createSchemaSql[] = {
                       "meta_rev INTEGER NOT NULL DEFAULT 0,"
                       "change_seq INTEGER NOT NULL DEFAULT 0,"
                       "deleted INTEGER NOT NULL DEFAULT 0)"),
+    // childByName()
     QByteArrayLiteral("CREATE INDEX items_parent_name ON items (parent_id, name)"),
+    // keyset paging of children()
+    QByteArrayLiteral("CREATE INDEX items_parent_id ON items (parent_id, id)"),
     QByteArrayLiteral("CREATE INDEX items_change_seq ON items (change_seq)"),
     QByteArrayLiteral("CREATE INDEX items_space ON items (space_id)"),
     QByteArrayLiteral("CREATE TABLE spaces ("
@@ -150,15 +153,27 @@ std::optional<QStringList> readStrings(SqlQuery &query)
     }
 }
 
-/// A change of any of these takes a new change_seq. A directory's etag alone does not (see itemstore.h).
-bool serverColumnsDiffer(const StoredItem &stored, const StoredItem &incoming)
+/// All server columns are equal: there is nothing to write.
+bool serverColumnsEqual(const StoredItem &a, const StoredItem &b)
 {
-    if (stored.spaceId != incoming.spaceId || stored.parentId != incoming.parentId || stored.name != incoming.name || stored.isDir != incoming.isDir
-        || stored.size != incoming.size || stored.mtime != incoming.mtime || stored.checksum != incoming.checksum || stored.perms != incoming.perms
-        || stored.shared != incoming.shared) {
+    return a.spaceId == b.spaceId && a.parentId == b.parentId && a.name == b.name && a.isDir == b.isDir && a.size == b.size && a.mtime == b.mtime
+        && a.etag == b.etag && a.checksum == b.checksum && a.perms == b.perms && a.shared == b.shared;
+}
+
+/** The change takes a new change_seq (see itemstore.h).
+ *
+ * For a directory only its name, parent, perms, shared and type count: its etag,
+ * size and mtime change with everything below it and are part of no item version.
+ */
+bool isWireVisibleChange(const StoredItem &stored, const StoredItem &incoming)
+{
+    if (stored.isDir != incoming.isDir) {
         return true;
     }
-    return !incoming.isDir && stored.etag != incoming.etag;
+    if (incoming.isDir) {
+        return stored.name != incoming.name || stored.parentId != incoming.parentId || stored.perms != incoming.perms || stored.shared != incoming.shared;
+    }
+    return !serverColumnsEqual(stored, incoming);
 }
 
 /// Splits "<store_uuid>|<change_seq>"; false when malformed.
@@ -177,8 +192,11 @@ bool parseAnchor(const QByteArray &anchor, QString *uuid, qint64 *seq)
 } // namespace
 
 /*
- * Joins the caller's Transaction if one is active (the caller then commits or rolls
- * back); otherwise begins one and rolls it back unless commit() is called.
+ * Joins the caller's Transaction if one is active; otherwise begins one and rolls it
+ * back unless commit() is called. Every successful write path ends with commit(), so
+ * a joined write that ends without it failed: it marks the caller's Transaction
+ * failed, and a failed Transaction refuses further writes (SQLite may already have
+ * rolled it back, and later writes would then each commit on their own).
  */
 class ItemStore::ImplicitTransaction
 {
@@ -191,7 +209,11 @@ public:
             return;
         }
         if (_store._inTransaction) {
-            _ok = true;
+            if (_store._transactionFailed) {
+                qCWarning(lcItemStore) << "Refusing a write: an earlier write of this transaction failed";
+                return;
+            }
+            _ok = _joined = true;
             return;
         }
         _ok = _owned = _store.beginTransaction();
@@ -201,6 +223,8 @@ public:
     {
         if (_owned) {
             _store.rollbackTransaction();
+        } else if (_joined) {
+            _store._transactionFailed = true;
         }
     }
 
@@ -210,17 +234,23 @@ public:
 
     [[nodiscard]] bool commit()
     {
-        if (!_owned) {
-            return _ok;
+        if (_owned) {
+            _owned = false;
+            return _store.commitTransaction();
         }
-        _owned = false;
-        return _store.commitTransaction();
+        if (_joined) {
+            // the caller's Transaction commits
+            _joined = false;
+            return true;
+        }
+        return false;
     }
 
 private:
     ItemStore &_store;
     bool _ok = false;
     bool _owned = false;
+    bool _joined = false;
 };
 
 ItemStore::Transaction::Transaction(ItemStore &store)
@@ -246,6 +276,11 @@ bool ItemStore::Transaction::commit()
         return false;
     }
     _active = false;
+    if (_store._transactionFailed) {
+        qCWarning(lcItemStore) << "A write of this transaction failed, rolling back";
+        _store.rollbackTransaction();
+        return false;
+    }
     return _store.commitTransaction();
 }
 
@@ -264,31 +299,29 @@ Result<void, QString> ItemStore::open(const QString &path)
     if (!QDir().mkpath(dir)) {
         return QStringLiteral("Could not create the directory %1").arg(dir);
     }
-    if (!_db.openOrCreateReadWrite(path)) {
-        const QString error = QStringLiteral("Could not open %1: %2").arg(path, _db.error());
-        _db.close();
-        return error;
-    }
-    if (!setPragmas()) {
-        const QString error = QStringLiteral("Could not configure %1: %2").arg(path, _db.error());
-        close();
-        return error;
+    const auto opened = openDatabase(path);
+    if (!opened) {
+        return opened;
     }
 
-    SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'"))) {
-        const QString error = QStringLiteral("Could not read %1: %2").arg(path, query.error());
-        close();
-        return error;
-    }
-    const auto next = query.next();
-    if (!next.ok) {
-        const QString error = QStringLiteral("Could not read %1: %2").arg(path, query.error());
-        close();
-        return error;
+    bool hasSchema = false;
+    {
+        SqlQuery query(_db);
+        if (!prepare(query, QByteArrayLiteral("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'"))) {
+            const QString error = QStringLiteral("Could not read %1: %2").arg(path, query.error());
+            close();
+            return error;
+        }
+        const auto next = query.next();
+        if (!next.ok) {
+            const QString error = QStringLiteral("Could not read %1: %2").arg(path, query.error());
+            close();
+            return error;
+        }
+        hasSchema = next.hasData;
     }
 
-    if (!next.hasData) {
+    if (!hasSchema) {
         // a new file, or one SqlDatabase deleted after a failed integrity check
         if (!createSchema()) {
             const QString error = QStringLiteral("Could not create the schema in %1: %2").arg(path, _db.error());
@@ -301,16 +334,71 @@ Result<void, QString> ItemStore::open(const QString &path)
     }
 
     qint64 version = 0;
-    if (!loadMeta(&version)) {
+    switch (loadMeta(&version)) {
+    case MetaState::Ok:
+        break;
+    case MetaState::Unreadable:
+        qCWarning(lcItemStore) << "Unreadable store metadata in" << path << "- recreating the store";
+        return recreate(path);
+    case MetaState::Error: {
+        const QString error = QStringLiteral("Could not read the store metadata of %1: %2").arg(path, _db.error());
         close();
-        return QStringLiteral("Could not read the store metadata of %1").arg(path);
+        return error;
     }
-    // No migrations yet: schema v1 is the only one.
-    if (version != SchemaVersion) {
+    }
+    if (version > SchemaVersion) {
+        // written by a newer client: the store is a cache of the server, start over
+        qCWarning(lcItemStore) << "Schema version" << version << "of" << path << "is newer than" << SchemaVersion << "- recreating the store";
+        return recreate(path);
+    }
+    if (version < SchemaVersion) {
+        // Migrate in place here, one step per version, in a transaction. None exist yet: v1 is the first schema.
+    }
+
+    reloadSeq();
+    if (_lastSeq < 0) {
         close();
-        return QStringLiteral("Unsupported schema version %1 in %2").arg(QString::number(version), path);
+        return QStringLiteral("Could not read the sequence number of %1").arg(path);
     }
     qCInfo(lcItemStore) << "Opened" << path << "store uuid" << _storeUuid;
+    return {};
+}
+
+Result<void, QString> ItemStore::openDatabase(const QString &path)
+{
+    if (!_db.openOrCreateReadWrite(path)) {
+        const QString error = QStringLiteral("Could not open %1: %2").arg(path, _db.error());
+        _db.close();
+        return error;
+    }
+    if (!setPragmas()) {
+        const QString error = QStringLiteral("Could not configure %1: %2").arg(path, _db.error());
+        close();
+        return error;
+    }
+    return {};
+}
+
+Result<void, QString> ItemStore::recreate(const QString &path)
+{
+    close();
+    for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+        QFile file(path + suffix);
+        if (file.exists() && !file.remove()) {
+            return QStringLiteral("Could not delete %1: %2").arg(file.fileName(), file.errorString());
+        }
+    }
+    const auto opened = openDatabase(path);
+    if (!opened) {
+        return opened;
+    }
+    if (!createSchema()) {
+        const QString error = QStringLiteral("Could not create the schema in %1: %2").arg(path, _db.error());
+        close();
+        return error;
+    }
+    _fresh = true;
+    qCInfo(lcItemStore) << "Recreated" << path << "store uuid" << _storeUuid;
     return {};
 }
 
@@ -320,6 +408,8 @@ void ItemStore::close()
     _storeUuid.clear();
     _fresh = false;
     _inTransaction = false;
+    _transactionFailed = false;
+    _lastSeq = -1;
 }
 
 bool ItemStore::isFresh() const
@@ -332,6 +422,11 @@ QString ItemStore::storeUuid() const
     return _storeUuid;
 }
 
+qint64 ItemStore::currentSeq() const
+{
+    return _lastSeq;
+}
+
 bool ItemStore::beginTransaction()
 {
     if (!_db.isOpen() || _inTransaction) {
@@ -342,6 +437,7 @@ bool ItemStore::beginTransaction()
         return false;
     }
     _inTransaction = true;
+    _transactionFailed = false;
     return true;
 }
 
@@ -356,6 +452,7 @@ bool ItemStore::commitTransaction()
         return false;
     }
     _inTransaction = false;
+    _transactionFailed = false;
     return true;
 }
 
@@ -365,14 +462,19 @@ void ItemStore::rollbackTransaction()
         return;
     }
     _inTransaction = false;
+    _transactionFailed = false;
     if (!_db.isOpen()) {
         return;
     }
-    // SqlDatabase has no rollback
-    SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("ROLLBACK")) || !query.exec()) {
-        qCWarning(lcItemStore) << "Could not roll back:" << query.error();
+    // SqlDatabase has no rollback. Fails harmlessly when SQLite already rolled back after an error.
+    {
+        SqlQuery query(_db);
+        if (!prepare(query, QByteArrayLiteral("ROLLBACK")) || !query.exec()) {
+            qCWarning(lcItemStore) << "Could not roll back:" << query.error();
+        }
     }
+    // the sequence numbers taken in the transaction are given back
+    reloadSeq();
 }
 
 bool ItemStore::setPragmas()
@@ -417,28 +519,35 @@ bool ItemStore::createSchema()
         return false;
     }
     _storeUuid = uuid;
+    _lastSeq = 0;
     return true;
 }
 
-bool ItemStore::loadMeta(qint64 *schemaVersion)
+ItemStore::MetaState ItemStore::loadMeta(qint64 *schemaVersion)
 {
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("SELECT store_uuid, schema_version FROM meta"))) {
-        return false;
+    if (query.prepare(QByteArrayLiteral("SELECT store_uuid, schema_version FROM meta"), /*allow_failure=*/true) != 0) {
+        qCWarning(lcItemStore) << "Could not read the store metadata:" << query.error();
+        // 1 is SQLITE_ERROR: the table doesn't have these columns. Anything else (busy, I/O) is no verdict on the file.
+        return query.errorId() == 1 ? MetaState::Unreadable : MetaState::Error;
     }
     const auto next = query.next();
-    if (!next.ok || !next.hasData) {
-        qCWarning(lcItemStore) << "No store metadata:" << query.error();
-        return false;
+    if (!next.ok) {
+        return MetaState::Error;
+    }
+    if (!next.hasData) {
+        qCWarning(lcItemStore) << "No store metadata row";
+        return MetaState::Unreadable;
     }
     const QString uuid = query.stringValue(0);
-    if (uuid.isEmpty()) {
-        qCWarning(lcItemStore) << "Empty store uuid";
-        return false;
+    const auto version = static_cast<qint64>(query.int64Value(1));
+    if (uuid.isEmpty() || version < 1) {
+        qCWarning(lcItemStore) << "Invalid store metadata:" << uuid << version;
+        return MetaState::Unreadable;
     }
     _storeUuid = uuid;
-    *schemaVersion = static_cast<qint64>(query.int64Value(1));
-    return true;
+    *schemaVersion = version;
+    return MetaState::Ok;
 }
 
 qint64 ItemStore::takeSeq()
@@ -461,23 +570,24 @@ qint64 ItemStore::takeSeq()
     if (!update.exec()) {
         return -1;
     }
+    _lastSeq = seq;
     return seq;
 }
 
-qint64 ItemStore::lastSeq()
+void ItemStore::reloadSeq()
 {
+    _lastSeq = -1;
     if (!_db.isOpen()) {
-        return -1;
+        return;
     }
     SqlQuery query(_db);
     if (!prepare(query, QByteArrayLiteral("SELECT next_seq - 1 FROM meta"))) {
-        return -1;
+        return;
     }
     const auto next = query.next();
-    if (!next.ok || !next.hasData) {
-        return -1;
+    if (next.ok && next.hasData) {
+        _lastSeq = static_cast<qint64>(query.int64Value(0));
     }
-    return static_cast<qint64>(query.int64Value(0));
 }
 
 bool ItemStore::loadItem(const QString &id, bool includeDeleted, std::optional<StoredItem> *out)
@@ -506,6 +616,7 @@ bool ItemStore::loadItem(const QString &id, bool includeDeleted, std::optional<S
 
 int ItemStore::tombstoneIds(const QStringList &ids)
 {
+    // ids are live rows: a row that is already deleted must not take a seq (the anchor would move with nothing to report)
     int count = 0;
     for (const auto &id : ids) {
         const qint64 seq = takeSeq();
@@ -526,15 +637,15 @@ int ItemStore::tombstoneIds(const QStringList &ids)
     return count;
 }
 
-std::optional<QStringList> ItemStore::subtreeIds(const QString &id, bool includeDeleted)
+std::optional<QStringList> ItemStore::liveSubtreeIds(const QString &id)
 {
     if (!_db.isOpen()) {
         return {};
     }
     SqlQuery query(_db);
-    const bool prepared = includeDeleted ? prepare(query, QByteArrayLiteral(SUBTREE_CTE("") "SELECT id FROM subtree ORDER BY id"))
-                                         : prepare(query, QByteArrayLiteral(SUBTREE_CTE(" AND items.deleted = 0") "SELECT id FROM subtree ORDER BY id"));
-    if (!prepared) {
+    // the walk goes through tombstones, so that no live descendant is left behind
+    if (!prepare(query,
+            QByteArrayLiteral(SUBTREE_CTE("") "SELECT items.id FROM items JOIN subtree ON items.id = subtree.id WHERE items.deleted = 0 ORDER BY items.id"))) {
         return {};
     }
     query.bindValue(1, id);
@@ -548,19 +659,21 @@ std::optional<StoredItem> ItemStore::item(const QString &id, bool includeDeleted
     return out;
 }
 
-QList<StoredItem> ItemStore::children(const QString &parentId, int offset, int limit)
+QList<StoredItem> ItemStore::children(const QString &parentId, const QString &afterId, int limit)
 {
     QList<StoredItem> out;
     if (!_db.isOpen()) {
         return out;
     }
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("SELECT " ITEM_COLUMNS " FROM items WHERE parent_id = ?1 AND deleted = 0 ORDER BY name, id LIMIT ?2 OFFSET ?3"))) {
+    // a null afterId binds NULL: COALESCE makes it the first page too
+    if (!prepare(query,
+            QByteArrayLiteral("SELECT " ITEM_COLUMNS " FROM items WHERE parent_id = ?1 AND deleted = 0 AND id > COALESCE(?2, '') ORDER BY id LIMIT ?3"))) {
         return out;
     }
     query.bindValue(1, parentId);
-    query.bindValue(2, limit);
-    query.bindValue(3, offset);
+    query.bindValue(2, afterId);
+    query.bindValue(3, limit);
     if (!readItems(query, &out)) {
         out.clear();
     }
@@ -585,18 +698,18 @@ std::optional<StoredItem> ItemStore::childByName(const QString &parentId, const 
     return readItem(query);
 }
 
-QList<StoredItem> ItemStore::workingSet(int offset, int limit)
+QList<StoredItem> ItemStore::workingSet(const QString &afterId, int limit)
 {
     QList<StoredItem> out;
     if (!_db.isOpen()) {
         return out;
     }
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("SELECT " ITEM_COLUMNS " FROM items WHERE deleted = 0 ORDER BY id LIMIT ?1 OFFSET ?2"))) {
+    if (!prepare(query, QByteArrayLiteral("SELECT " ITEM_COLUMNS " FROM items WHERE deleted = 0 AND id > COALESCE(?1, '') ORDER BY id LIMIT ?2"))) {
         return out;
     }
-    query.bindValue(1, limit);
-    query.bindValue(2, offset);
+    query.bindValue(1, afterId);
+    query.bindValue(2, limit);
     if (!readItems(query, &out)) {
         out.clear();
     }
@@ -618,10 +731,10 @@ qint64 ItemStore::upsert(const StoredItem &item)
         return -1;
     }
 
-    const bool wireVisible = !existing || existing->deleted || serverColumnsDiffer(*existing, item);
-    if (!wireVisible && existing->etag == item.etag) {
+    const bool wireVisible = !existing || existing->deleted || isWireVisibleChange(*existing, item);
+    if (!wireVisible && serverColumnsEqual(*existing, item)) {
         // nothing changed at all
-        return 0;
+        return transaction.commit() ? 0 : -1;
     }
 
     qint64 seq = 0;
@@ -647,27 +760,26 @@ qint64 ItemStore::upsert(const StoredItem &item)
             return -1;
         }
     } else {
-        // a directory's etag alone: stored, but no change for the extension
-        if (!prepare(query, QByteArrayLiteral("UPDATE items SET etag = ?2 WHERE id = ?1"))) {
+        // a directory's etag, size or mtime: stored, but no change for the extension
+        if (!prepare(query, QByteArrayLiteral("UPDATE items SET space_id = ?2, parent_id = ?3, name = ?4, is_dir = ?5, size = ?6, mtime = ?7, etag = ?8,"
+                                              " checksum = ?9, perms = ?10, shared = ?11 WHERE id = ?1"))) {
             return -1;
         }
     }
 
     query.bindValue(1, item.id);
+    query.bindValue(2, item.spaceId);
+    query.bindValue(3, item.parentId);
+    query.bindValue(4, item.name);
+    query.bindValue(5, item.isDir);
+    query.bindValue(6, item.size);
+    query.bindValue(7, item.mtime);
+    query.bindValue(8, item.etag);
+    query.bindValue(9, item.checksum);
+    query.bindValue(10, item.perms);
+    query.bindValue(11, item.shared);
     if (wireVisible) {
-        query.bindValue(2, item.spaceId);
-        query.bindValue(3, item.parentId);
-        query.bindValue(4, item.name);
-        query.bindValue(5, item.isDir);
-        query.bindValue(6, item.size);
-        query.bindValue(7, item.mtime);
-        query.bindValue(8, item.etag);
-        query.bindValue(9, item.checksum);
-        query.bindValue(10, item.perms);
-        query.bindValue(11, item.shared);
         query.bindValue(12, seq);
-    } else {
-        query.bindValue(2, item.etag);
     }
     if (!query.exec() || !transaction.commit()) {
         return -1;
@@ -686,7 +798,7 @@ qint64 ItemStore::tombstone(const QString &id)
         return -1;
     }
     if (!existing) {
-        return 0;
+        return transaction.commit() ? 0 : -1;
     }
     const qint64 seq = takeSeq();
     if (seq < 0) {
@@ -710,8 +822,7 @@ int ItemStore::tombstoneSubtree(const QString &id)
     if (!transaction.ok()) {
         return -1;
     }
-    // walk through existing tombstones too, so that no live descendant is left behind
-    const auto ids = subtreeIds(id, /*includeDeleted=*/true);
+    const auto ids = liveSubtreeIds(id);
     if (!ids) {
         return -1;
     }
@@ -725,7 +836,8 @@ int ItemStore::tombstoneSubtree(const QString &id)
 
 bool ItemStore::setChildrenEtag(const QString &id, const QString &etag)
 {
-    if (!_db.isOpen()) {
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
         return false;
     }
     SqlQuery query(_db);
@@ -734,7 +846,11 @@ bool ItemStore::setChildrenEtag(const QString &id, const QString &etag)
     }
     query.bindValue(1, etag);
     query.bindValue(2, id);
-    return query.exec() && query.numRowsAffected() > 0;
+    if (!query.exec()) {
+        return false;
+    }
+    const bool found = query.numRowsAffected() > 0;
+    return transaction.commit() && found;
 }
 
 bool ItemStore::setMaterialized(const QSet<QString> &ids)
@@ -773,7 +889,7 @@ qint64 ItemStore::setPin(const QString &id, PinState pin)
         return -1;
     }
     if (!existing || existing->pin == pin) {
-        return 0;
+        return transaction.commit() ? 0 : -1;
     }
     const qint64 seq = takeSeq();
     if (seq < 0) {
@@ -794,11 +910,10 @@ qint64 ItemStore::setPin(const QString &id, PinState pin)
 
 QByteArray ItemStore::currentAnchor()
 {
-    const qint64 seq = lastSeq();
-    if (seq < 0) {
+    if (_lastSeq < 0) {
         return {};
     }
-    return _storeUuid.toUtf8() + '|' + QByteArray::number(seq);
+    return _storeUuid.toUtf8() + '|' + QByteArray::number(_lastSeq);
 }
 
 ChangeBatch ItemStore::changesSince(const QByteArray &anchor, int limit)
@@ -1000,7 +1115,8 @@ QStringList ItemStore::materializedDescendants(const QString &id)
 
 bool ItemStore::upsertSpace(const SpaceRow &row)
 {
-    if (!_db.isOpen()) {
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
         return false;
     }
     SqlQuery query(_db);
@@ -1013,7 +1129,7 @@ bool ItemStore::upsertSpace(const SpaceRow &row)
     query.bindValue(3, QString::fromUtf8(row.davUrl.toEncoded()));
     query.bindValue(4, row.folderName);
     query.bindValue(5, row.lastRootEtag);
-    return query.exec();
+    return query.exec() && transaction.commit();
 }
 
 /*
@@ -1100,7 +1216,7 @@ int ItemStore::pruneTombstones(qint64 belowSeq)
     const int count = select.intValue(0);
     const auto maxSeq = static_cast<qint64>(select.int64Value(1));
     if (count == 0) {
-        return 0;
+        return transaction.commit() ? 0 : -1;
     }
 
     SqlQuery remove(_db);

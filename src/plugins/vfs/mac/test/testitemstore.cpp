@@ -103,6 +103,17 @@ class TestItemStore : public QObject
 
     QString dbPath() const { return _dir->path() + QStringLiteral("/fileprovider/account/items.db"); }
 
+    /// Runs a PRAGMA on the store's own connection (per-connection pragmas such as max_page_count).
+    qint64 pragma(const QByteArray &sql)
+    {
+        SqlQuery query(_store->_db);
+        if (query.prepare(sql, /*allow_failure=*/true) != 0) {
+            return -1;
+        }
+        const auto next = query.next();
+        return next.hasData ? static_cast<qint64>(query.int64Value(0)) : 0;
+    }
+
     /// Upserts the tree, failing the test on error.
     void addTree()
     {
@@ -133,6 +144,7 @@ private Q_SLOTS:
         QVERIFY(_store->isFresh());
         QVERIFY(!QUuid::fromString(_store->storeUuid()).isNull());
         QCOMPARE(_store->currentAnchor(), _store->storeUuid().toUtf8() + "|0");
+        QCOMPARE(_store->currentSeq(), 0);
 
         // the store sets its own pragmas; WAL persists in the file
         QCOMPARE(rawQuery(dbPath(), "PRAGMA journal_mode"), QStringLiteral("wal"));
@@ -146,6 +158,7 @@ private Q_SLOTS:
         QVERIFY(!_store->isFresh());
         QCOMPARE(_store->storeUuid(), uuid);
         QCOMPARE(_store->currentAnchor(), uuid.toUtf8() + "|1");
+        QCOMPARE(_store->currentSeq(), 1);
         QVERIFY(_store->item(QStringLiteral("a")));
     }
 
@@ -171,9 +184,10 @@ private Q_SLOTS:
         QVERIFY(!_store->setMaterialized({QStringLiteral("a")}));
         QCOMPARE(_store->pruneTombstones(10), -1);
         QVERIFY(!_store->item(QStringLiteral("a")));
-        QVERIFY(_store->children(QStringLiteral("root"), 0, -1).isEmpty());
-        QVERIFY(_store->workingSet(0, -1).isEmpty());
+        QVERIFY(_store->children(QStringLiteral("root"), QString(), -1).isEmpty());
+        QVERIFY(_store->workingSet(QString(), -1).isEmpty());
         QVERIFY(_store->currentAnchor().isEmpty());
+        QCOMPARE(_store->currentSeq(), -1);
         QVERIFY(_store->changesSince("x|0", 10).expired);
         QVERIFY(!_store->relativePath(QStringLiteral("a")));
         QVERIFY(_store->spaceIdFor(QStringLiteral("a")).isEmpty());
@@ -186,13 +200,61 @@ private Q_SLOTS:
         QVERIFY(!transaction.commit());
     }
 
-    void testUnsupportedSchemaVersionIsAnError()
+    // ruling 3 (W1-C review): a newer schema starts over
+    void testNewerSchemaVersionStartsFresh()
     {
+        addTree();
+        const QString oldUuid = _store->storeUuid();
         _store->close();
-        QCOMPARE(rawQuery(dbPath(), "UPDATE meta SET schema_version = 2"), QString());
+        QCOMPARE(rawQuery(dbPath(), "UPDATE meta SET schema_version = 99"), QString());
+
         const auto opened = _store->open(dbPath());
-        QVERIFY(!opened);
-        QVERIFY(opened.error().contains(QStringLiteral("schema version 2")));
+        QVERIFY2(opened, opened ? "" : qPrintable(opened.error()));
+        QVERIFY(_store->isFresh());
+        QVERIFY(_store->storeUuid() != oldUuid);
+        QCOMPARE(_store->currentSeq(), 0);
+        QVERIFY(!_store->item(QStringLiteral("a")));
+        QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("1"));
+    }
+
+    void testUnreadableMetaStartsFresh_data()
+    {
+        QTest::addColumn<QByteArray>("sql");
+        QTest::newRow("no meta row") << QByteArrayLiteral("DELETE FROM meta");
+        QTest::newRow("empty store uuid") << QByteArrayLiteral("UPDATE meta SET store_uuid = ''");
+        QTest::newRow("schema version 0") << QByteArrayLiteral("UPDATE meta SET schema_version = 0");
+        QTest::newRow("missing columns") << QByteArrayLiteral("ALTER TABLE meta DROP COLUMN schema_version");
+    }
+
+    void testUnreadableMetaStartsFresh()
+    {
+        QFETCH(QByteArray, sql);
+        addTree();
+        const QString oldUuid = _store->storeUuid();
+        _store->close();
+        QCOMPARE(rawQuery(dbPath(), sql), QString());
+
+        const auto opened = _store->open(dbPath());
+        QVERIFY2(opened, opened ? "" : qPrintable(opened.error()));
+        QVERIFY(_store->isFresh());
+        QVERIFY(_store->storeUuid() != oldUuid);
+        QVERIFY(!_store->item(QStringLiteral("a")));
+    }
+
+    void testFailedOpenDeletesNothing()
+    {
+        addTree();
+        _store->close();
+        // the directory can't be created: an error, and the store elsewhere is untouched
+        QFile blocker(_dir->path() + QStringLiteral("/blocker"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        QVERIFY(!_store->open(blocker.fileName() + QStringLiteral("/sub/items.db")));
+        QVERIFY(QFileInfo::exists(blocker.fileName()));
+
+        QVERIFY(_store->open(dbPath()));
+        QVERIFY(!_store->isFresh());
+        QVERIFY(_store->item(QStringLiteral("a")));
     }
 
     void testSequenceNumbersStrictlyIncrease()
@@ -312,16 +374,23 @@ private Q_SLOTS:
         addTree();
         const QByteArray anchor = _store->currentAnchor();
 
+        // etag, size and mtime together: stored, no seq (W1-C review ruling 2)
         auto docs = makeItem(QStringLiteral("docs"), QStringLiteral("root"), QStringLiteral("docs"), true);
         docs.etag = QStringLiteral("etag-docs-2");
+        docs.size = 4096;
+        docs.mtime += 60;
         QCOMPARE(_store->upsert(docs), 0);
-        QCOMPARE(_store->item(QStringLiteral("docs"))->etag, QStringLiteral("etag-docs-2"));
-        QCOMPARE(_store->item(QStringLiteral("docs"))->changeSeq, 3);
+        const auto storedDocs = _store->item(QStringLiteral("docs"));
+        QCOMPARE(storedDocs->etag, QStringLiteral("etag-docs-2"));
+        QCOMPARE(storedDocs->size, 4096);
+        QCOMPARE(storedDocs->mtime, docs.mtime);
+        QCOMPARE(storedDocs->changeSeq, 3);
         QCOMPARE(_store->currentAnchor(), anchor);
 
         // the same for the Space root, whose etag changes with everything below it
         auto root = makeItem(QStringLiteral("root"), rootContainerId(), QStringLiteral("Personal"), true);
         root.etag = QStringLiteral("etag-root-2");
+        root.size = 99999;
         QCOMPARE(_store->upsert(root), 0);
         QCOMPARE(_store->item(QStringLiteral("root"))->etag, QStringLiteral("etag-root-2"));
 
@@ -348,6 +417,87 @@ private Q_SLOTS:
         sub.etag = QStringLiteral("etag-sub-2");
         QVERIFY(_store->upsert(sub) > 0);
         QVERIFY(!_store->item(QStringLiteral("sub"))->deleted);
+    }
+
+    void testDirectoryColumnWireVisibility_data()
+    {
+        QTest::addColumn<int>("column");
+        QTest::addColumn<bool>("visible");
+        QTest::newRow("name") << 0 << true;
+        QTest::newRow("parentId") << 1 << true;
+        QTest::newRow("perms") << 2 << true;
+        QTest::newRow("shared") << 3 << true;
+        QTest::newRow("type") << 4 << true;
+        QTest::newRow("etag") << 5 << false;
+        QTest::newRow("size") << 6 << false;
+        QTest::newRow("mtime") << 7 << false;
+    }
+
+    // W1-C review ruling 2
+    void testDirectoryColumnWireVisibility()
+    {
+        QFETCH(int, column);
+        QFETCH(bool, visible);
+        auto dir = makeItem(QStringLiteral("d"), QStringLiteral("root"), QStringLiteral("d"), true);
+        const qint64 first = _store->upsert(dir);
+        QVERIFY(first > 0);
+
+        switch (column) {
+        case 0: dir.name = QStringLiteral("renamed"); break;
+        case 1: dir.parentId = QStringLiteral("other"); break;
+        case 2: dir.perms = QStringLiteral("R"); break;
+        case 3: dir.shared = true; break;
+        case 4: dir.isDir = false; break;
+        case 5: dir.etag = QStringLiteral("etag-2"); break;
+        case 6: dir.size = 1234; break;
+        case 7: dir.mtime += 1; break;
+        }
+        QCOMPARE(_store->upsert(dir), visible ? first + 1 : 0);
+        // stored either way
+        const auto stored = _store->item(QStringLiteral("d"));
+        QCOMPARE(stored->name, dir.name);
+        QCOMPARE(stored->parentId, dir.parentId);
+        QCOMPARE(stored->perms, dir.perms);
+        QCOMPARE(stored->shared, dir.shared);
+        QCOMPARE(stored->isDir, dir.isDir);
+        QCOMPARE(stored->etag, dir.etag);
+        QCOMPARE(stored->size, dir.size);
+        QCOMPARE(stored->mtime, dir.mtime);
+        QCOMPARE(stored->changeSeq, visible ? first + 1 : first);
+    }
+
+    // W1-C review ruling 2: a scan updating every ancestor yields one event
+    void testFileChangeUnderNestedListedDirectoriesIsOneEvent()
+    {
+        addTree();
+        for (const auto &id : {QStringLiteral("root"), QStringLiteral("docs"), QStringLiteral("sub")}) {
+            QVERIFY(_store->setChildrenEtag(id, QStringLiteral("etag-") + id));
+        }
+        const QByteArray anchor = _store->currentAnchor();
+
+        ItemStore::Transaction transaction(*_store);
+        const auto dirs = tree();
+        for (const auto &original : dirs) {
+            if (!original.isDir) {
+                continue;
+            }
+            auto dir = original;
+            dir.etag += QStringLiteral("-2");
+            dir.size += 10;
+            dir.mtime += 10;
+            QCOMPARE(_store->upsert(dir), 0);
+        }
+        auto b = makeItem(QStringLiteral("b"), QStringLiteral("sub"), QStringLiteral("b.txt"));
+        b.etag = QStringLiteral("etag-b-2");
+        b.size = 11;
+        QCOMPARE(_store->upsert(b), seqOf(anchor) + 1);
+        QVERIFY(transaction.commit());
+
+        const auto batch = _store->changesSince(anchor, 100);
+        QVERIFY(!batch.expired);
+        QCOMPARE(idsOf(batch.updated), QStringList{QStringLiteral("b")});
+        QVERIFY(batch.deletedIds.isEmpty());
+        QCOMPARE(_store->item(QStringLiteral("docs"))->etag, QStringLiteral("etag-docs-2"));
     }
 
     void testUpsertKeepsLocalColumns()
@@ -460,8 +610,8 @@ private Q_SLOTS:
         QCOMPARE(idsOf(batch.updated), QStringList{QStringLiteral("a")});
         QCOMPARE(batch.updated.first().parentId, QStringLiteral("sub"));
         QVERIFY(batch.deletedIds.isEmpty());
-        QVERIFY(!idsOf(_store->children(QStringLiteral("docs"), 0, -1)).contains(QStringLiteral("a")));
-        QVERIFY(idsOf(_store->children(QStringLiteral("sub"), 0, -1)).contains(QStringLiteral("a")));
+        QVERIFY(!idsOf(_store->children(QStringLiteral("docs"), QString(), -1)).contains(QStringLiteral("a")));
+        QVERIFY(idsOf(_store->children(QStringLiteral("sub"), QString(), -1)).contains(QStringLiteral("a")));
         QCOMPARE(_store->relativePath(QStringLiteral("a")), QStringLiteral("docs/sub/moved.txt"));
 
         // a directory moves: one change, and the paths below it follow
@@ -487,8 +637,8 @@ private Q_SLOTS:
         QVERIFY(tombstone->deleted);
         QCOMPARE(tombstone->changeSeq, seq);
         QVERIFY(!_store->childByName(QStringLiteral("root"), QStringLiteral("c.txt")));
-        QVERIFY(!idsOf(_store->children(QStringLiteral("root"), 0, -1)).contains(QStringLiteral("c")));
-        QVERIFY(!idsOf(_store->workingSet(0, -1)).contains(QStringLiteral("c")));
+        QVERIFY(!idsOf(_store->children(QStringLiteral("root"), QString(), -1)).contains(QStringLiteral("c")));
+        QVERIFY(!idsOf(_store->workingSet(QString(), -1)).contains(QStringLiteral("c")));
         QVERIFY(_store->spaceIdFor(QStringLiteral("c")).isEmpty());
 
         // already deleted, unknown: no change
@@ -551,9 +701,28 @@ private Q_SLOTS:
     {
         addTree();
         QVERIFY(_store->tombstone(QStringLiteral("docs")) > 0);
-        // the walk continues through the tombstone to the live rows below it
+        const qint64 seq = _store->currentSeq();
+        // the walk continues through the tombstone to the live rows below it; only those take a seq
         QCOMPARE(_store->tombstoneSubtree(QStringLiteral("docs")), 3);
         QVERIFY(!_store->item(QStringLiteral("b")));
+        QCOMPARE(_store->currentSeq(), seq + 3);
+    }
+
+    // W1-C review finding B
+    void testTombstoneSubtreeOfDeletedSubtreeTakesNoSeq()
+    {
+        addTree();
+        QCOMPARE(_store->tombstoneSubtree(QStringLiteral("docs")), 4);
+        const QByteArray anchor = _store->currentAnchor();
+        QCOMPARE(_store->tombstoneSubtree(QStringLiteral("docs")), 0);
+        QCOMPARE(_store->tombstoneSubtree(QStringLiteral("sub")), 0);
+        QCOMPARE(_store->currentAnchor(), anchor);
+        // the same through removeSpace on already tombstoned items
+        QVERIFY(_store->tombstone(QStringLiteral("c")) > 0);
+        QVERIFY(_store->tombstone(QStringLiteral("root")) > 0);
+        const QByteArray anchor2 = _store->currentAnchor();
+        QVERIFY(_store->removeSpace(spaceA));
+        QCOMPARE(_store->currentAnchor(), anchor2);
     }
 
     void testForeignOrMalformedAnchorIsExpired_data()
@@ -619,6 +788,26 @@ private Q_SLOTS:
         QVERIFY(!_store->changesSince(atA, 100).expired);
     }
 
+    void testPruneBetweenTwoPagesExpiresTheNextPage()
+    {
+        addTree();
+        const QByteArray anchor = _store->currentAnchor();
+        QVERIFY(_store->tombstone(QStringLiteral("c")) > 0);
+        QVERIFY(_store->tombstone(QStringLiteral("a")) > 0);
+        QVERIFY(_store->tombstone(QStringLiteral("b")) > 0);
+
+        const auto first = _store->changesSince(anchor, 1);
+        QVERIFY(!first.expired);
+        QCOMPARE(first.deletedIds, QStringList{QStringLiteral("c")});
+        QVERIFY(first.moreComing);
+
+        // the tombstones of a and b go before the next page is asked for
+        QCOMPARE(_store->pruneTombstones(_store->currentSeq() + 1), 3);
+        const auto second = _store->changesSince(first.newAnchor, 1);
+        QVERIFY(second.expired);
+        QVERIFY(second.deletedIds.isEmpty());
+    }
+
     void testRelativePath()
     {
         addTree();
@@ -668,7 +857,7 @@ private Q_SLOTS:
         QVERIFY(_store->storeUuid() != oldUuid);
         QCOMPARE(_store->currentAnchor(), _store->storeUuid().toUtf8() + "|0");
         QVERIFY(!_store->item(QStringLiteral("a")));
-        QVERIFY(_store->workingSet(0, -1).isEmpty());
+        QVERIFY(_store->workingSet(QString(), -1).isEmpty());
         QVERIFY(_store->changesSince(oldAnchor, 10).expired);
     }
 
@@ -716,6 +905,7 @@ private Q_SLOTS:
         QVERIFY(!_store->item(QStringLiteral("a"))->materialized);
         // the sequence counter rolled back too
         QCOMPARE(_store->currentAnchor(), anchor);
+        QCOMPARE(_store->currentSeq(), seqOf(anchor));
         QVERIFY(_store->changesSince(anchor, 10).updated.isEmpty());
 
         // writes outside a transaction work again afterwards
@@ -734,6 +924,56 @@ private Q_SLOTS:
         QVERIFY(_store->open(dbPath()));
         QVERIFY(_store->item(QStringLiteral("new2")));
         QVERIFY(!_store->item(QStringLiteral("c")));
+    }
+
+    // W1-C review finding A
+    void testFailedWriteInTransactionPersistsNothing()
+    {
+        addTree();
+        const qint64 seqBefore = _store->currentSeq();
+        {
+            ItemStore::Transaction transaction(*_store);
+            QVERIFY(_store->upsert(makeItem(QStringLiteral("first"), QStringLiteral("root"), QStringLiteral("first.txt"))) > 0);
+
+            // the file may not grow: some insert fails with SQLITE_FULL
+            const qint64 pages = pragma("PRAGMA page_count");
+            QVERIFY(pages > 0);
+            QCOMPARE(pragma("PRAGMA max_page_count = " + QByteArray::number(pages)), pages);
+            const QString longName(2000, QLatin1Char('x'));
+            bool failed = false;
+            for (int i = 0; i < 100 && !failed; ++i) {
+                failed = _store->upsert(makeItem(QStringLiteral("big%1").arg(i), QStringLiteral("root"), longName + QString::number(i))) < 0;
+            }
+            QVERIFY(failed);
+
+            // every further write is refused, even one that would fit
+            QCOMPARE(pragma("PRAGMA max_page_count = 1000000"), 1000000);
+            QCOMPARE(_store->upsert(makeItem(QStringLiteral("after"), QStringLiteral("root"), QStringLiteral("after.txt"))), -1);
+            QCOMPARE(_store->tombstone(QStringLiteral("c")), -1);
+            QCOMPARE(_store->setPin(QStringLiteral("a"), PinState::AlwaysLocal), -1);
+            QVERIFY(!_store->setChildrenEtag(QStringLiteral("docs"), QStringLiteral("e")));
+            QVERIFY(!_store->setMaterialized({QStringLiteral("a")}));
+            QVERIFY(!_store->upsertSpace(SpaceRow{spaceA, QStringLiteral("root"), {}, QStringLiteral("Personal"), {}}));
+            QVERIFY(!transaction.commit());
+        }
+
+        const auto checkNothingPersisted = [&] {
+            QVERIFY(!_store->item(QStringLiteral("first"), /*includeDeleted=*/true));
+            QVERIFY(!_store->item(QStringLiteral("big0"), /*includeDeleted=*/true));
+            QVERIFY(!_store->item(QStringLiteral("after"), /*includeDeleted=*/true));
+            QVERIFY(_store->item(QStringLiteral("c")));
+            QCOMPARE(_store->item(QStringLiteral("a"))->pin, PinState::Inherited);
+            QVERIFY(_store->item(QStringLiteral("docs"))->childrenEtag.isNull());
+            QVERIFY(!_store->space(spaceA));
+            QCOMPARE(_store->currentSeq(), seqBefore);
+        };
+        checkNothingPersisted();
+        _store->close();
+        QVERIFY(_store->open(dbPath()));
+        checkNothingPersisted();
+
+        // the store works again
+        QCOMPARE(_store->upsert(makeItem(QStringLiteral("after"), QStringLiteral("root"), QStringLiteral("after.txt"))), seqBefore + 1);
     }
 
     void testTransactionsDoNotNest()
@@ -833,21 +1073,20 @@ private Q_SLOTS:
             QVERIFY(_store->upsert(makeItem(QStringLiteral("id-") + name, QStringLiteral("docs"), name)) > 0);
         }
 
-        // ordered by name (binary), paged
-        const auto all = _store->children(QStringLiteral("docs"), 0, -1);
-        QStringList names;
-        for (const auto &item : all) {
-            names.append(item.name);
-        }
-        QCOMPARE(names,
-            (QStringList{QStringLiteral("B.txt"), QStringLiteral("a.txt"), QStringLiteral("m.txt"), QStringLiteral("sub"), QStringLiteral("z.txt")}));
-        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), 1, 2)), (QStringList{QStringLiteral("a"), QStringLiteral("id-m.txt")}));
-        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), 4, 10)), QStringList{QStringLiteral("id-z.txt")});
-        QVERIFY(_store->children(QStringLiteral("docs"), 5, 10).isEmpty());
-        QVERIFY(_store->children(QStringLiteral("unknown"), 0, 10).isEmpty());
+        // keyset pages, ordered by id (binary)
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QString(), -1)),
+            (QStringList{QStringLiteral("a"), QStringLiteral("id-B.txt"), QStringLiteral("id-m.txt"), QStringLiteral("id-z.txt"), QStringLiteral("sub")}));
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QStringLiteral(""), 2)), (QStringList{QStringLiteral("a"), QStringLiteral("id-B.txt")}));
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QStringLiteral("id-B.txt"), 2)),
+            (QStringList{QStringLiteral("id-m.txt"), QStringLiteral("id-z.txt")}));
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QStringLiteral("id-z.txt"), 2)), QStringList{QStringLiteral("sub")});
+        QVERIFY(_store->children(QStringLiteral("docs"), QStringLiteral("sub"), 10).isEmpty());
+        // afterId need not exist
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QStringLiteral("id-C"), 1)), QStringList{QStringLiteral("id-m.txt")});
+        QVERIFY(_store->children(QStringLiteral("unknown"), QString(), 10).isEmpty());
 
         // the Space roots are the children of the domain root
-        QCOMPARE(idsOf(_store->children(rootContainerId(), 0, -1)), QStringList{QStringLiteral("root")});
+        QCOMPARE(idsOf(_store->children(rootContainerId(), QString(), -1)), QStringList{QStringLiteral("root")});
 
         // exact, case-sensitive
         QCOMPARE(_store->childByName(QStringLiteral("docs"), QStringLiteral("a.txt"))->id, QStringLiteral("a"));
@@ -857,17 +1096,54 @@ private Q_SLOTS:
         // the working set pages over every live row exactly once
         QVERIFY(_store->tombstone(QStringLiteral("id-m.txt")) > 0);
         QStringList seen;
-        for (int offset = 0;; offset += 3) {
-            const auto page = _store->workingSet(offset, 3);
+        QString afterId;
+        while (true) {
+            const auto page = _store->workingSet(afterId, 3);
             if (page.isEmpty()) {
                 break;
             }
             seen += idsOf(page);
+            afterId = page.last().id;
         }
         QCOMPARE(seen.size(), 8);
-        QCOMPARE(sorted(seen), sorted(idsOf(_store->workingSet(0, -1))));
+        QCOMPARE(seen, idsOf(_store->workingSet(QString(), -1)));
+        QCOMPARE(seen, sorted(seen));
         QVERIFY(!seen.contains(QStringLiteral("id-m.txt")));
-        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), 0, -1)).size(), 4);
+        QCOMPARE(idsOf(_store->children(QStringLiteral("docs"), QString(), -1)).size(), 4);
+    }
+
+    // W1-C review ruling 1: the reviewer's probe; with offset paging c would be skipped
+    void testKeysetPagingSurvivesDeletionBetweenPages_data()
+    {
+        QTest::addColumn<bool>("workingSet");
+        QTest::newRow("workingSet") << true;
+        QTest::newRow("children") << false;
+    }
+
+    void testKeysetPagingSurvivesDeletionBetweenPages()
+    {
+        QFETCH(bool, workingSet);
+        for (const auto &id : {QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c"), QStringLiteral("d")}) {
+            QVERIFY(_store->upsert(makeItem(id, QStringLiteral("p"), id + QStringLiteral(".txt"))) > 0);
+        }
+        const auto page = [&](const QString &afterId) {
+            return idsOf(workingSet ? _store->workingSet(afterId, 2) : _store->children(QStringLiteral("p"), afterId, 2));
+        };
+        const QByteArray startAnchor = _store->currentAnchor();
+
+        const QStringList first = page(QString());
+        QCOMPARE(first, (QStringList{QStringLiteral("a"), QStringLiteral("b")}));
+        QVERIFY(_store->tombstone(QStringLiteral("a")) > 0);
+        const QStringList second = page(first.last());
+        QCOMPARE(second, (QStringList{QStringLiteral("c"), QStringLiteral("d")}));
+        QVERIFY(page(second.last()).isEmpty());
+
+        // every item live at the end was reported exactly once; the deletion comes from the change feed
+        QStringList reported = first + second;
+        reported.removeAll(QStringLiteral("a"));
+        QCOMPARE(reported, idsOf(workingSet ? _store->workingSet(QString(), -1) : _store->children(QStringLiteral("p"), QString(), -1)));
+        QVERIFY(_store->currentSeq() != seqOf(startAnchor));
+        QCOMPARE(_store->changesSince(startAnchor, 10).deletedIds, QStringList{QStringLiteral("a")});
     }
 
     void testSubtreeAvailability()
