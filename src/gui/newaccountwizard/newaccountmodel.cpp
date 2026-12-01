@@ -14,6 +14,8 @@
 
 #include "newaccountmodel.h"
 
+#include "common/vfs.h"
+
 namespace OCC {
 
 NewAccountModel::NewAccountModel(QObject *parent)
@@ -189,6 +191,9 @@ bool NewAccountModel::isComplete() const
         if (_syncType == NewAccount::SyncType::SELECTIVE_SYNC && _defaultSyncRoot.isEmpty())
             syncInfoComplete = true;
         else if ((_syncType == NewAccount::SyncType::USE_VFS || _syncType == NewAccount::SyncType::SYNC_ALL) && !_defaultSyncRoot.isEmpty())
+            syncInfoComplete = true;
+        // the macOS File Provider presents the files in its own domain: its virtual files need no sync root
+        else if (_syncType == NewAccount::SyncType::USE_VFS && VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider)
             syncInfoComplete = true;
     }
 

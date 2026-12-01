@@ -216,6 +216,18 @@ public:
 
     QList<Folder *> foldersForAccount(const QUuid &accountId);
 
+    /**
+     * Whether the account's folders use the macOS File Provider: then every new folder of the account does, too (no mixed accounts).
+     *
+     * Persisted per account as Accounts/<groupIndex>/virtualFilesMode, so it outlives the account's last folder and goes with
+     * the account. An account from before that key counts as using it when it has a loaded or kept File Provider folder; the key
+     * is written then.
+     */
+    bool accountUsesFileProvider(const QUuid &accountId) const;
+
+    /// Persists the account's choice, see accountUsesFileProvider(). Without it the account is a classic one.
+    void setAccountUsesFileProvider(AccountState *accountState, bool uses);
+
 
     /**
      * Returns the folder which the file or directory stored in path is in
@@ -463,9 +475,6 @@ private:
 
     /** Queues all folders for syncing. */
     void scheduleAllFolders();
-
-    /// Whether any folder of the account uses the macOS File Provider, loaded or kept: new folders of that account do, too
-    bool accountUsesFileProvider(const QUuid &accountId) const;
 
     /// Whether the space has a File Provider folder definition that is kept in the settings but could not be loaded.
     /// Such a space must not get another folder, nor be offered as unsynced.

@@ -17,6 +17,7 @@
 #include <QUrl>
 #include <QWizard>
 
+#include "common/vfs.h"
 #include "gui/folderman.h"
 
 class QCheckBox;
@@ -45,6 +46,51 @@ public:
     Q_ENUM(PageType)
 
     explicit FolderWizard(Account *account, QWidget *parent);
+
+    /// What the wizard asks for, decided when it is created
+    struct Setup
+    {
+        /// the new folder uses the macOS File Provider: its files live in the File Provider domain
+        bool useFileProvider = false;
+        bool showLocalPathPage = true;
+        bool showSelectiveSyncPage = true;
+        /// the vfs mode a folder with a local path can use
+        Vfs::Mode localVfsMode = Vfs::Off;
+        /// the account's folders use the File Provider, which this build can't load: the wizard adds no folder at all
+        bool fileProviderUnavailable = false;
+    };
+
+    /**
+     * mode is VfsPluginManager::preferredVfsModeForNewFolders(), accountUsesFileProvider FolderMan::accountUsesFileProvider().
+     *
+     * An account's folders all use the File Provider or none does: the account decides, the theme only when the account
+     * is created. A File Provider folder has neither a local path nor selective sync.
+     */
+    static Setup setup(Vfs::Mode mode, bool themeForcesVfs, bool accountUsesFileProvider)
+    {
+        Setup setup;
+        if (accountUsesFileProvider && mode != Vfs::MacFileProvider) {
+            setup.fileProviderUnavailable = true;
+            setup.showLocalPathPage = false;
+            setup.showSelectiveSyncPage = false;
+            return setup;
+        }
+        setup.useFileProvider = mode == Vfs::MacFileProvider && accountUsesFileProvider;
+        setup.localVfsMode = mode == Vfs::MacFileProvider ? Vfs::Off : mode;
+        setup.showLocalPathPage = !setup.useFileProvider;
+        // When VFS is available, and it is forced on, Spaces are meant to be synced as a whole.
+        setup.showSelectiveSyncPage = !setup.useFileProvider && (setup.localVfsMode == Vfs::Off || !themeForcesVfs);
+        return setup;
+    }
+
+    /// The result for a File Provider folder: FolderMan gives it its (stub) local path, it has no selective sync
+    static FolderMan::SyncConnectionDescription fileProviderResult(FolderMan::SyncConnectionDescription description)
+    {
+        description.localPath.clear();
+        description.useVirtualFiles = true;
+        description.selectiveSyncBlackList.clear();
+        return description;
+    }
 
     FolderMan::SyncConnectionDescription result();
     Q_DECLARE_PRIVATE(FolderWizard)

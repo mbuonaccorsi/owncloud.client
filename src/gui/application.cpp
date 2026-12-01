@@ -69,11 +69,13 @@ Application::Application(Platform *platform, const QString &displayLanguage, boo
     qCInfo(lcApplication) << "Plugin search paths:" << qApp->libraryPaths();
 
     // Check vfs plugins
-    if (VfsPluginManager::instance().bestAvailableVfsMode() == Vfs::Off) {
+    if (VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::Off) {
         qCWarning(lcApplication) << "No vfs plugins are available";
     }
     if (VfsPluginManager::instance().isVfsPluginAvailable(Vfs::WindowsCfApi))
         qCInfo(lcApplication) << "VFS windows plugin is available";
+    if (VfsPluginManager::instance().isVfsPluginAvailable(Vfs::MacFileProvider))
+        qCInfo(lcApplication) << "VFS macOS File Provider plugin is available";
 
     ConfigFile cfg;
 

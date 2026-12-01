@@ -95,6 +95,17 @@ QString buildMessage(const QString &verb, const QString &path, const QString &st
     }
     return msg;
 }
+
+// Whether to register the account's default sync root with the shell integration. Not when all of the account's folders
+// use a vfs without the sync engine (the macOS File Provider): their files are elsewhere, the root holds none of them.
+bool registersDefaultSyncRoot(OCC::Account *account)
+{
+    if (!account || account->defaultSyncRoot().isEmpty()) {
+        return false;
+    }
+    const auto folders = OCC::FolderMan::instance()->foldersForAccount(account->uuid());
+    return folders.isEmpty() || std::any_of(folders.cbegin(), folders.cend(), [](OCC::Folder *f) { return f->vfs().usesSyncEngine(); });
+}
 }
 
 namespace OCC {
@@ -203,7 +214,7 @@ void SocketApi::slotNewConnection()
     auto listener = QSharedPointer<SocketListener>::create(socket);
     _listeners.insert(socket, listener);
     for (const auto &a : std::as_const(_registeredAccounts)) {
-        if (a && !a->defaultSyncRoot().isEmpty()) {
+        if (registersDefaultSyncRoot(a)) {
             broadcastMessage(buildRegisterPathMessage(Utility::stripTrailingSlash(a->defaultSyncRoot())));
         }
     }
@@ -298,7 +309,7 @@ void SocketApi::registerAccount(Account *a)
 
     _registeredAccounts.insert(a->uuid(), a);
 
-    if (!a->defaultSyncRoot().isEmpty()) {
+    if (registersDefaultSyncRoot(a)) {
         broadcastMessage(buildRegisterPathMessage(Utility::stripTrailingSlash(a->defaultSyncRoot())));
     }
 }
