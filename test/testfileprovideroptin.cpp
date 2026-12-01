@@ -561,6 +561,121 @@ private Q_SLOTS:
         folderMan->addFolderFromGui(accountState.get(), FolderMan::SyncConnectionDescription{});
         QVERIFY(folderMan->foldersForAccount(account->uuid()).isEmpty());
     }
+
+    // a classic account must never pick up the key: not from the spaces coming in, not from the reads that migrate legacy accounts
+    void testClassicAccountNeverGetsTheKey()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+
+        // the launch hooks FolderMan up to the (saved) account's spaces, then a classic folder is added
+        AccountManager::instance()->saveAccount(account);
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        auto description = wizardDescription(account, QStringLiteral("space-classic"), {});
+        description.localPath = dir.path() + QStringLiteral("/classic");
+        folderMan->addFolderFromGui(accountState.get(), description);
+        QVERIFY(folderMan->folder(account->uuid(), QStringLiteral("space-classic")));
+
+        // the account's spaces arrive, one of them synced, one new
+        QVERIFY(serveDrives(account, {QStringLiteral("space-classic"), QStringLiteral("space-new")}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-new")));
+        QTest::qWait(50);
+
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
+            QVERIFY(!accountFlag(account->groupIndex()).isValid());
+        }
+        // the new space isn't a File Provider folder
+        for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
+            QVERIFY(f->definition().virtualFilesMode() != Vfs::MacFileProvider);
+        }
+        // and the folder wizard still asks for the local path
+        const auto setup = FolderWizard::setup(preferredMode(), false, folderMan->accountUsesFileProvider(account->uuid()));
+        QVERIFY(!setup.useFileProvider);
+        QVERIFY(setup.showLocalPathPage);
+        for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
+            QTRY_VERIFY(f->isReady());
+            folderMan->removeFolderFromGui(f);
+        }
+    }
+
+    // the key goes with its account only
+    void testDeletingOneAccountKeepsTheOthersFlag()
+    {
+        auto first = createDummyAccount();
+        auto second = createDummyAccount();
+        const QString firstIndex = first->account()->groupIndex();
+        const QString secondIndex = second->account()->groupIndex();
+        QVERIFY(firstIndex != secondIndex);
+        AccountManager::instance()->saveAccount(first->account());
+        AccountManager::instance()->saveAccount(second->account());
+        FolderMan *folderMan = TestUtils::folderMan();
+        folderMan->setAccountUsesFileProvider(first.get(), true);
+        folderMan->setAccountUsesFileProvider(second.get(), true);
+        const QUuid secondId = second->account()->uuid();
+
+        AccountManager::instance()->deleteAccount(first.release());
+        QVERIFY(!accountFlag(firstIndex).isValid());
+        QCOMPARE(accountFlag(secondIndex).toString(), QStringLiteral("macfileprovider"));
+        QVERIFY(folderMan->accountUsesFileProvider(secondId));
+    }
+
+    // an account from before the key, with classic folders only: reading never writes the key, and its classic folders stay classic
+    void testLegacyClassicAccountIsNotMigrated()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        auto description = wizardDescription(account, QStringLiteral("space-classic"), {});
+        description.localPath = dir.path() + QStringLiteral("/classic");
+        folderMan->addFolderFromGui(accountState.get(), description);
+        Folder *folder = folderMan->folder(account->uuid(), QStringLiteral("space-classic"));
+        QVERIFY(folder);
+
+        for (int i = 0; i < 3; ++i) {
+            QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
+        }
+        QVERIFY(!accountFlag(account->groupIndex()).isValid());
+        // a classic account can still get classic folders
+        auto second = wizardDescription(account, QStringLiteral("space-classic-2"), {});
+        second.localPath = dir.path() + QStringLiteral("/classic2");
+        folderMan->addFolderFromGui(accountState.get(), second);
+        QVERIFY(folderMan->folder(account->uuid(), QStringLiteral("space-classic-2")));
+        for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
+            folderMan->removeFolderFromGui(f);
+        }
+    }
+
+    // the legacy migration is a one way street: the key is written by the read, and then the folders no longer matter
+    void testLegacyMigrationIsStable()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        folderMan->addFolderFromGui(accountState.get(), wizardDescription(account, QStringLiteral("space-legacy"), FolderWizard::Setup{true, false, false}));
+        Folder *folder = folderMan->folder(account->uuid(), QStringLiteral("space-legacy"));
+        QVERIFY(folder);
+        QVERIFY(!accountFlag(account->groupIndex()).isValid());
+
+        QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
+        QCOMPARE(accountFlag(account->groupIndex()).toString(), QStringLiteral("macfileprovider"));
+        QTRY_VERIFY(folder->isReady());
+        folderMan->removeFolderFromGui(folder);
+        // repeated reads without any folder: same answer, same value
+        for (int i = 0; i < 3; ++i) {
+            QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
+            QCOMPARE(accountFlag(account->groupIndex()).toString(), QStringLiteral("macfileprovider"));
+        }
+    }
 };
 
 QTEST_MAIN(TestFileProviderOptIn)
