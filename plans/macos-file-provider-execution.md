@@ -1,0 +1,208 @@
+# Execution blueprint: macOS File Provider VFS
+
+Companion to `plans/macos-file-provider-vfs.md` ("plan §n"). Written by the lead architect on 2026-12-01 after fresh recon. Where this file and the plan disagree, this file wins. It is binding for every implementer: the **Contracts** section's names are fixed; changes go through the architect.
+
+## Build/test shorthand (every package)
+
+`WT` is your worktree path (always spell it `/Users/mbuonaccorsi/Repos/...`, capital R).
+
+```
+D=/Users/mbuonaccorsi/Repos/owncloud.client/build-deps   # see $D/README.md
+BUILD : $D/oc-build.sh $WT $WT/build-fp -DBUILD_FILE_PROVIDER=ON
+TEST  : $D/oc-test.sh $WT/build-fp -E "FolderWatcher|Utility" [-R <Name>Test]
+OFF   : $D/oc-build.sh $WT $WT/build-off && $D/oc-test.sh $WT/build-off -E "FolderWatcher|Utility"
+```
+- Baseline: 34/34 tests green. CredentialManagerTest is excluded by the script (fails locally for keychain reasons; not yours).
+- If a newly added file isn't picked up, delete the build dir and rebuild.
+- **Hard rule: never launch a built owncloud.app, never run `pluginkit -a`/`-e`, never call NSFileProviderManager for real from a worktree build.** Worktree builds carry the stock identity `com.owncloud.desktopclient` and would interfere with the user's installed ownCloud client. Live steps only run from the branded `build-dev` in the live gates.
+- Recon notes with path:line detail: `plans/macos-file-provider-recon/` (older) and the two fresh files referenced in your brief.
+
+## Approach (deltas from the plan)
+
+The plan's architecture stands: thin Swift extension → NSXPC → `mac` VFS plugin in the Qt app; one domain per account; idle `Folder` engine. Six changes:
+
+1. **Stub local path** (replaces plan §2.4 "local path is an output"). A File Provider folder's `FolderDefinition::localPath` is a real, always-existing stub directory `<ConfigFile::configPath()>fileprovider/<accountUuid>/<folderId>/`. The journal lives inside it with the normal relative `makeDbName`. So `validateFolderDefinition`, the APFS check, `FolderBuilder::buildEngine`, `slotDiscardDownloadProgress` work unmodified; settings never reference `~/Library/CloudStorage` (so the launch-time "dead folder deleted from settings" trap can't fire); stray engine activity hits an empty private dir. The Finder-visible path is `Vfs::filesystemRoot()`, surfaced as `Folder::userVisiblePath()`. `ConfigFile::configPath()` is used because the test loader already redirects it (`test/testutils/testutilsloader.cpp:16`).
+2. **`bestAvailableVfsMode()` is NOT changed.** New `VfsPluginManager::preferredVfsModeForNewFolders()` returns WindowsCfApi, else MacFileProvider, else Off; only folder-creation paths use it. Wizard default stays `SYNC_ALL` on macOS unless the theme forces VFS. Explicit refuse-guard in `setVirtualFilesEnabled`/`changeVfsMode` when either side is `MacFileProvider`.
+3. **Scan trigger and etag decoupled.** `SpacesManager::spaceChanged` is only a "scan now" signal. The scanner compares `spaces.last_root_etag` with the WebDAV `getetag` of the Space root's self entry from its own PROPFIND, never `Space::eTag()`. Test seam: `SpaceService::requestScan()`.
+4. **Errors cross the wire in our own domain**: `NSError(OCFPErrorDomain, OCFPErrorCode, userInfo {OCFPErrorItemKey: item dict, NSLocalizedDescriptionKey})`; Swift converts to `NSFileProviderError` (collision / rejected deletion need an `NSFileProviderItem`, which only exists in the extension).
+5. **No throwaway Phase 0 spike.** Real extension, host, adapter and `mac_sign_dev` are built certificate-free (ad hoc `-`) and unit-tested behind three seams: `BackendService`, `FileProviderHost`, and an in-process anonymous-`NSXPCListener` loopback. Plan Phase 0's questions become **Live Gate L1**. XPC transport confined to `fileproviderhost_mac.mm`, `xpcbackendadapter_mac.mm`, `BackendConnection.swift`, `ServiceSource.swift` (so the Unix-socket fallback stays affordable).
+6. **`SpaceService` interface** (per-Space `BackendService` + control) so `DomainController` and `SpaceBackend` can be built in parallel.
+
+### Recon traps and their resolution
+
+| Trap | Resolution |
+|---|---|
+| `validateFolderDefinition` needs existing writable path + APFS | Stub directory (1). No change to validation. |
+| Launch deletes the folder from settings if `addFolder` fails | Stub always exists; `addFoldersFromConfigByAccount` also re-creates it (`prepareFolder`) for mac-mode definitions and never appends them to `deadFolders`. |
+| `bestAvailableVfsMode` flips wizard default / lets classic folders switch | (2) + refuse-guard. |
+| `PUTFileJob`/`MoveJob`/`DeleteJob` not exported | Add `OWNCLOUDSYNC_EXPORT` (Wave 0). |
+| `UploadDevice` not exported | Not needed: `PUTFileJob` takes `std::unique_ptr<QIODevice>` → a `QFile` on the dup'ed fd. |
+| `DiscoverySingleDirectoryJob` / `propertyMapToRemoteInfo` not reusable | `remotelisting.cpp` carries its own ~40-line mapping into `RemoteItem`; `discoveryphase.cpp` untouched. |
+| No ARC precedent | `-fobjc-arc` via `set_source_files_properties(... COMPILE_OPTIONS)` on the plugin's `.mm` files only. |
+| `Space::eTag()` ≠ root etag | (3). |
+| No SpacesManager test seam | `requestScan()`. |
+| FakeAM has no If-Match on PUT | Opt-in `FakeAM::setHonourIfMatch(bool)`, default false. |
+| ownsql has no rollback | `ItemStore::Transaction` RAII issues `ROLLBACK` via a plain `SqlQuery`. |
+| ownsql deletes the db on failed quick_check | Accepted: fresh store → new `store_uuid` → old anchors answer `syncAnchorExpired`. `ItemStore::open` reports `isFresh()`; `DomainController` re-creates `spaces` rows and signals the working set. ItemStore sets its own pragmas (WAL, `synchronous=NORMAL`). |
+| `socketapi.cpp:357` dereferences engine | `FolderMan::connectFolder` skips all SocketApi hook-ups for `!usesSyncEngine()`. |
+| `addFolderFromGui` writes journal via `updateSelectiveSyncExclusions` | Skipped for this mode. |
+| `Vfs::stop()` before `unregisterFolder()` in `wipeForRemoval` | `DomainController` survives its last detach; destroyed only by the last `removeSpace` or at `QCoreApplication::aboutToQuit`. "App not running" disconnect issued at `aboutToQuit`. |
+| Plugin can't see `AccountState` (GUI lib) | New `Vfs::setHostState(HostState)` virtual; `Folder` pushes Online/Offline/SignedOut/Paused. |
+| Unit tests would hit real `NSFileProviderManager` | Env `OWNCLOUD_FILEPROVIDER_TEST_ROOT=<dir>` makes the host factory return `LoopbackFileProviderHost` (domain root = plain dir under it). |
+
+### Rejected alternatives
+- Phase 0 spike first: can't run without a cert; code thrown away.
+- Store the CloudStorage path in the definition + skip validation: engine/builder take the path before `started()`; path may be absent at launch; accidental engine run would write into the domain.
+- Return `MacFileProvider` from `bestAvailableVfsMode()`: 8 callers, 2 silently change behaviour.
+- PUT/MOVE/DELETE via `SimpleNetworkJob`: duplicates header/etag handling.
+- Extract `propertyMapToRemoteInfo` into libsync: edits upstream discovery code.
+- Build the appex with `swiftc` custom commands: loses `xcodebuild test`, departs from convention.
+- `DomainController`+`SpaceBackend` in one package: one XL critical-path package.
+- Globbing plugin sources: `src/plugins/vfs/CMakeLists.txt:1-2` warns against it → fixed planned-file list filtered by `EXISTS` (replaced by explicit lists in W5-C).
+
+## Files (deltas; plan §3.1–3.4 is the base)
+
+| Path | C/M | Responsibility |
+|---|---|---|
+| `CMakeLists.txt` | M | `BUILD_FILE_PROVIDER` (APPLE, default OFF); cache `OC_CODESIGN_IDENTITY` (default `-`) and `OC_DEVELOPMENT_TEAM` (default: prefix minus trailing dot); appends `mac` to a non-cache copy of the plugin list. |
+| `src/common/vfs.{h,cpp}` | M | Mode + strings, `usesSyncEngine()`, `filesystemRoot()`, `BackendState` + `backendStateChanged`, `HostState` + `setHostState()`, params `folderId`/`spaceId`/`folderDisplayName`, `preferredVfsModeForNewFolders()`, early return in `wipeDehydratedVirtualFiles`. `bestAvailableVfsMode()` unchanged. |
+| `src/libsync/putfilejob.h`, `propagateremotemove.h`, `propagateremotedelete.h` | M | Export macro. |
+| `src/plugins/vfs/mac/CMakeLists.txt`, `test/CMakeLists.txt` | C | OBJECT lib `vfs_plugin_mac_static` + `add_vfs_plugin(NAME macfileprovider ...)`; planned-file lists filtered by `EXISTS`; ARC on `.mm`; defs `OC_FP_APP_GROUP`, `OC_FP_EXTENSION_BUNDLE_ID`, `OC_FP_TEAM_ID`; tests link the OBJECT lib and `SQLite::SQLite3`. |
+| `src/plugins/vfs/mac/{fptypes.h, backendservice.h, spaceservice.h, fileproviderhost.h, itemstore.h}` | C | Contracts. |
+| `src/plugins/vfs/mac/vfs_mac.*`, `vfs_mac_plugin_factory.cpp` | C | As plan. |
+| `src/plugins/vfs/mac/itemstore.cpp` | C | Plan §2.3 (+ `uploads` table, schema v2, Wave 5). |
+| `src/plugins/vfs/mac/{remotelisting, transfermanager, conflictpolicy, spacebackend, remotechangescanner, domaincontroller}.*` | C | As plan. |
+| `src/plugins/vfs/mac/{fileproviderhost_mac, xpcbackendadapter_mac}.{h,mm}` | C | As plan. |
+| `src/plugins/vfs/mac/fileproviderhost_loopback.{h,cpp}`, `fileproviderhost_factory.cpp` | C | Directory-backed host recording calls; factory picks it when `OWNCLOUD_FILEPROVIDER_TEST_ROOT` is set. |
+| `shell_integration/MacOSX/OwnCloudFileProvider/**` | C | Plan §3.2. Entitlements are a CMake-configured `.in`. |
+| `shell_integration/MacOSX/CMakeLists.txt` | M | `add_subdirectory(OwnCloudFileProvider)` when ON; pass `DEVELOPMENT_TEAM` to the Finder Sync build when set. |
+| `admin/osx/{owncloud.entitlements.in, sign_dev.sh, install_dev.sh, setup_dev_branding.sh}`, `cmake/modules/OCMacDevSign.cmake` | C | Dev signing/install; script writing gitignored `branding/OEM.cmake` + `branding/theme` symlink. |
+| `src/gui/folder.{h,cpp}` | M | `canSync` gate, `startVfs` branch, `userVisiblePath()`, `shortGuiLocalPath()`, refuse-guard, stub cleanup in `wipeForRemoval`; later `setHostState`/`backendStateChanged`. |
+| `src/gui/folderman.cpp` | M | Stub path, mode decided first, launch tolerance, `connectFolder` gating, `onSpacesAdded`, initial folders; later mode switching. |
+| `src/gui/socketapi/socketapi.cpp` | M | Defensive `usesSyncEngine()` guards only. |
+| `src/gui/newaccountwizard/**`, `src/gui/folderwizard/**`, `src/gui/FoldersGui/accountfolderscontroller.cpp`, `src/gui/application.cpp` | M | Opt-in UI. |
+| `test/testutils/syncenginetestutils.{h,cpp}` | M | `setHonourIfMatch`; later TUS fakes if missing. |
+| `test/testfoldermanfileprovider.cpp`, `test/CMakeLists.txt` | C/M | Folder regression test, registered only when `BUILD_FILE_PROVIDER`. |
+| `test/fileprovider/probe/**` | C | `owncloud-fpprobe`: real `DomainController` + `MacFileProviderHost` against FakeAM, in the app bundle for scripted live gates. |
+| `src/libsync/tusuploadjob.*`, `propagateuploadtus.*` | C/M | Plan Phase 5. |
+| `docs/` dev guide, `changelog/unreleased/*`, `.github/workflows/conan-build.yml` | C/M | Final wave. |
+
+## Data flow (deltas from plan §4)
+- **Folder creation:** `FolderMan` picks mode first, sets `localPath` to the stub, normal flow runs. `Folder::startVfs` → `VfsMac::startImpl` → `DomainController::forAccount(account)->attachSpace(...)` → host `addDomain` / `domainRootPath` / `connectBackend` → `SpaceService::start` (depth-0 PROPFIND) → `started()`. `Folder` sets `_vfsIsReady`, state `Success`; skips watcher, WAL marking and enqueue.
+- **Errors:** backend `FileProvider::Error{code, message, optional item}` → adapter → `NSError(OCFPErrorDomain)` → Swift `ErrorMapping` → `NSFileProviderError`.
+- **Remote changes:** `spaceChanged(space)` → `SpaceService::requestScan()` → PROPFIND root; self etag == `last_root_etag` → stop; else plan §2.3 walk → commit → `host->signalEnumerator`.
+- **Quit:** `aboutToQuit` → cancel transfers → `host->disconnect(temporary)` → close store.
+
+## Contracts (binding)
+
+### `shell_integration/MacOSX/OwnCloudFileProvider/Shared/OCFileProviderKeys.h`
+- `OCFP_PROTOCOL_VERSION 1`; `OCFPErrorDomain = @"OCFPErrorDomain"`.
+- Service name `<extension bundle id>.backend`. Bell name `<app group>.fileprovider.wants-backend`.
+- `NS_ENUM OCFPErrorCode` (1-based): NoSuchItem, ServerUnreachable, NotAuthenticated, SyncAnchorExpired, PageExpired, FilenameCollision, InsufficientQuota, CannotSynchronize, ExcludedFromSync, DeletionRejected, VersionConflict, NotPermitted, Unsupported, Cancelled, DirectoryNotEmpty.
+- Error userInfo keys: `OCFPErrorItemKey` (item dict), `NSLocalizedDescriptionKey`.
+- `NS_OPTIONS OCFPCapability`: Read=1, Write=2, Rename=4, Reparent=8, Delete=16, AddSubItems=32, Enumerate=64, Evict=128.
+- `NS_ENUM OCFPContentPolicy`: Inherited=0, Lazy=1, LazyEvictOnRemoteUpdate=2, EagerKeep=3.
+- Item dict keys (plist values): `id`, `parentId`, `filename`, `isDir`, `size`, `mtime` (epoch s), `contentVersion` (NSData), `metadataVersion` (NSData), `capabilities`, `shared`, `contentPolicy`, `pinned`.
+- Container ids = raw values of `NSFileProviderRootContainerItemIdentifier` and `NSFileProviderWorkingSetContainerItemIdentifier`.
+- `NSFileProviderItemFields` and create/modify/delete options cross as raw `NSUInteger`; `fptypes.h` mirrors the constants and `xpcbackendadapter_mac.mm` `static_assert`s each mirror against the SDK.
+
+### `Shared/OCFileProviderProtocol.h`
+`@protocol OCFPBackendProtocol` (app exports):
+- `helloWithProtocolVersion:(NSInteger) domainIdentifier:(NSString*) reply:^(BOOL ok, NSString *appVersion, NSError*)`
+- `itemForIdentifier: reply:^(NSDictionary *item, NSError*)`
+- `enumerateItemsInContainer: page:(NSData* _Nullable) reply:^(NSArray<NSDictionary*> *items, NSData *nextPage, NSError*)`
+- `currentSyncAnchorForContainer: reply:^(NSData *anchor, NSError*)`
+- `enumerateChangesInContainer: fromAnchor:(NSData*) limit:(NSInteger) reply:^(NSArray *updated, NSArray<NSString*> *deletedIdentifiers, NSData *newAnchor, BOOL moreComing, NSError*)`
+- `fetchContentsForIdentifier: requestedVersion:(NSData* _Nullable) destination:(NSFileHandle*) transferId:(NSString*) reply:^(NSDictionary *item, NSError*)`
+- `createItemFromTemplate:(NSDictionary*) fields:(NSUInteger) contents:(NSFileHandle* _Nullable) options:(NSUInteger) transferId: reply:^(NSDictionary *item, NSUInteger remainingFields, BOOL shouldFetchContent, NSError*)`
+- `modifyItem:(NSDictionary*) baseVersion:(NSDictionary*) changedFields:(NSUInteger) contents: options: transferId: reply:` (same reply as create)
+- `deleteItemWithIdentifier: baseVersion:(NSDictionary*) options:(NSUInteger) reply:^(NSError*)`
+- `cancelTransfer:(NSString*)`
+- `materializedItemsChanged:(NSArray<NSString*>*) isLastBatch:(BOOL) reply:^(void)`
+- `performActionWithIdentifier: onItemsWithIdentifiers: reply:^(NSError*)`
+
+`baseVersion` dict keys: `contentVersion`, `metadataVersion`.
+
+`@protocol OCFPExtensionProtocol` (extension exports): `transferProgressForTransferId: completed:(int64_t) total:(int64_t)`, `terminateWithReason:`, `pingWithReply:^(void)`.
+
+### C++ (`namespace OCC::FileProvider`)
+- **`fptypes.h`**: `struct Item { QString id, parentId, name; bool isDir; qint64 size, mtime; QByteArray contentVersion, metadataVersion; Capabilities caps; bool shared; ContentPolicy policy; bool pinned; }`; `enum class ErrorCode` mirroring `OCFPErrorCode` with `None=0`; `struct Error { ErrorCode code; QString message; std::optional<Item> item; explicit operator bool() const; }`; `rootContainerId()`, `workingSetId()`; field and option bit constants.
+- **`backendservice.h`**: `class BackendService`, one pure virtual per protocol method. Completion `std::function` is the last argument, invoked exactly once, on the main thread, may be invoked synchronously. Descriptor args are `int fd`; callee owns and must close it (adapter passes a `dup()`). Pages and anchors are `QByteArray`. `createItem`/`modifyItem` completion: `(Error, Item, quint64 remainingFields, bool shouldFetchContent)`.
+- **`spaceservice.h`**: `class SpaceService : public QObject, public BackendService` adding `virtual void start(std::function<void(Error, Item rootItem)>)`, `virtual void requestScan()`, `virtual void setHostState(Vfs::HostState)`, `virtual QString spaceId() const`. Its `hello` is unused. `using SpaceServiceFactory = std::function<SpaceService*(Account*, const SpaceRow&, ItemStore*, FileProviderHost*, QObject *parent)>`.
+- **`fileproviderhost.h`**: `class FileProviderHost : public QObject`, one per domain; completions exactly-once on main thread. `addDomain(displayName, cb(QString error))`; `removeDomain(RemovalMode{RemoveAll, PreserveDirtyUserData}, cb(QString error, QString preservedPath))`; `domainRootPath(cb(QString path, QString error))`; `connectBackend(BackendService*)` (dials now, re-dials on bell or invalidation); `signalEnumerator(const QString &containerId)`; `evictItem(id, cb(Error))`; `requestDownload(id)`; `disconnectDomain(const QString &reason, bool temporary)`; `reconnectDomain()`; `signalErrorResolved(ErrorCode)`; `reportTransferProgress(transferId, completed, total)`; `requestExtensionTermination(reason)`; signals `backendConnected()`, `backendDisconnected()`. Free function `FileProviderHost *createFileProviderHost(const QString &domainId, QObject *parent)`.
+- **`itemstore.h`**: schema as plan §2.3; structs `StoredItem`, `SpaceRow`, `ChangeBatch{bool expired; QList<StoredItem> updated; QStringList deletedIds; QByteArray newAnchor; bool moreComing;}`. Lifecycle `open(path)`, `close()`, `isFresh()`, `storeUuid()`; `class Transaction` (RAII; `commit()`, rollback in dtor). Reads `item(id, includeDeleted=false)`, `children(parentId, offset, limit)`, `childByName(parentId, name)`, `workingSet(offset, limit)`. Writes `upsert(StoredItem)` (new `change_seq` only when a wire-visible field changed; returns seq or 0), `tombstone(id)`, `tombstoneSubtree(id)`, `setChildrenEtag(id, etag)`, `setMaterialized(const QSet<QString>&)` (replace-all), `setPin(id, PinState)` (bumps `meta_rev` and seq). Anchors/queries `currentAnchor()`, `changesSince(anchor, containerId, limit)`, `relativePath(id)`, `spaceIdFor(id)`, `subtreeAvailability(id)`, `materializedDescendants(id)`. Spaces `upsertSpace`/`removeSpace`/`space(id)`/`spaces()`. Maintenance `pruneTombstones(belowSeq)`.
+- **`domaincontroller.h`** (published in Wave 2): `static DomainController *forAccount(Account*)`; `attachSpace(const VfsSetupParams&, std::function<void(QString error, QString filesystemRoot)>)`; `detachSpace(spaceId)`; `removeSpace(spaceId, std::function<void()>)`; `static void setSpaceServiceFactory(SpaceServiceFactory)`.
+
+### Other bindings
+- Domain identifier: account UUID without braces.
+- Display name: `<account davDisplayName> – <url host>`, `/` and `:` replaced.
+- Peer check: `setCodeSigningRequirement:` with team and identifier; skipped (warning logged) when `OC_FP_TEAM_ID` is empty (ad hoc).
+
+## Waves
+
+`[parallel-safe]` packages within a wave own disjoint files.
+
+### Wave 0 — foundation (1 package)
+**W0 Foundation: mode, contracts, plugin skeleton, CMake.**
+- Owns: `CMakeLists.txt`, `src/common/vfs.{h,cpp}`, `src/libsync/{putfilejob.h, propagateremotemove.h, propagateremotedelete.h}`, `src/plugins/vfs/mac/CMakeLists.txt`, `src/plugins/vfs/mac/test/CMakeLists.txt`, `src/plugins/vfs/mac/{fptypes.h, backendservice.h, spaceservice.h, fileproviderhost.h, itemstore.h, vfs_mac.h, vfs_mac.cpp, vfs_mac_plugin_factory.cpp}`, `src/plugins/vfs/mac/test/testvfsmac.cpp`, `shell_integration/MacOSX/OwnCloudFileProvider/Shared/{OCFileProviderProtocol.h, OCFileProviderKeys.h}`.
+- Read: plan §2.3, §2.4, §3.3, §3.4; recon-core "Vfs interface and plugin loading"; `src/plugins/vfs/win/CMakeLists.txt`, `vfs_off.{h,cpp}`.
+- Publish: everything in Contracts, verbatim names.
+- Planned source list (EXISTS-filtered): `vfs_mac.cpp itemstore.cpp remotelisting.cpp transfermanager.cpp conflictpolicy.cpp spacebackend.cpp remotechangescanner.cpp domaincontroller.cpp fileproviderhost_loopback.cpp fileproviderhost_factory.cpp fileproviderhost_mac.mm xpcbackendadapter_mac.mm`. Planned tests: `VfsMac ItemStore RemoteListing TransferManager ConflictPolicy RemoteChangeScanner SpaceBackend DomainController XpcAdapter FpIntegration`.
+- Skeleton: `usesSyncEngine()` false; engine-facing virtuals stubbed as `vfs_off`; `startImpl`: if `OWNCLOUD_FILEPROVIDER_TEST_ROOT` set, mkpath `<root>/<accountUuid>/<folderDisplayName>/`, set `filesystemRoot()`, emit `started()`; else emit `error("File Provider backend not available in this build")`.
+- Exit: BUILD, TEST, OFF green; `ls $WT/build-fp/bin/owncloud.app/Contents/PlugIns | grep ownCloud_vfs_macfileprovider`; `clang -fsyntax-only -x objective-c` on both Shared headers.
+- Test-engineer: plugin loads via `VfsPluginManager`; mode string round trip; `preferredVfsModeForNewFolders()` = Mac while `bestAvailableVfsMode()` = Off on macOS; `wipeDehydratedVirtualFiles` no-op; skeleton `started()`/`error()`.
+
+### Wave 1 — building blocks (5 parallel, after W0)
+**W1-B Folder/FolderMan tolerance.** Owns `src/gui/folder.{h,cpp}`, `src/gui/folderman.{h,cpp}`, `src/gui/socketapi/socketapi.cpp`, `src/gui/foldermanagement/*`, `test/testfoldermanfileprovider.cpp`, `test/CMakeLists.txt`. Read plan §2.4, §3.4, §4.8; recon-core "Folder / FolderMan", Traps 1–5. Do: `canSync()` false when `!_vfs->usesSyncEngine()`; `startVfs` fills new params, `started` for this mode only sets `_vfsIsReady` + `setSyncState(Success)`; `Folder::userVisiblePath()`, `shortGuiLocalPath()` uses it; refuse-guard in `setVirtualFilesEnabled`/`changeVfsMode`; `wipeForRemoval` deletes the stub dir only if under `<configPath>/fileprovider/`; `addFolderFromScratch` decides mode first via `preferredVfsModeForNewFolders()`, sets stub path, skips `setupFavLink`; `addFoldersFromConfigByAccount` re-creates stub, never dead-folders this mode; `loadSpacesAndCreateFolders`/`onSpacesAdded` (`:477`): account mode = "any existing folder of this account is mac mode", skip sync-root prep and path search for it; `addFolderFromGui` skips `updateSelectiveSyncExclusions`; `connectFolder`/disconnect skip SocketApi hook-ups. Also grep every GUI use of `folder->path()` that should show the user-visible path (known: `accountfolderscontroller.cpp:238, :306` — those are W2-D's file; report others). Exit: BUILD, TEST, OFF; `TEST -R FolderManFileProvider`. Test-engineer (with `OWNCLOUD_FILEPROVIDER_TEST_ROOT`): never enqueued, no watcher, no socket registration; definition save/reload keeps mode + stub path; missing stub at load re-created and settings entry survives; removal deletes stub + journal; `setVirtualFilesEnabled` on classic never yields mac; classic behaviour unchanged.
+
+**W1-C ItemStore.** Owns `src/plugins/vfs/mac/itemstore.cpp` (+ `itemstore.h` private members only), `src/plugins/vfs/mac/test/testitemstore.cpp`. Read plan §2.3, §6 row 1; recon-core "SQLite"; `test/testownsql.cpp`. Exit `TEST -R ItemStore`. Test-engineer: strictly increasing seq; no-change upsert takes no seq; `changesSince` paging + `moreComing`; move = one update; tombstone + subtree tombstone; foreign/pruned anchor → `expired`; `relativePath`; `isFresh()` after file deletion; rollback on destroyed `Transaction`; `setMaterialized` replace-all; `subtreeAvailability`.
+
+**W1-D Extension project, packaging, dev signing.** Owns `shell_integration/MacOSX/CMakeLists.txt`, `shell_integration/MacOSX/OwnCloudFileProvider/**` except `Shared/`, `admin/osx/{owncloud.entitlements.in, sign_dev.sh, install_dev.sh, setup_dev_branding.sh}`, `cmake/modules/OCMacDevSign.cmake`. Read plan §2.8, §3.2, §5, §11; recon-macos "Build and packaging", Traps 5–9, 13–14. Do: Xcode project (Swift 5 mode, synchronised groups, shared scheme `FileProviderExtTests`); minimal compiling extension (principal class, every required method fails cleanly; Info.plist per plan §2.8); `mac_fileprovider` target with own `SYMROOT`, passing `OC_APPLICATION_NAME`, `OC_APPLICATION_REV_DOMAIN`, `OC_SOCKETAPI_TEAM_IDENTIFIER_PREFIX`, `MACOSX_DEPLOYMENT_TARGET`, `ARCHS` (when set), `MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`, `DEVELOPMENT_TEAM`, `CODE_SIGN_IDENTITY=-`, `CODE_SIGN_ENTITLEMENTS=<configured file>`; copy to `Contents/PlugIns/FileProviderExt.appex`; `mac_sign_dev` (not ALL): inside-out, no `--deep`, no hardened runtime, re-applies Finder Sync's entitlements; `setup_dev_branding.sh <rev-domain>` writes `branding/OEM.cmake` (name "ownCloud Dev", shortname `ownCloudDev`, executable `owncloud-dev`) + theme symlink. Exit: BUILD, OFF; `xcodebuild test -project .../OwnCloudFileProvider.xcodeproj -scheme FileProviderExtTests -destination 'platform=macOS' CODE_SIGN_IDENTITY=- SYMROOT=$WT/build-fp/fp-xctest`; `OC_BUILD_TARGET=mac_sign_dev` then `codesign --verify --strict` on appex + app and `codesign -d --entitlements :-` shows the group on both; run `setup_dev_branding.sh` in a scratch copy and confirm a configure succeeds (checks plan §11.1's icon claim). Do not launch the app or run pluginkit. Test-engineer: shell test checking bundle id, `NSExtensionPointIdentifier`, document group and entitlements of the built appex for empty and dummy team prefix.
+
+**W1-E Remote listing, download transfers, FakeAM.** Owns `src/plugins/vfs/mac/{remotelisting.*, transfermanager.*}`, tests `testremotelisting.cpp`, `testtransfermanager.cpp`, `test/testutils/syncenginetestutils.{h,cpp}`. Read plan §3.1, §4.4; recon-macos "Network layer", Traps 1–4; `vfs_win.cpp:223-280`, `:420-507`. Publish: `struct RemoteItem { QString id, name, etag; QByteArray checksumHeader; RemotePermissions perms; qint64 size, mtime; bool isDir, shared; }`; `RemoteListingJob(Account*, QUrl davUrl, QString relPath, PropfindJob::Depth, parent)` signal `finished(Error, RemoteItem self, QList<RemoteItem> children)`; `TransferManager::download(Account*, QUrl davUrl, QString relPath, int fd, QString expectedEtag, QString transferId, cb(Error, etag, size, mtime, checksum))`, `cancel(transferId)`, signal `progress(transferId, done, total)`, concurrency cap 4, timeout; `FakeAM::setHonourIfMatch(bool)`. Exit `TEST -R "RemoteListing|TransferManager"` + full TEST (FakeAM change inert). Test-engineer: self entry parsed with id/etag; depth 0; href prefix stripping; 404 and 207 errors; bytes land in the fd; checksum mismatch → CannotSynchronize; 404 → NoSuchItem; cancel; timeout; cap; fd closed on every path.
+
+**W1-F Host and XPC adapter.** Owns `src/plugins/vfs/mac/{fileproviderhost_mac.*, xpcbackendadapter_mac.*, fileproviderhost_loopback.*, fileproviderhost_factory.cpp}`, `src/plugins/vfs/mac/test/testxpcadapter.mm`. Read plan §2.2, §5; recon-macos "Objective-C++ conventions"; `src/plugins/vfs/win/callbacks.cpp:35-110`. Do: adapter with main-thread hop and `dup()`; `MacFileProviderHost`: domain add/remove/list, `getUserVisibleURL` → `getFileProviderServicesForItem` → `getFileProviderConnection`, Darwin-notification bell observer, re-dial with backoff, peer requirement, evict/request download/disconnect/reconnect/signalErrorResolved, `providerTranslocated` → readable setup error; loopback host records calls in a `QStringList`. Exit BUILD; `TEST -R XpcAdapter`. Test-engineer: over an anonymous listener every protocol method reaches a fake `BackendService` on the main thread and replies; item dict round trip; each `ErrorCode` → `NSError` with code and item; fd written by "app" readable by "extension"; reply after invalidation doesn't crash.
+
+### Wave 2 — read path (5 parallel, after Wave 1)
+- **W2-A SpaceBackend read path + scanner.** Owns `spacebackend.*`, `remotechangescanner.*`, `testspacebackend.cpp`, `testremotechangescanner.cpp`. Implements `SpaceService`; writes reply `NotPermitted`; read-only caps; listing withholds the second of two case/normalisation-clashing names; `itemVersion` per plan §2.3; page token = offset + store uuid. Exit `TEST -R "SpaceBackend|RemoteChangeScanner"`. Tests: plan §6 rows 2–3 (read half); unchanged root etag → exactly one PROPFIND; failed PROPFIND keeps `last_root_etag`.
+- **W2-B DomainController + VfsMac.** Owns `domaincontroller.*`, `vfs_mac.*`, `testdomaincontroller.cpp`, `testvfsmac.cpp`. Registry + attach queueing; synthetic root; routing by `ItemStore::spaceIdFor`; hello/version/terminate; unique `folder_name`; fresh-store recovery; `removeSpace` (last → `removeDomain(PreserveDirtyUserData)` + delete `items.db`); `spaceChanged` → `requestScan`; `VfsMac` uses `createFileProviderHost`; no factory set → `startImpl` errors. Exit `TEST -R "DomainController|VfsMac"` + full TEST. Tests: plan §6 row 4 except signed-out/paused; stop-then-unregister order; two Spaces same display name; attach while `addDomain` in flight.
+- **W2-C Extension read path (Swift).** Owns `OwnCloudFileProvider/{FileProviderExt,FileProviderExtTests}/**`. `Extension`, `Enumerator`, `Item`, `BackendConnection` (10 s wait, one bell), `ServiceSource` (peer check, both interfaces, hello), `Transfers` (download), `ErrorMapping`; writes error locally. Exit `xcodebuild test` + BUILD. Tests: plan §6 Swift row + error mapping table.
+- **W2-D Opt-in UI.** Owns `src/gui/newaccountwizard/**`, `src/gui/folderwizard/**`, `src/gui/FoldersGui/accountfolderscontroller.cpp`, `src/gui/application.cpp` (+ `src/gui/newaccount*.cpp` if the root-dir requirement lives there). Availability = `preferredVfsModeForNewFolders() != Off`; default `SYNC_ALL` on macOS unless forced; choosing VFS disables local-folder picker and root-dir requirement; `showInFileManager(userVisiblePath())`; hide "choose what to sync" and VFS toggle for this mode. Exit BUILD, TEST, OFF.
+- **W2-E Upload primitives.** Owns `transfermanager.*`, `conflictpolicy.*`, `testtransfermanager.cpp`, `testconflictpolicy.cpp`. Publish `TransferManager::upload(Account*, davUrl, relPath, int fd, qint64 mtime, optional<QString> ifMatchEtag, transferId, cb(Error, etag, fileId, httpStatus))`, `conflictFileName(name)` (via `Utility::makeConflictFileName`), `isExcludedName(name)`, pure decision functions for plan §4.7. Exit `TEST -R "TransferManager|ConflictPolicy"`. Tests: If-Match only when given; 412/404/409/507 mapped; `X-OC-Mtime` sent; decision table rows.
+
+### Wave 3 — wiring + live tooling (3 parallel)
+- **W3-A Wiring + in-process e2e.** Owns `src/plugins/vfs/mac/*` fix-ups, `testfpintegration.cpp`. Default factory creating `SpaceBackend`; transfer progress → host. Exit `TEST -R FpIntegration`, full TEST, OFF. Test: FolderMan adds mac folder → root list → Space list → `fetchContents` → remote change → `enumerateChanges` → remove folder → domain removed.
+- **W3-B Probe tool + live scripts.** Owns `test/fileprovider/**`. `owncloud-fpprobe` (BUILD_TESTING && BUILD_FILE_PROVIDER, in `Contents/MacOS`, signed by `sign_dev.sh` with `--identifier <rev-domain>`); `live_gate_l1.sh` asserting on `~/Library/CloudStorage` and `log stream`. Exit BUILD + `--dry-run`.
+- **W3-C Extension write path (Swift).** Owns `FileProviderExt/**`, `FileProviderExtTests/**`. Forward create/modify/delete with handles, options, fields; caps from dict; `NSExtensionFileProviderSupportsFailingUploadOnConflict`. Exit `xcodebuild test`.
+
+### Live Gate L1 (needs certificate)
+In the main checkout: `admin/osx/setup_dev_branding.sh cloud.buonaccorsi.owncloud`; `$D/oc-build.sh <root> <root>/build-dev -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=<TEAMID>. -DOC_CODESIGN_IDENTITY="Apple Development: …"`; `OC_BUILD_TARGET=mac_sign_dev`; `install_dev.sh`; `test/fileprovider/live_gate_l1.sh`. Record answers to plan Phase 0 questions (also once with identity `-`). Architect decides transport/fixes. Must pass before Wave 5.
+
+### Wave 4 — writes + lifecycle (5 parallel, after Wave 3)
+- **W4-A Backend writes.** `spacebackend.*`, `testspacebackend.cpp`. Every row of plan §4.5/§4.7; real caps from `perms`; own upload produces no change events.
+- **W4-B Status + lifecycle.** `domaincontroller.*`, `vfs_mac.*`, `src/gui/folder.{h,cpp}`, `testdomaincontroller.cpp`, `test/testfoldermanfileprovider.cpp`. `Folder` pushes `setHostState`, maps `backendStateChanged` to sync state; pause; signed-out → `NotAuthenticated` + disconnect; `aboutToQuit` disconnect; reconnect + `signalErrorResolved`. Tests: plan §4.8 rows vs loopback call logs.
+- **W4-C TUS extraction.** `src/libsync/tusuploadjob.*`, `propagateuploadtus.*`, `src/libsync/CMakeLists.txt`, `test/testtusuploadjob.cpp` (report needed `test/CMakeLists.txt`/FakeAM changes). Existing upload tests unchanged.
+- **W4-D Extension pinning (Swift).** `CustomActions`, `Decorations`, Info.plist actions/decorations, `materializedItemsDidChange` batching, content policy from dict.
+- **W4-E Mode switching by remove-and-add.** `src/gui/folderman.{h,cpp}`, `accountfolderscontroller.cpp`. Off → FP keeps local files, requires idle folder; FP → Off creates classic folder at chosen path.
+
+### Wave 5 (4 parallel, after Wave 4 and L1)
+- **W5-A** Backend pinning, materialised tracking, safety re-list (`spacebackend.*`, `domaincontroller.*`, `vfs_mac.*`, `remotechangescanner.*` + tests; existing ItemStore API only).
+- **W5-B** TUS + resume in transfers (`transfermanager.*`, `itemstore.*` schema v2 `uploads` + tests: v1→v2 migration, resume after drop and reopen, small files still PUT).
+- **W5-C** CI + CMake tidy (`.github/workflows/conan-build.yml`, explicit lists in the mac CMake files).
+- **W5-D** Docs + changelog (`docs/**` dev-build guide, `changelog/unreleased/*`).
+
+### Live Gate L2 + delivery (needs certificate)
+Rebuild `build-dev`, sign, install. Scripted matrix with the probe: list, read, create, edit, rename, move, delete, conflict, remote change, evict, pin, quit/relaunch, remove domain. Then the user logs in to local oCIS in `/Applications/owncloud-dev.app`.
+
+## Risks
+1. Service-route XPC, the bell, or ad hoc group entitlements may not work; learned only at L1. Transport isolated in four files; loopback proves everything above it.
+2. Hand-written `project.pbxproj` (objectVersion 77, synchronised groups, test target compiling extension sources without a host app) is the most fiddly artefact; accepted only when `xcodebuild build` + `test` pass from clean.
+3. Stub path: any GUI site showing `folder->path()` shows the stub (known: `accountfolderscontroller.cpp:238, :306`).
+4. `fpprobe` identity: unknown whether `fileproviderd` accepts a second executable in the bundle as the provider's app. Fallback: real app + one manual login.
+5. Stock-identity collision (see hard rule above).
+6. All backend work on the GUI thread (plan risk 4); measured at L2.
+7. Orphaned domains not auto-cleaned; dev guide documents manual removal.
+8. EXISTS-filtered planned lists silently skip unplanned file names; implementers must report new file names.
+
+## Deliberately not doing
+Plan §9 in full; release signing, notarisation, Craft, Sparkle, upstream RFC (plan §11.6); automatic orphan-domain cleanup; an "is anything unsynced?" query before FP → Off (removal uses `preserveDirtyUserData` and shows the preserved location); changing `bestAvailableVfsMode()`, `theme.cpp:182`, `discoveryphase.cpp`, `accountmanager.cpp`; moving the backend off the GUI thread; committing `branding/`; `BUILD_FILE_PROVIDER` ON by default.
