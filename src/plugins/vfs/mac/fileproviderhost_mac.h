@@ -5,6 +5,8 @@
 
 #include "fileproviderhost.h"
 
+#include <chrono>
+#include <functional>
 #include <memory>
 
 namespace OCC::FileProvider {
@@ -12,13 +14,21 @@ namespace OCC::FileProvider {
 /** The real host: one NSFileProviderDomain, and the XPC connection to its extension.
  *
  * Domains are added, listed and removed with NSFileProviderManager. The
- * connection is dialled through the extension's service on the domain root
- * (getUserVisibleURL → getFileProviderServicesForItemAtURL → service
- * OCFPServiceName(extension bundle id) → getFileProviderConnection), with the
- * peer pinned to OC_FP_TEAM_ID and the extension's bundle id (not pinned, with a
- * warning, when the team is empty: ad hoc builds). It is dialled again, with
- * backoff, when it is invalidated, and at once when an extension rings the bell
- * (the Darwin notification OCFPBellName(OC_FP_APP_GROUP)).
+ * connection to the extension's service OCFPServiceName(extension bundle id)
+ * comes from -[NSFileProviderManager getServiceWithName:itemIdentifier:] on
+ * the root container; if that fails, from the user-visible root URL
+ * (getFileProviderServicesForItemAtURL, inside start/stopAccessingSecurityScopedResource).
+ * The peer is pinned to OC_FP_TEAM_ID and the extension's bundle id (not
+ * pinned, with a warning, when the team is empty: ad hoc builds). The first
+ * message is a ping, which establishes the connection; backendConnected() is
+ * emitted on its reply, and no reply within 10 s fails the attempt.
+ *
+ * Dialling follows FileProviderHost::connectBackend(): triggers are
+ * connectBackend(), the bell (the Darwin notification OCFPBellName(OC_FP_APP_GROUP))
+ * and reconnectDomain(); at most 3 attempts per trigger, 1 s and 2 s apart.
+ *
+ * Signals are emitted as the last step of the method that emits them, but
+ * synchronously: a slot must not delete the host (use deleteLater()).
  *
  * Constructing it touches no system API; that starts with addDomain() or connectBackend().
  */
@@ -47,15 +57,43 @@ public:
 private:
     struct Private;
 
-    /// Dials the extension unless connected, dialling, removed or without a backend.
-    void dial();
-    /// The connection of the given generation was interrupted or invalidated: drop it and dial again.
+    /// Starts a trigger's attempts unless connected, removed, without a backend, or already dialling (coalesced).
+    void trigger(const char *why);
+    /// One attempt of the current trigger.
+    void attemptDial();
+    /// The attempt of generation failed: drop its connection, retry after the backoff or stop.
+    void attemptFailed(quint64 generation, const QString &why);
+    /// The connection of generation was interrupted, invalidated or got no ping reply.
     void connectionLost(quint64 generation, const char *how);
-    void scheduleRedial();
-    /// Invalidates the connection (emits backendDisconnected() if there was one) and cancels any dial in flight.
+    /// Invalidates the connection, cancels the attempt in flight; emits backendDisconnected() last if it was established.
     void dropConnection();
 
     std::unique_ptr<Private> d;
 };
 
 } // namespace OCC::FileProvider
+
+#ifdef __OBJC__
+@class NSError;
+@class NSXPCConnection;
+
+namespace OCC::FileProvider {
+
+/// Test seam for MacFileProviderHost. The defaults are the real system.
+struct MacFileProviderHostSeam
+{
+    /// A connection, or nil and an error; may be called on any thread. route names the way the connection was obtained, for the log.
+    using ConnectionDone = std::function<void(NSXPCConnection *connection, NSError *error, const char *route)>;
+
+    /// Replaces the service lookup through NSFileProviderManager; empty: the system's.
+    std::function<void(ConnectionDone done)> obtainConnection;
+    /// Replaces OCFPBellName(OC_FP_APP_GROUP); empty: that.
+    QString bellName;
+    std::chrono::milliseconds pingTimeout = std::chrono::seconds(10);
+};
+
+/// Main thread only; applies to dials and bell registrations made afterwards. Pass {} to restore the defaults.
+void setMacFileProviderHostSeam(MacFileProviderHostSeam seam);
+
+} // namespace OCC::FileProvider
+#endif

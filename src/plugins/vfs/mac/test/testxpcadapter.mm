@@ -17,15 +17,20 @@
 #include "fileproviderhost_mac.h"
 #include "fptypes.h"
 
+#include <QElapsedTimer>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
 
+#include <algorithm>
 #include <atomic>
 #include <fcntl.h>
 #include <memory>
+#include <notify.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 using namespace OCC::FileProvider;
 
@@ -45,6 +50,12 @@ public:
     QByteArray receivedContents;
     bool holdReplies = false;
     QList<std::function<void()>> held;
+    /// fetchContents keeps its descriptor and completion instead of writing
+    bool keepFetchDescriptor = false;
+    int keptDescriptor = -1;
+    ItemCompletion keptCompletion;
+    /// every completion is invoked twice
+    bool completeTwice = false;
 
     void hello(qint64 protocolVersion, const QString &domainIdentifier, HelloCompletion completion) override
     {
@@ -80,6 +91,11 @@ public:
     {
         record(QStringLiteral("fetchContents(%1, %2, %3)").arg(id, QString::fromUtf8(requestedVersion), transferId));
         QVERIFY(fd >= 0);
+        if (keepFetchDescriptor) {
+            keptDescriptor = fd;
+            keptCompletion = completion;
+            return;
+        }
         QCOMPARE(write(fd, fetchBytes.constData(), static_cast<size_t>(fetchBytes.size())), fetchBytes.size());
         close(fd);
         reply([=] { completion(error, item); });
@@ -145,6 +161,9 @@ private:
             held.append(std::move(send));
         } else {
             send();
+            if (completeTwice) {
+                send();
+            }
         }
     }
 
@@ -182,6 +201,19 @@ Item sampleItem()
     return item;
 }
 
+/// The number of open descriptors of this process.
+int openDescriptorCount()
+{
+    int count = 0;
+    const int limit = std::min(getdtablesize(), 1 << 16);
+    for (int fd = 0; fd < limit; ++fd) {
+        if (fcntl(fd, F_GETFD) != -1) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 /// A flag set on an XPC queue and polled on the main thread.
 using Flag = std::shared_ptr<std::atomic<bool>>;
 
@@ -196,6 +228,8 @@ Flag makeFlag()
 @interface TestExtension : NSObject <NSXPCListenerDelegate, OCFPExtensionProtocol>
 @property (atomic, strong) NSXPCConnection *accepted;
 @property (atomic) int pings;
+@property (atomic) BOOL answerPings;
+@property (atomic) int progressReports;
 @end
 
 @implementation TestExtension
@@ -211,11 +245,20 @@ Flag makeFlag()
     return YES;
 }
 
+- (instancetype)init
+{
+    if ((self = [super init])) {
+        _answerPings = YES;
+    }
+    return self;
+}
+
 - (void)transferProgressForTransferId:(NSString *)transferId completed:(int64_t)completed total:(int64_t)total
 {
     Q_UNUSED(transferId);
     Q_UNUSED(completed);
     Q_UNUSED(total);
+    self.progressReports = self.progressReports + 1;
 }
 
 - (void)terminateWithReason:(NSString *)reason
@@ -226,10 +269,73 @@ Flag makeFlag()
 - (void)pingWithReply:(void (^)(void))reply
 {
     self.pings = self.pings + 1;
-    reply();
+    if (self.answerPings) {
+        reply();
+    }
 }
 
 @end
+
+/// An "extension" behind an anonymous listener, and a MacFileProviderHost seam that dials it.
+struct HostFixture
+{
+    TestExtension *extension = [[TestExtension alloc] init];
+    NSXPCListener *listener = [NSXPCListener anonymousListener];
+    std::shared_ptr<std::atomic<int>> obtains = std::make_shared<std::atomic<int>>(0);
+    /// obtainConnection fails
+    bool fail = false;
+    /// obtainConnection waits for release()
+    bool hold = false;
+    MacFileProviderHostSeam::ConnectionDone held;
+    const QString bellName = QStringLiteral("org.owncloud.test.fileprovider.bell.%1").arg(QCoreApplication::applicationPid());
+
+    HostFixture()
+    {
+        listener.delegate = extension;
+        [listener resume];
+    }
+
+    ~HostFixture()
+    {
+        [extension.accepted invalidate];
+        [listener invalidate];
+    }
+
+    Q_DISABLE_COPY_MOVE(HostFixture)
+
+    NSXPCConnection *newConnection() { return [[NSXPCConnection alloc] initWithListenerEndpoint:listener.endpoint]; }
+
+    MacFileProviderHostSeam seam()
+    {
+        MacFileProviderHostSeam seam;
+        seam.bellName = bellName;
+        seam.obtainConnection = [this](MacFileProviderHostSeam::ConnectionDone done) {
+            ++*obtains;
+            if (hold) {
+                held = done;
+                return;
+            }
+            NSXPCConnection *connection = fail ? nil : newConnection();
+            NSError *error = fail ? [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey : @"no service"}] : nil;
+            // like the system: the answer comes on another queue
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                done(connection, error, "test listener");
+            });
+        };
+        return seam;
+    }
+
+    void release()
+    {
+        NSXPCConnection *connection = newConnection();
+        auto done = std::exchange(held, nullptr);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            done(connection, nil, "test listener");
+        });
+    }
+
+    void ringBell() { notify_post(bellName.toUtf8().constData()); }
+};
 
 class TestXpcAdapter : public QObject
 {
@@ -290,8 +396,13 @@ private Q_SLOTS:
         _extension = nil;
         [_adapter setBackend:nullptr];
         _adapter = nil;
+        setMacFileProviderHostSeam({});
         // replies held by a test may still reference the backend: drop them first
         _backend->held.clear();
+        _backend->keptCompletion = nullptr;
+        if (_backend->keptDescriptor >= 0) {
+            close(_backend->keptDescriptor);
+        }
         delete _backend;
         _backend = nullptr;
     }
@@ -642,8 +753,6 @@ private Q_SLOTS:
                                       }];
         QTRY_VERIFY(fetched->load());
         QVERIFY(!fetchError);
-        // the extension's own descriptor stays open
-        QVERIFY(fcntl(destination.fileDescriptor, F_GETFD) != -1);
         [destination closeFile];
         QFile download(downloadPath);
         QVERIFY(download.open(QIODevice::ReadOnly));
@@ -684,6 +793,151 @@ private Q_SLOTS:
         QTRY_VERIFY(refused->load());
         QCOMPARE(refusedError.code, static_cast<NSInteger>(OCFPErrorCodeNotPermitted));
         QCOMPARE(_backend->calls.size(), callsBefore);
+    }
+
+    void testDescriptorIsDuplicated()
+    {
+        // The backend uses its descriptor long after the XPC call returned and the
+        // received NSFileHandle (and its descriptor) went away: it must be a dup().
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("download"));
+        QVERIFY(QFile(path).open(QIODevice::WriteOnly));
+        _backend->keepFetchDescriptor = true;
+
+        auto done = makeFlag();
+        __block NSError *received = [NSError errorWithDomain:@"unset" code:0 userInfo:nil];
+        @autoreleasepool {
+            NSFileHandle *destination = [NSFileHandle fileHandleForWritingAtPath:path.toNSString()];
+            [proxy() fetchContentsForIdentifier:@"item-id"
+                               requestedVersion:nil
+                                    destination:destination
+                                     transferId:@"t"
+                                          reply:^(NSDictionary *, NSError *error) {
+                                              received = error;
+                                              *done = true;
+                                          }];
+            QTRY_VERIFY(_backend->keptDescriptor >= 0);
+            [destination closeFile];
+        }
+        QTest::qWait(300);
+
+        struct stat kept;
+        struct stat file;
+        QCOMPARE(fstat(_backend->keptDescriptor, &kept), 0);
+        QCOMPARE(stat(QFile::encodeName(path).constData(), &file), 0);
+        QCOMPARE(kept.st_dev, file.st_dev);
+        QCOMPARE(kept.st_ino, file.st_ino);
+
+        const QByteArray bytes = QByteArrayLiteral("written late");
+        QCOMPARE(write(_backend->keptDescriptor, bytes.constData(), static_cast<size_t>(bytes.size())), bytes.size());
+        QCOMPARE(close(std::exchange(_backend->keptDescriptor, -1)), 0);
+        std::exchange(_backend->keptCompletion, nullptr)({}, sampleItem());
+        QTRY_VERIFY(done->load());
+        QVERIFY(!received);
+
+        QFile download(path);
+        QVERIFY(download.open(QIODevice::ReadOnly));
+        QCOMPARE(download.readAll(), bytes);
+    }
+
+    void testNoDescriptorLeaks()
+    {
+        QTemporaryDir dir;
+        const QString downloadPath = dir.filePath(QStringLiteral("download"));
+        const QString uploadPath = dir.filePath(QStringLiteral("upload"));
+        {
+            QFile upload(uploadPath);
+            QVERIFY(upload.open(QIODevice::WriteOnly));
+            upload.write("contents");
+        }
+        QVERIFY(QFile(downloadPath).open(QIODevice::WriteOnly));
+
+        // one round of every path that receives a descriptor; true when all replies arrived
+        auto round = [&]() -> bool {
+            auto replies = std::make_shared<std::atomic<int>>(0);
+            @autoreleasepool {
+                id<OCFPBackendProtocol> backend = proxy();
+                NSFileHandle *destination = [NSFileHandle fileHandleForWritingAtPath:downloadPath.toNSString()];
+                NSFileHandle *readOnly = [NSFileHandle fileHandleForReadingAtPath:uploadPath.toNSString()];
+                NSFileHandle *contents = [NSFileHandle fileHandleForReadingAtPath:uploadPath.toNSString()];
+
+                // backend writes and closes
+                [backend fetchContentsForIdentifier:@"item-id"
+                                   requestedVersion:nil
+                                        destination:destination
+                                         transferId:@"t"
+                                              reply:^(NSDictionary *, NSError *) {
+                                                  ++*replies;
+                                              }];
+                // backend reads and closes
+                [backend createItemFromTemplate:Xpc::toDictionary(sampleItem())
+                                         fields:ItemField::Contents
+                                       contents:contents
+                                        options:0
+                                     transferId:@"t"
+                                          reply:^(NSDictionary *, NSUInteger, BOOL, NSError *) {
+                                              ++*replies;
+                                          }];
+                // rejected before the backend: a destination not open for writing
+                [backend fetchContentsForIdentifier:@"item-id"
+                                   requestedVersion:nil
+                                        destination:readOnly
+                                         transferId:@"t"
+                                              reply:^(NSDictionary *, NSError *) {
+                                                  ++*replies;
+                                              }];
+                if (!QTest::qWaitFor([&] { return replies->load() == 3; }, 5000)) {
+                    return false;
+                }
+
+                // dropped: no backend
+                [_adapter setBackend:nullptr];
+                [backend fetchContentsForIdentifier:@"item-id"
+                                   requestedVersion:nil
+                                        destination:destination
+                                         transferId:@"t"
+                                              reply:^(NSDictionary *, NSError *) {
+                                                  ++*replies;
+                                              }];
+                [backend modifyItem:Xpc::toDictionary(sampleItem())
+                        baseVersion:@{}
+                      changedFields:ItemField::Contents
+                           contents:contents
+                            options:0
+                         transferId:@"t"
+                              reply:^(NSDictionary *, NSUInteger, BOOL, NSError *) {
+                                  ++*replies;
+                              }];
+                const bool answered = QTest::qWaitFor([&] { return replies->load() == 5; }, 5000);
+                [_adapter setBackend:_backend];
+
+                [destination closeFile];
+                [readOnly closeFile];
+                [contents closeFile];
+                return answered;
+            }
+        };
+
+        QVERIFY(round()); // warm up the connection
+        const int before = openDescriptorCount();
+        for (int i = 0; i < 20; ++i) {
+            QVERIFY(round());
+        }
+        QTRY_COMPARE(openDescriptorCount(), before);
+    }
+
+    void testCompletingTwiceRepliesOnce()
+    {
+        _backend->completeTwice = true;
+        auto replies = std::make_shared<std::atomic<int>>(0);
+        [proxy() itemForIdentifier:@"item-id"
+                             reply:^(NSDictionary *, NSError *) {
+                                 ++*replies;
+                             }];
+        QTRY_COMPARE(replies->load(), 1);
+        QTest::qWait(200);
+        QCOMPARE(replies->load(), 1);
+        QCOMPARE(_proxyErrors->load(), 0);
     }
 
     void testNoBackendRepliesServerUnreachable()
@@ -824,6 +1078,154 @@ private Q_SLOTS:
         QCOMPARE(host->calls(), expected);
         host->clearCalls();
         QVERIFY(host->calls().isEmpty());
+    }
+
+    void testHostConnectsAndServesBackend()
+    {
+        HostFixture fixture;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        backend.item = sampleItem();
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+
+        // no connection, no progress: a silent no-op
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+
+        host.connectBackend(&backend);
+        QTRY_COMPARE(connected.count(), 1);
+        QCOMPARE(fixture.obtains->load(), 1);
+        QCOMPARE(fixture.extension.pings, 1);
+
+        // the extension reaches the backend through the host's connection
+        auto done = makeFlag();
+        __block NSDictionary *received = nil;
+        [[fixture.extension.accepted remoteObjectProxy] itemForIdentifier:@"item-id"
+                                                                    reply:^(NSDictionary *item, NSError *) {
+                                                                        received = item;
+                                                                        *done = true;
+                                                                    }];
+        QTRY_VERIFY(done->load());
+        QCOMPARE(*Xpc::itemFromDictionary(received), sampleItem());
+
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+        QTRY_COMPARE(fixture.extension.progressReports, 1);
+    }
+
+    void testHostWaitsForBellAfterInvalidation()
+    {
+        HostFixture fixture;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        host.connectBackend(&backend);
+        QTRY_COMPARE(connected.count(), 1);
+
+        [fixture.extension.accepted invalidate];
+        QTRY_COMPARE(disconnected.count(), 1);
+        // no automatic re-dial
+        QTest::qWait(1500);
+        QCOMPARE(fixture.obtains->load(), 1);
+        QCOMPARE(connected.count(), 1);
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+        host.requestExtensionTermination(QStringLiteral("reason"));
+
+        fixture.ringBell();
+        QTRY_COMPARE(connected.count(), 2);
+        QCOMPARE(fixture.obtains->load(), 2);
+
+        // connected: further bells change nothing
+        fixture.ringBell();
+        QTest::qWait(300);
+        QCOMPARE(fixture.obtains->load(), 2);
+    }
+
+    void testHostStopsAfterThreeAttempts()
+    {
+        HostFixture fixture;
+        fixture.fail = true;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+
+        QElapsedTimer timer;
+        timer.start();
+        host.connectBackend(&backend);
+        QCOMPARE(fixture.obtains->load(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.obtains->load(), 3, 6000);
+        // 1 s, then 2 s apart
+        QVERIFY(timer.elapsed() >= 2900);
+        QTest::qWait(4500);
+        QCOMPARE(fixture.obtains->load(), 3);
+
+        // a new trigger starts a new series
+        fixture.fail = false;
+        fixture.ringBell();
+        QTRY_COMPARE(connected.count(), 1);
+        QCOMPARE(fixture.obtains->load(), 4);
+    }
+
+    void testHostPingTimeoutFailsTheAttempt()
+    {
+        HostFixture fixture;
+        fixture.extension.answerPings = NO;
+        auto seam = fixture.seam();
+        seam.pingTimeout = std::chrono::milliseconds(200);
+        setMacFileProviderHostSeam(seam);
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        host.connectBackend(&backend);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.obtains->load(), 3, 6000);
+        QTest::qWait(2500);
+        QCOMPARE(fixture.obtains->load(), 3);
+        QCOMPARE(connected.count(), 0);
+        QCOMPARE(disconnected.count(), 0);
+    }
+
+    void testHostCoalescesBellIntoDialInFlight()
+    {
+        HostFixture fixture;
+        fixture.hold = true;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+
+        host.connectBackend(&backend);
+        QCOMPARE(fixture.obtains->load(), 1);
+        fixture.ringBell();
+        fixture.ringBell();
+        QTest::qWait(300);
+        QCOMPARE(fixture.obtains->load(), 1);
+
+        fixture.release();
+        QTRY_COMPARE(connected.count(), 1);
+        QCOMPARE(fixture.obtains->load(), 1);
+    }
+
+    void testHostIgnoresStaleConnection()
+    {
+        HostFixture fixture;
+        fixture.hold = true;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+
+        host.connectBackend(&backend);
+        host.connectBackend(nullptr);
+        // the dial of the first trigger completes after the backend went away
+        fixture.release();
+        QTest::qWait(500);
+        QCOMPARE(connected.count(), 0);
+        QCOMPARE(fixture.extension.pings, 0);
     }
 
     void testFactoryWithoutTestRoot()

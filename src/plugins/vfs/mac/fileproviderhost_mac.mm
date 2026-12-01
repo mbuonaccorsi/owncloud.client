@@ -11,14 +11,13 @@
 #include "theme.h"
 
 #include <QCoreApplication>
-#include <QElapsedTimer>
 #include <QLoggingCategory>
 #include <QPointer>
 #include <QTimer>
 
 #include <notify.h>
 
-#include <algorithm>
+#include <array>
 #include <chrono>
 #include <utility>
 
@@ -30,13 +29,19 @@ Q_LOGGING_CATEGORY(lcFpHost, "plugins.vfs.mac.host", QtInfoMsg)
 
 namespace {
 
-constexpr auto minRedialDelay = 1s;
-constexpr auto maxRedialDelay = 60s;
-/// A connection that lived this long was a good one: the next re-dial starts again at minRedialDelay.
-constexpr auto stableConnection = 30s;
+/// Attempts per trigger (connectBackend, bell, reconnectDomain).
+constexpr int maxDialAttempts = 3;
+/// The wait after failed attempt n (1-based) before attempt n + 1.
+constexpr std::array<std::chrono::seconds, maxDialAttempts - 1> retryDelays = {1s, 2s};
 
 /// OC_FP_TEAM_ID is empty for ad hoc builds.
 constexpr bool hasTeam = sizeof(OC_FP_TEAM_ID) > 1;
+
+MacFileProviderHostSeam &seam()
+{
+    static MacFileProviderHostSeam instance;
+    return instance;
+}
 
 /// Posts call to the Qt main thread; dropped when there is no application any more.
 void onMainThread(std::function<void()> call)
@@ -46,7 +51,16 @@ void onMainThread(std::function<void()> call)
     }
 }
 
-/// A message for the user; empty for no error.
+NSError *hostError(const QString &message)
+{
+    return [NSError errorWithDomain:@"OCFPHostErrorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey : message.toNSString()}];
+}
+
+/** A message for the user; empty for no error.
+ *
+ * Main thread only (Theme). Completion handlers of the system run on other
+ * queues: they carry the NSError over and call this there.
+ */
 QString describe(NSError *error)
 {
     if (!error) {
@@ -67,6 +81,7 @@ QString describe(NSError *error)
     return QString::fromNSString(error.localizedDescription);
 }
 
+/// Main thread only, see describe().
 Error toError(NSError *error)
 {
     if (!error) {
@@ -76,10 +91,11 @@ Error toError(NSError *error)
     return {noSuchItem ? ErrorCode::NoSuchItem : ErrorCode::CannotSynchronize, describe(error), {}};
 }
 
+/// For completion handlers on any queue: logs a failure on the main thread.
 void logFailure(const char *what, NSError *error)
 {
     if (error) {
-        qCWarning(lcFpHost) << what << "failed:" << describe(error);
+        onMainThread([what, error] { qCWarning(lcFpHost) << what << "failed:" << describe(error); });
     }
 }
 
@@ -89,11 +105,50 @@ NSString *peerRequirement()
                      @OC_FP_EXTENSION_BUNDLE_ID, @OC_FP_TEAM_ID];
 }
 
+/// The fallback route: the extension's service on the user-visible root URL.
+void connectViaUserVisibleUrl(NSFileProviderManager *manager, NSString *serviceName, NSError *primaryError, MacFileProviderHostSeam::ConnectionDone done)
+{
+    onMainThread([primaryError] {
+        qCInfo(lcFpHost) << "No connection from NSFileProviderManager's service:" << describe(primaryError) << "- trying the user-visible URL";
+    });
+    [manager getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier completionHandler:^(NSURL *url, NSError *urlError) {
+        if (!url) {
+            done(nil, urlError ? urlError : primaryError, "user-visible URL");
+            return;
+        }
+        const BOOL scoped = [url startAccessingSecurityScopedResource];
+        [[NSFileManager defaultManager]
+            getFileProviderServicesForItemAtURL:url
+                              completionHandler:^(NSDictionary<NSFileProviderServiceName, NSFileProviderService *> *services, NSError *servicesError) {
+                                  NSFileProviderService *service = services[serviceName];
+                                  if (!service) {
+                                      if (scoped) {
+                                          [url stopAccessingSecurityScopedResource];
+                                      }
+                                      done(nil, servicesError ? servicesError : hostError(QStringLiteral("The extension offers no service %1").arg(QString::fromNSString(serviceName))),
+                                          "user-visible URL");
+                                      return;
+                                  }
+                                  [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection *connection, NSError *connectionError) {
+                                      if (scoped) {
+                                          [url stopAccessingSecurityScopedResource];
+                                      }
+                                      done(connection, connectionError, "user-visible URL");
+                                  }];
+                              }];
+    }];
+}
+
 } // namespace
+
+void OCC::FileProvider::setMacFileProviderHostSeam(MacFileProviderHostSeam newSeam)
+{
+    seam() = std::move(newSeam);
+}
 
 struct MacFileProviderHost::Private
 {
-    using ManagerCallback = std::function<void(NSFileProviderManager *manager, const QString &error)>;
+    using ManagerCallback = std::function<void(NSFileProviderManager *manager, NSError *error)>;
 
     QString domainId;
     /// The system's domain, after addDomain or a lookup.
@@ -101,30 +156,41 @@ struct MacFileProviderHost::Private
 
     BackendService *backend = nullptr;
     OCFPBackendAdapter *adapter = nil;
+    /// Pending (ping outstanding) or established.
     NSXPCConnection *connection = nil;
-    /// The extension answered the first ping on connection: backendConnected() was emitted.
+    /// The extension answered the ping on connection: backendConnected() was emitted.
     bool established = false;
-    QElapsedTimer connectedSince;
+    /// An attempt is in flight: obtaining a connection, or waiting for its ping reply.
     bool dialing = false;
+    /// Attempts of the current trigger so far; 0: no trigger active.
+    int attempt = 0;
     /// After removeDomain: no dialling until the domain is added again.
     bool removed = false;
-    /// Bumped by every dial and drop: callbacks of older attempts and connections are ignored.
+    /// Bumped by every attempt and drop: callbacks of older attempts and connections are ignored.
     quint64 generation = 0;
 
-    QTimer redialTimer;
-    std::chrono::seconds redialDelay = minRedialDelay;
+    QTimer retryTimer;
     int bellToken = NOTIFY_TOKEN_INVALID;
+
+    void stopBell()
+    {
+        if (bellToken != NOTIFY_TOKEN_INVALID) {
+            notify_cancel(bellToken);
+            bellToken = NOTIFY_TOKEN_INVALID;
+        }
+    }
 
     /// Calls callback on the main thread with the domain's manager, or nil and an error. Always calls it, also when q is gone.
     static void withManager(MacFileProviderHost *q, ManagerCallback callback)
     {
         if (NSFileProviderDomain *domain = q->d->domain) {
             NSFileProviderManager *manager = [NSFileProviderManager managerForDomain:domain];
-            callback(manager, manager ? QString() : QStringLiteral("No File Provider manager for domain %1").arg(q->d->domainId));
+            callback(manager, manager ? nil : hostError(QStringLiteral("No File Provider manager for domain %1").arg(q->d->domainId)));
             return;
         }
         QPointer<MacFileProviderHost> host(q);
-        NSString *identifier = q->d->domainId.toNSString();
+        const QString domainId = q->d->domainId;
+        NSString *identifier = domainId.toNSString();
         [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *error) {
             NSFileProviderDomain *found = nil;
             for (NSFileProviderDomain *domain in domains) {
@@ -132,20 +198,48 @@ struct MacFileProviderHost::Private
                     found = domain;
                 }
             }
-            const QString message = found ? QString()
-                : error                   ? describe(error)
-                                          : QStringLiteral("The File Provider domain %1 is not registered").arg(QString::fromNSString(identifier));
-            onMainThread([host, found, message, callback] {
+            onMainThread([host, found, error, domainId, callback] {
                 if (host && found) {
                     host->d->domain = found;
                 }
                 NSFileProviderManager *manager = found ? [NSFileProviderManager managerForDomain:found] : nil;
-                callback(manager, manager ? QString() : message);
+                callback(manager,
+                    manager ? nil
+                        : error ? error
+                                : hostError(QStringLiteral("The File Provider domain %1 is not registered").arg(domainId)));
             });
         }];
     }
 
-    /// Serves the adapter on a connection from the extension's service.
+    /// Ruling 1: NSFileProviderManager's service on the root container first, the user-visible URL as fallback.
+    static void obtainSystemConnection(MacFileProviderHost *q, MacFileProviderHostSeam::ConnectionDone done)
+    {
+        withManager(q, [done](NSFileProviderManager *manager, NSError *error) {
+            if (!manager) {
+                done(nil, error, "NSFileProviderManager service");
+                return;
+            }
+            NSString *serviceName = OCFPServiceName(@OC_FP_EXTENSION_BUNDLE_ID);
+            [manager getServiceWithName:serviceName
+                         itemIdentifier:NSFileProviderRootContainerItemIdentifier
+                      completionHandler:^(NSFileProviderService *service, NSError *serviceError) {
+                          if (!service) {
+                              connectViaUserVisibleUrl(manager, serviceName,
+                                  serviceError ? serviceError : hostError(QStringLiteral("No service %1").arg(QString::fromNSString(serviceName))), done);
+                              return;
+                          }
+                          [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection *connection, NSError *connectionError) {
+                              if (connection) {
+                                  done(connection, nil, "NSFileProviderManager service");
+                              } else {
+                                  connectViaUserVisibleUrl(manager, serviceName, connectionError, done);
+                              }
+                          }];
+                      }];
+        });
+    }
+
+    /// Serves the adapter on a connection from the extension's service and pings it.
     static void attach(MacFileProviderHost *q, NSXPCConnection *connection)
     {
         auto *d = q->d.get();
@@ -167,7 +261,6 @@ struct MacFileProviderHost::Private
                 }
             });
         };
-        // An interrupted connection to an anonymous listener can't come back: both mean dial again.
         connection.interruptionHandler = ^{
             lost("interrupted");
         };
@@ -179,8 +272,7 @@ struct MacFileProviderHost::Private
 
         // A connection to an anonymous listener is established by the first message from the dialling side;
         // until then the extension can't call the backend. The reply also proves that the peer accepted us.
-        id<OCFPExtensionProtocol> extension = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
-            qCWarning(lcFpHost) << "The extension did not answer the first ping:" << describe(error);
+        id<OCFPExtensionProtocol> extension = [connection remoteObjectProxyWithErrorHandler:^(NSError *) {
             lost("refused");
         }];
         [extension pingWithReply:^{
@@ -188,12 +280,19 @@ struct MacFileProviderHost::Private
                 if (!host || host->d->generation != generation || !host->d->connection) {
                     return;
                 }
-                host->d->established = true;
-                host->d->connectedSince.start();
-                qCInfo(lcFpHost) << "Connected to the extension of domain" << host->d->domainId;
+                auto *hd = host->d.get();
+                hd->established = true;
+                hd->dialing = false;
+                hd->attempt = 0;
+                qCInfo(lcFpHost) << "Connected to the extension of domain" << hd->domainId;
                 Q_EMIT host->backendConnected();
             });
         }];
+        QTimer::singleShot(seam().pingTimeout, q, [q, generation] {
+            if (q->d->generation == generation && !q->d->established) {
+                q->connectionLost(generation, "without a ping reply");
+            }
+        });
     }
 };
 
@@ -202,15 +301,13 @@ MacFileProviderHost::MacFileProviderHost(const QString &domainId, QObject *paren
     , d(std::make_unique<Private>())
 {
     d->domainId = domainId;
-    d->redialTimer.setSingleShot(true);
-    connect(&d->redialTimer, &QTimer::timeout, this, &MacFileProviderHost::dial);
+    d->retryTimer.setSingleShot(true);
+    connect(&d->retryTimer, &QTimer::timeout, this, &MacFileProviderHost::attemptDial);
 }
 
 MacFileProviderHost::~MacFileProviderHost()
 {
-    if (d->bellToken != NOTIFY_TOKEN_INVALID) {
-        notify_cancel(d->bellToken);
-    }
+    d->stopBell();
     // calls already posted by the adapter answer ServerUnreachable from now on
     [d->adapter setBackend:nullptr];
     ++d->generation;
@@ -222,14 +319,13 @@ void MacFileProviderHost::addDomain(const QString &displayName, std::function<vo
     NSFileProviderDomain *domain = [[NSFileProviderDomain alloc] initWithIdentifier:d->domainId.toNSString() displayName:displayName.toNSString()];
     QPointer<MacFileProviderHost> host(this);
     [NSFileProviderManager addDomain:domain completionHandler:^(NSError *error) {
-        const QString message = describe(error);
-        onMainThread([host, domain, message, completion] {
-            if (host && message.isEmpty()) {
+        onMainThread([host, domain, error, completion] {
+            const QString message = describe(error);
+            if (!message.isEmpty()) {
+                qCWarning(lcFpHost) << "Adding the domain failed:" << message;
+            } else if (host) {
                 host->d->domain = domain;
                 host->d->removed = false;
-                host->dial();
-            } else if (!message.isEmpty()) {
-                qCWarning(lcFpHost) << "Adding the domain failed:" << message;
             }
             completion(message);
         });
@@ -248,28 +344,28 @@ void MacFileProviderHost::removeDomain(RemovalMode mode, std::function<void(cons
         break;
     }
 
-    // no re-dialling while the domain goes away
+    // no dialling while the domain goes away
     d->removed = true;
-    d->redialTimer.stop();
-    dropConnection();
+    d->retryTimer.stop();
+    d->attempt = 0;
 
     QPointer<MacFileProviderHost> host(this);
     NSString *identifier = d->domainId.toNSString();
-    auto finish = [host, completion](const QString &error, const QString &preservedPath) {
+    auto finish = [host, completion](NSError *error, const QString &preservedPath) {
+        const QString message = describe(error);
         if (host) {
-            if (error.isEmpty()) {
+            if (message.isEmpty()) {
                 host->d->domain = nil;
             } else {
-                qCWarning(lcFpHost) << "Removing the domain failed:" << error;
+                qCWarning(lcFpHost) << "Removing the domain failed:" << message;
                 host->d->removed = false;
-                host->dial();
             }
         }
-        completion(error, preservedPath);
+        completion(message, preservedPath);
     };
     [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *listError) {
         if (listError) {
-            onMainThread([finish, message = describe(listError)] { finish(message, {}); });
+            onMainThread([finish, listError] { finish(listError, {}); });
             return;
         }
         NSFileProviderDomain *found = nil;
@@ -279,22 +375,27 @@ void MacFileProviderHost::removeDomain(RemovalMode mode, std::function<void(cons
             }
         }
         if (!found) {
-            qCInfo(lcFpHost) << "Domain" << QString::fromNSString(identifier) << "was not registered";
-            onMainThread([finish] { finish({}, {}); });
+            onMainThread([finish, identifier] {
+                qCInfo(lcFpHost) << "Domain" << QString::fromNSString(identifier) << "was not registered";
+                finish(nil, {});
+            });
             return;
         }
         [NSFileProviderManager removeDomain:found mode:sdkMode completionHandler:^(NSURL *preservedLocation, NSError *error) {
             const QString preserved = preservedLocation ? QString::fromNSString(preservedLocation.path) : QString();
-            onMainThread([finish, message = describe(error), preserved] { finish(message, preserved); });
+            onMainThread([finish, error, preserved] { finish(error, preserved); });
         }];
     }];
+
+    // last: emits backendDisconnected()
+    dropConnection();
 }
 
 void MacFileProviderHost::domainRootPath(std::function<void(const QString &error, const QString &path)> completion)
 {
-    Private::withManager(this, [completion](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [completion](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            completion(error, {});
+            completion(describe(error), {});
             return;
         }
         [manager getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier completionHandler:^(NSURL *url, NSError *urlError) {
@@ -302,8 +403,10 @@ void MacFileProviderHost::domainRootPath(std::function<void(const QString &error
             if (!path.isEmpty() && !path.endsWith(QLatin1Char('/'))) {
                 path += QLatin1Char('/');
             }
-            const QString message = !path.isEmpty() ? QString() : urlError ? describe(urlError) : QStringLiteral("The domain has no user-visible root");
-            onMainThread([completion, message, path] { completion(message, path); });
+            onMainThread([completion, urlError, path] {
+                const QString message = !path.isEmpty() ? QString() : urlError ? describe(urlError) : QStringLiteral("The domain has no user-visible root");
+                completion(message, path);
+            });
         }];
     });
 }
@@ -314,11 +417,10 @@ void MacFileProviderHost::connectBackend(BackendService *backend)
     [d->adapter setBackend:backend];
 
     if (!backend) {
-        if (d->bellToken != NOTIFY_TOKEN_INVALID) {
-            notify_cancel(d->bellToken);
-            d->bellToken = NOTIFY_TOKEN_INVALID;
-        }
-        d->redialTimer.stop();
+        d->stopBell();
+        d->retryTimer.stop();
+        d->attempt = 0;
+        // last: emits backendDisconnected()
         dropConnection();
         return;
     }
@@ -328,16 +430,14 @@ void MacFileProviderHost::connectBackend(BackendService *backend)
     }
 
     if (d->bellToken == NOTIFY_TOKEN_INVALID) {
-        const QByteArray bell = QString::fromNSString(OCFPBellName(@OC_FP_APP_GROUP)).toUtf8();
+        const QString bellName = seam().bellName.isEmpty() ? QString::fromNSString(OCFPBellName(@OC_FP_APP_GROUP)) : seam().bellName;
+        const QByteArray bell = bellName.toUtf8();
         QPointer<MacFileProviderHost> host(this);
         const uint32_t status = notify_register_dispatch(bell.constData(), &d->bellToken, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
             onMainThread([host] {
-                if (!host || host->d->connection) {
-                    return;
+                if (host) {
+                    host->trigger("the extension rang the bell");
                 }
-                qCInfo(lcFpHost) << "The extension rang the bell";
-                host->d->redialDelay = minRedialDelay;
-                host->dial();
             });
         });
         if (status != NOTIFY_STATUS_OK) {
@@ -346,15 +446,14 @@ void MacFileProviderHost::connectBackend(BackendService *backend)
         }
     }
 
-    d->redialDelay = minRedialDelay;
-    dial();
+    trigger("connectBackend");
 }
 
 void MacFileProviderHost::signalEnumerator(const QString &containerId)
 {
-    Private::withManager(this, [containerId](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [containerId](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            qCWarning(lcFpHost) << "Cannot signal" << containerId << error;
+            qCWarning(lcFpHost) << "Cannot signal" << containerId << describe(error);
             return;
         }
         [manager signalEnumeratorForContainerItemIdentifier:containerId.toNSString() completionHandler:^(NSError *signalError) {
@@ -365,22 +464,22 @@ void MacFileProviderHost::signalEnumerator(const QString &containerId)
 
 void MacFileProviderHost::evictItem(const QString &id, std::function<void(const Error &error)> completion)
 {
-    Private::withManager(this, [id, completion](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [id, completion](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            completion({ErrorCode::CannotSynchronize, error, {}});
+            completion({ErrorCode::CannotSynchronize, describe(error), {}});
             return;
         }
         [manager evictItemWithIdentifier:id.toNSString() completionHandler:^(NSError *evictError) {
-            onMainThread([completion, result = toError(evictError)] { completion(result); });
+            onMainThread([completion, evictError] { completion(toError(evictError)); });
         }];
     });
 }
 
 void MacFileProviderHost::requestDownload(const QString &id)
 {
-    Private::withManager(this, [id](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [id](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            qCWarning(lcFpHost) << "Cannot request a download of" << id << error;
+            qCWarning(lcFpHost) << "Cannot request a download of" << id << describe(error);
             return;
         }
         [manager requestDownloadForItemWithIdentifier:id.toNSString()
@@ -393,9 +492,9 @@ void MacFileProviderHost::requestDownload(const QString &id)
 
 void MacFileProviderHost::disconnectDomain(const QString &reason, bool temporary)
 {
-    Private::withManager(this, [reason, temporary](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [reason, temporary](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            qCWarning(lcFpHost) << "Cannot disconnect the domain" << error;
+            qCWarning(lcFpHost) << "Cannot disconnect the domain" << describe(error);
             return;
         }
         const NSFileProviderManagerDisconnectionOptions options = temporary ? NSFileProviderManagerDisconnectionOptionsTemporary : 0;
@@ -409,13 +508,21 @@ void MacFileProviderHost::disconnectDomain(const QString &reason, bool temporary
 
 void MacFileProviderHost::reconnectDomain()
 {
-    Private::withManager(this, [](NSFileProviderManager *manager, const QString &error) {
+    QPointer<MacFileProviderHost> host(this);
+    Private::withManager(this, [host](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            qCWarning(lcFpHost) << "Cannot reconnect the domain" << error;
+            qCWarning(lcFpHost) << "Cannot reconnect the domain" << describe(error);
             return;
         }
         [manager reconnectWithCompletionHandler:^(NSError *reconnectError) {
-            logFailure("reconnect", reconnectError);
+            onMainThread([host, reconnectError] {
+                if (reconnectError) {
+                    qCWarning(lcFpHost) << "reconnect failed:" << describe(reconnectError);
+                }
+                if (host) {
+                    host->trigger("reconnectDomain");
+                }
+            });
         }];
     });
 }
@@ -444,9 +551,9 @@ void MacFileProviderHost::signalErrorResolved(ErrorCode code)
         qCWarning(lcFpHost) << "signalErrorResolved is not supported for error code" << static_cast<int>(code);
         return;
     }
-    Private::withManager(this, [sdkCode](NSFileProviderManager *manager, const QString &error) {
+    Private::withManager(this, [sdkCode](NSFileProviderManager *manager, NSError *error) {
         if (!manager) {
-            qCWarning(lcFpHost) << "Cannot signal a resolved error" << error;
+            qCWarning(lcFpHost) << "Cannot signal a resolved error" << describe(error);
             return;
         }
         [manager signalErrorResolved:[NSError errorWithDomain:NSFileProviderErrorDomain code:sdkCode userInfo:nil]
@@ -458,107 +565,102 @@ void MacFileProviderHost::signalErrorResolved(ErrorCode code)
 
 void MacFileProviderHost::reportTransferProgress(const QString &transferId, qint64 completed, qint64 total)
 {
-    if (!d->connection) {
+    if (!d->established) {
         return;
     }
     id<OCFPExtensionProtocol> extension = [d->connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
-        qCDebug(lcFpHost) << "Progress not delivered:" << describe(error);
+        logFailure("transferProgress", error);
     }];
     [extension transferProgressForTransferId:transferId.toNSString() completed:completed total:total];
 }
 
 void MacFileProviderHost::requestExtensionTermination(const QString &reason)
 {
-    if (!d->connection) {
+    if (!d->established) {
         return;
     }
     qCInfo(lcFpHost) << "Asking the extension to exit:" << reason;
     id<OCFPExtensionProtocol> extension = [d->connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
-        qCDebug(lcFpHost) << "Termination request not delivered:" << describe(error);
+        logFailure("terminate", error);
     }];
     [extension terminateWithReason:reason.toNSString()];
 }
 
-void MacFileProviderHost::dial()
+void MacFileProviderHost::trigger(const char *why)
 {
-    if (!d->backend || d->removed || d->connection || d->dialing) {
+    if (!d->backend || d->removed || d->established) {
         return;
     }
+    if (d->dialing || d->retryTimer.isActive()) {
+        qCInfo(lcFpHost) << "Dial request (" << why << ") coalesced into the dial in flight";
+        return;
+    }
+    qCInfo(lcFpHost) << "Dialling the extension:" << why;
+    d->attempt = 0;
+    attemptDial();
+}
+
+void MacFileProviderHost::attemptDial()
+{
+    if (!d->backend || d->removed || d->connection) {
+        d->attempt = 0;
+        return;
+    }
+    ++d->attempt;
     d->dialing = true;
-    d->redialTimer.stop();
     const quint64 generation = ++d->generation;
     QPointer<MacFileProviderHost> host(this);
 
-    auto failed = [host, generation](const QString &why) {
-        if (host && host->d->generation == generation) {
-            qCWarning(lcFpHost) << "Could not connect to the extension:" << why;
-            host->d->dialing = false;
-            host->scheduleRedial();
-        }
-    };
-
-    Private::withManager(this, [host, generation, failed](NSFileProviderManager *manager, const QString &error) {
-        if (!host || host->d->generation != generation) {
-            return;
-        }
-        if (!manager) {
-            failed(error);
-            return;
-        }
-        [manager getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier completionHandler:^(NSURL *url, NSError *urlError) {
-            if (!url) {
-                onMainThread([failed, why = describe(urlError)] { failed(why); });
+    MacFileProviderHostSeam::ConnectionDone done = [host, generation](NSXPCConnection *connection, NSError *error, const char *route) {
+        onMainThread([host, generation, connection, error, route] {
+            if (!host || host->d->generation != generation) {
+                [connection invalidate];
                 return;
             }
-            [[NSFileManager defaultManager] getFileProviderServicesForItemAtURL:url
-                                                              completionHandler:^(NSDictionary<NSFileProviderServiceName, NSFileProviderService *> *services, NSError *servicesError) {
-                NSFileProviderService *service = services[OCFPServiceName(@OC_FP_EXTENSION_BUNDLE_ID)];
-                if (!service) {
-                    const QString why = servicesError ? describe(servicesError)
-                                                      : QStringLiteral("The extension offers no service %1").arg(QString::fromNSString(OCFPServiceName(@OC_FP_EXTENSION_BUNDLE_ID)));
-                    onMainThread([failed, why] { failed(why); });
-                    return;
-                }
-                [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection *connection, NSError *connectionError) {
-                    onMainThread([host, generation, failed, connection, why = describe(connectionError)] {
-                        if (!host || host->d->generation != generation) {
-                            [connection invalidate];
-                            return;
-                        }
-                        if (!connection) {
-                            failed(why);
-                            return;
-                        }
-                        host->d->dialing = false;
-                        Private::attach(host, connection);
-                    });
-                }];
-            }];
-        }];
-    });
+            if (!connection) {
+                host->attemptFailed(generation, describe(error));
+                return;
+            }
+            qCInfo(lcFpHost) << "Got a connection to the extension through the" << route;
+            Private::attach(host, connection);
+        });
+    };
+    if (seam().obtainConnection) {
+        seam().obtainConnection(done);
+    } else {
+        Private::obtainSystemConnection(this, done);
+    }
+}
+
+void MacFileProviderHost::attemptFailed(quint64 generation, const QString &why)
+{
+    if (generation != d->generation) {
+        return;
+    }
+    qCWarning(lcFpHost) << "Connecting to the extension failed, attempt" << d->attempt << "of" << maxDialAttempts << ":" << why;
+    // not established: emits nothing
+    dropConnection();
+    if (d->attempt < maxDialAttempts && d->backend && !d->removed) {
+        d->retryTimer.start(retryDelays[static_cast<size_t>(d->attempt - 1)]);
+    } else {
+        qCWarning(lcFpHost) << "Not dialling again until the extension rings the bell or the domain is reconnected";
+        d->attempt = 0;
+    }
 }
 
 void MacFileProviderHost::connectionLost(quint64 generation, const char *how)
 {
-    if (generation != d->generation || !d->connection) {
+    if (generation != d->generation) {
         return;
     }
-    qCInfo(lcFpHost) << "The connection to the extension was" << how;
-    if (d->established && std::chrono::milliseconds(d->connectedSince.elapsed()) >= stableConnection) {
-        d->redialDelay = minRedialDelay;
+    if (!d->established) {
+        // still part of the attempt
+        attemptFailed(generation, QStringLiteral("the connection was %1").arg(QLatin1String(how)));
+        return;
     }
+    qCInfo(lcFpHost) << "The connection to the extension was" << how << "- waiting for the next bell";
+    // last: emits backendDisconnected()
     dropConnection();
-    scheduleRedial();
-}
-
-void MacFileProviderHost::scheduleRedial()
-{
-    if (!d->backend || d->removed || d->connection) {
-        return;
-    }
-    qCInfo(lcFpHost) << "Dialling the extension again in" << d->redialDelay.count() << "s";
-    d->redialTimer.start(d->redialDelay);
-    d->redialDelay = std::min<std::chrono::seconds>(d->redialDelay * 2, maxRedialDelay);
 }
 
 void MacFileProviderHost::dropConnection()
