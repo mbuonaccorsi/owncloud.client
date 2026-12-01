@@ -7,6 +7,7 @@ if(APPLE)
     # The planned tests, test<name>.cpp or test<name>.mm, added as they land.
     set(_vfs_mac_planned_tests
         VfsMac
+        ItemConversion
         ItemStore
         RemoteListing
         TransferManager

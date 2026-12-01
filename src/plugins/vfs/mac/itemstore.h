@@ -80,12 +80,18 @@ struct ChangeBatch
 
 /** The File Provider item metadata of one account (plan §2.3).
  *
- * One SQLite file (<AppDataLocation>/fileprovider/<accountUuid>/items.db) on
- * SqlDatabase/SqlQuery, used on the main thread only.
+ * One SQLite file per account on SqlDatabase/SqlQuery, at
+ * <ConfigFile::configPath()>fileprovider/<accountUuid without braces>/items.db,
+ * i.e. accountDataDir(uuid) + "items.db" (fptypes.h). ItemStore never computes
+ * that path: the caller passes it to open().
+ *
+ * Main-thread only; not thread-safe (SQLite opened NOMUTEX).
  *
  * Sync anchors are "<store_uuid>|<change_seq>". Every wire-visible change
  * takes the next sequence number. Wire-visible are the server columns plus pin,
- * metaRev and deleted; childrenEtag and materialized are not.
+ * metaRev and deleted; childrenEtag and materialized are not, and neither is a
+ * change of a directory's etag alone (a directory's etag is part of no item
+ * version, see itemconversion.h).
  *
  * Write methods outside a Transaction run in their own implicit transaction.
  * Methods returning a sequence number return the new change_seq, 0 when nothing
@@ -149,7 +155,8 @@ public:
      *
      * For an existing row the local columns are kept, except that deleted is
      * cleared; a new row gets the local column defaults. Takes a new change_seq
-     * only when a wire-visible field changed (also: a tombstone revived).
+     * only when a wire-visible field changed (also: a tombstone revived). A
+     * directory whose etag alone changed is stored and returns 0.
      * Returns the sequence number, see the class documentation.
      */
     qint64 upsert(const StoredItem &item);
@@ -159,7 +166,11 @@ public:
     int tombstoneSubtree(const QString &id);
     /// Records the etag the directory's children were listed at. Not wire-visible.
     bool setChildrenEtag(const QString &id, const QString &etag);
-    /// Replaces the whole materialised set. Not wire-visible.
+    /** Replaces the whole materialised set, store-wide. Not wire-visible.
+     *
+     * Called only by DomainController, after accumulating materializedItemsChanged
+     * batches until isLastBatch.
+     */
     bool setMaterialized(const QSet<QString> &ids);
     /// Sets the pin, bumps meta_rev and takes a new change_seq. Returns the sequence number.
     qint64 setPin(const QString &id, PinState pin);
@@ -167,12 +178,12 @@ public:
     // Anchors and queries
 
     QByteArray currentAnchor();
-    /** Changes after anchor, at most limit, ordered by change_seq.
+    /** Changes of the working set (all items) after anchor, at most limit, ordered by change_seq.
      *
-     * containerId is workingSetId() for all items, otherwise an item id for
-     * changes of its direct children. newAnchor is the anchor to continue from.
+     * newAnchor is the anchor to continue from. Other containers have no change
+     * enumeration (the backend answers them SyncAnchorExpired).
      */
-    ChangeBatch changesSince(const QByteArray &anchor, const QString &containerId, int limit);
+    ChangeBatch changesSince(const QByteArray &anchor, int limit);
     /// Path relative to the item's Space root ("" for the root itself), nullopt for unknown ids.
     std::optional<QString> relativePath(const QString &id);
     /// The Space an item belongs to, empty for unknown ids.

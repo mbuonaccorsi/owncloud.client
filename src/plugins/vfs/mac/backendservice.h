@@ -19,7 +19,11 @@ namespace OCC::FileProvider {
  * One pure virtual per OCFPBackendProtocol method
  * (shell_integration/MacOSX/OwnCloudFileProvider/Shared/OCFileProviderProtocol.h),
  * in plain C++/Qt types. xpcbackendadapter_mac.mm calls it on behalf of the
- * extension; tests call it directly.
+ * extension; tests call it directly. DomainController implements it for the
+ * domain and routes to one SpaceService per Space (routing: see spaceservice.h).
+ *
+ * Threading: all methods are called on the main (GUI) thread only; the XPC
+ * adapter is the only place that hops threads.
  *
  * Rules for every method with a completion:
  * - The completion is the last argument. The callee invokes it exactly once,
@@ -36,11 +40,20 @@ namespace OCC::FileProvider {
  *
  * Pages and anchors are opaque QByteArrays produced by the backend:
  * - An empty page asks for the first page; an empty next page means the last page was delivered.
- * - Anchors are whatever currentSyncAnchor() returned.
+ * - currentSyncAnchor() returns the store's anchor for every container.
+ * - enumerateChanges(workingSetId()) is served from the store; enumerateChanges
+ *   for any other container replies SyncAnchorExpired.
  *
- * Field and option arguments are the raw NSFileProviderItemFields / *Options
- * values, see the ItemField / CreateOption / ModifyOption / DeleteOption
- * constants in fptypes.h.
+ * createItem / modifyItem:
+ * - Field and option arguments are the raw NSFileProviderItemFields / *Options
+ *   values, see the ItemField / CreateOption / ModifyOption / DeleteOption
+ *   constants in fptypes.h.
+ * - remainingFields is always 0. The backend accepts and discards lastUsedDate,
+ *   tagData, favoriteRank, creationDate, fileSystemFlags, extendedAttributes and
+ *   typeAndCreator; contentModificationDate alone is stored in mtime without a
+ *   server call.
+ * - shouldFetchContent is false, except when a 412 conflict reply returns the
+ *   server's item (plan §4.7 row 1).
  */
 class BackendService
 {
@@ -51,7 +64,7 @@ public:
     using AnchorCompletion = std::function<void(const Error &error, const QByteArray &anchor)>;
     using EnumerateChangesCompletion = std::function<void(
         const Error &error, const QList<Item> &updated, const QStringList &deletedIds, const QByteArray &newAnchor, bool moreComing)>;
-    /// For createItem and modifyItem: the resulting item, the fields not applied, and whether the system should re-fetch the contents.
+    /// For createItem and modifyItem: the resulting item, the fields not applied (always 0), and whether the system should re-fetch the contents.
     using WriteCompletion = std::function<void(const Error &error, const Item &item, quint64 remainingFields, bool shouldFetchContent)>;
     using ErrorCompletion = std::function<void(const Error &error)>;
     using DoneCompletion = std::function<void()>;
@@ -67,9 +80,11 @@ public:
     /// One page of a container's children, or of the working set (workingSetId()).
     virtual void enumerateItems(const QString &containerId, const QByteArray &page, EnumerateItemsCompletion completion) = 0;
 
+    /// The store's current anchor, whatever the container.
     virtual void currentSyncAnchor(const QString &containerId, AnchorCompletion completion) = 0;
 
-    /// At most limit changes after anchor. An unknown or expired anchor fails with SyncAnchorExpired.
+    /// At most limit changes after anchor; working set only (other containers: SyncAnchorExpired).
+    /// An unknown or expired anchor fails with SyncAnchorExpired.
     virtual void enumerateChanges(const QString &containerId, const QByteArray &anchor, qint64 limit, EnumerateChangesCompletion completion) = 0;
 
     /** Download the contents of id into fd.
@@ -93,7 +108,7 @@ public:
 
     virtual void deleteItem(const QString &id, const ItemVersion &baseVersion, quint64 options, ErrorCompletion completion) = 0;
 
-    /// Abort a running transfer; its own completion then reports Cancelled. Unknown ids are ignored.
+    /// Abort a running transfer; its own completion then reports Cancelled. Unknown ids are a silent no-op.
     virtual void cancelTransfer(const QString &transferId) = 0;
 
     /// One batch of the materialised set; the batch with isLastBatch completes the set (replace-all).

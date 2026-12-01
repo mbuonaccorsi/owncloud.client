@@ -24,10 +24,26 @@ class FileProviderHost;
 
 /** The backend of one Space, plus its control.
  *
- * DomainController routes each BackendService call to the SpaceService owning
- * the item (ItemStore::spaceIdFor) and answers the synthetic root itself, so
- * hello() of a SpaceService is never called. The BackendService rules
- * (completions, descriptors, pages) apply unchanged.
+ * Threading: all methods are called on the main (GUI) thread only; the XPC
+ * adapter is the only place that hops threads. The BackendService rules
+ * (completions, descriptors, pages, fields) apply unchanged.
+ *
+ * Routing. DomainController answers these itself and never forwards them:
+ * - hello;
+ * - itemForIdentifier(rootContainerId()) and enumerateItems(rootContainerId()): the synthetic root;
+ * - enumerateItems(workingSetId());
+ * - currentSyncAnchor and enumerateChanges, for any container;
+ * - materializedItemsChanged;
+ * - any id unknown to the store: NoSuchItem;
+ * - createItem whose parent is the root container: NotPermitted;
+ * - modifyItem whose new parent is in a different Space than the item: CannotSynchronize.
+ *
+ * DomainController routes these to the SpaceService found with ItemStore::spaceIdFor():
+ * - itemForIdentifier, enumerateItems (container = an item id), fetchContents,
+ *   modifyItem and deleteItem: by the item id;
+ * - createItem: by the template's parentId;
+ * - performAction: ids grouped by Space, one call per Space, the first error wins;
+ * - cancelTransfer: to every SpaceService (unknown ids are a silent no-op).
  */
 class SpaceService : public QObject, public BackendService
 {
@@ -42,6 +58,14 @@ public:
      */
     virtual void start(std::function<void(const Error &error, const Item &rootItem)> completion) = 0;
 
+    /** Shuts the Space down.
+     *
+     * Aborts all jobs and transfers and completes every pending completion
+     * exactly once with ServerUnreachable. Emits nothing afterwards. Idempotent;
+     * the object stays destructible.
+     */
+    virtual void stop() = 0;
+
     /// Scan for remote changes now (the "scan now" trigger, e.g. SpacesManager::spaceChanged).
     virtual void requestScan() = 0;
 
@@ -49,6 +73,30 @@ public:
     virtual void setHostState(Vfs::HostState state) = 0;
 
     virtual QString spaceId() const = 0;
+
+    // Never routed (DomainController answers them, see above); final: SpaceBackend must not override these.
+
+    /// never routed
+    void hello(qint64, const QString &, HelloCompletion completion) final { completion(unsupported(), false, {}); }
+    /// never routed
+    void currentSyncAnchor(const QString &, AnchorCompletion completion) final { completion(unsupported(), {}); }
+    /// never routed
+    void enumerateChanges(const QString &, const QByteArray &, qint64, EnumerateChangesCompletion completion) final
+    {
+        completion(unsupported(), {}, {}, {}, false);
+    }
+    /// never routed
+    void materializedItemsChanged(const QStringList &, bool, DoneCompletion completion) final { completion(); }
+
+Q_SIGNALS:
+    /// The Space's backend state changed; message explains Error and Offline.
+    void stateChanged(OCC::Vfs::BackendState state, const QString &message);
+
+    /// A scan ended: None on success, NotAuthenticated on 401.
+    void scanFinished(const OCC::FileProvider::Error &error);
+
+private:
+    static Error unsupported() { return {ErrorCode::Unsupported, QStringLiteral("not routed to a Space"), {}}; }
 };
 
 /// Creates the SpaceService for a Space. DomainController uses SpaceBackend by default; tests inject fakes.

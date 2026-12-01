@@ -72,20 +72,32 @@ typedef NS_ENUM(NSInteger, OCFPErrorCode) {
 
 #pragma mark - Item values
 
-/// Item capabilities (OCFPItemCapabilitiesKey). Mirrored by OCC::FileProvider::Capability.
+/** Item capabilities (OCFPItemCapabilitiesKey). Mirrored by OCC::FileProvider::Capability.
+ *
+ * Identical to the SDK raw values (NSFileProviderItemCapabilities); verified by
+ * static_assert in xpcbackendadapter_mac.mm. As in the SDK, AddingSubItems aliases
+ * Writing and ContentEnumerating aliases Reading. Trashing and ExcludingFromSync
+ * are declared but never set.
+ */
 typedef NS_OPTIONS(NSUInteger, OCFPCapability) {
-    OCFPCapabilityRead = 1 << 0,
-    OCFPCapabilityWrite = 1 << 1,
-    OCFPCapabilityRename = 1 << 2,
-    OCFPCapabilityReparent = 1 << 3,
-    OCFPCapabilityDelete = 1 << 4,
-    OCFPCapabilityAddSubItems = 1 << 5,
-    OCFPCapabilityEnumerate = 1 << 6,
-    OCFPCapabilityEvict = 1 << 7,
+    OCFPCapabilityAllowsReading = 1 << 0,
+    OCFPCapabilityAllowsWriting = 1 << 1,
+    OCFPCapabilityAllowsReparenting = 1 << 2,
+    OCFPCapabilityAllowsRenaming = 1 << 3,
+    OCFPCapabilityAllowsTrashing = 1 << 4,
+    OCFPCapabilityAllowsDeleting = 1 << 5,
+    OCFPCapabilityAllowsEvicting = 1 << 6,
+    OCFPCapabilityAllowsExcludingFromSync = 1 << 7,
+    OCFPCapabilityAllowsAddingSubItems = OCFPCapabilityAllowsWriting,
+    OCFPCapabilityAllowsContentEnumerating = OCFPCapabilityAllowsReading,
 };
 
-/// Content policy (OCFPItemContentPolicyKey), mapped to NSFileProviderContentPolicy by the extension.
-/// Mirrored by OCC::FileProvider::ContentPolicy.
+/** Content policy (OCFPItemContentPolicyKey). Mirrored by OCC::FileProvider::ContentPolicy.
+ *
+ * Identical to the SDK raw values (NSFileProviderContentPolicy: Inherited,
+ * DownloadLazily, DownloadLazilyAndEvictOnRemoteUpdate, DownloadEagerlyAndKeepDownloaded);
+ * verified by static_assert in xpcbackendadapter_mac.mm.
+ */
 typedef NS_ENUM(NSInteger, OCFPContentPolicy) {
     OCFPContentPolicyInherited = 0,
     OCFPContentPolicyLazy = 1,

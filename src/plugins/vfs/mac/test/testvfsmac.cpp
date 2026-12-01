@@ -23,19 +23,14 @@ namespace {
 const char testRootEnv[] = "OWNCLOUD_FILEPROVIDER_TEST_ROOT";
 
 // Implements every pure virtual of the contracts: fails to compile when one can't be implemented.
+// hello, currentSyncAnchor, enumerateChanges and materializedItemsChanged are final in SpaceService.
 class FakeSpaceService : public SpaceService
 {
 public:
     using SpaceService::SpaceService;
 
-    void hello(qint64, const QString &, HelloCompletion completion) override { completion({}, true, {}); }
     void itemForIdentifier(const QString &, ItemCompletion completion) override { completion({ErrorCode::NoSuchItem, {}, {}}, {}); }
     void enumerateItems(const QString &, const QByteArray &, EnumerateItemsCompletion completion) override { completion({}, {}, {}); }
-    void currentSyncAnchor(const QString &, AnchorCompletion completion) override { completion({}, {}); }
-    void enumerateChanges(const QString &, const QByteArray &, qint64, EnumerateChangesCompletion completion) override
-    {
-        completion({}, {}, {}, {}, false);
-    }
     void fetchContents(const QString &, const QByteArray &, int, const QString &, ItemCompletion completion) override { completion({}, {}); }
     void createItem(const Item &, quint64, int, quint64, const QString &, WriteCompletion completion) override { completion({}, {}, 0, false); }
     void modifyItem(const Item &, const ItemVersion &, quint64, int, quint64, const QString &, WriteCompletion completion) override
@@ -44,11 +39,11 @@ public:
     }
     void deleteItem(const QString &, const ItemVersion &, quint64, ErrorCompletion completion) override { completion({}); }
     void cancelTransfer(const QString &) override { }
-    void materializedItemsChanged(const QStringList &, bool, DoneCompletion completion) override { completion(); }
     void performAction(const QString &, const QStringList &, ErrorCompletion completion) override { completion({}); }
 
     void start(std::function<void(const Error &, const Item &)> completion) override { completion({}, {}); }
-    void requestScan() override { }
+    void stop() override { }
+    void requestScan() override { Q_EMIT scanFinished({}); }
     void setHostState(Vfs::HostState) override { }
     QString spaceId() const override { return QStringLiteral("space"); }
 };
@@ -60,7 +55,10 @@ public:
 
     void addDomain(const QString &, std::function<void(const QString &)> completion) override { completion({}); }
     void removeDomain(RemovalMode, std::function<void(const QString &, const QString &)> completion) override { completion({}, {}); }
-    void domainRootPath(std::function<void(const QString &, const QString &)> completion) override { completion({}, {}); }
+    void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override
+    {
+        completion({}, QStringLiteral("/domain/root"));
+    }
     void connectBackend(BackendService *) override { Q_EMIT backendConnected(); }
     void signalEnumerator(const QString &) override { }
     void evictItem(const QString &, std::function<void(const Error &)> completion) override { completion({}); }
@@ -201,7 +199,8 @@ private Q_SLOTS:
 
         Item item;
         item.id = QStringLiteral("id");
-        item.caps = Capability::Read | Capability::Enumerate;
+        item.caps = Capability::AllowsReading | Capability::AllowsContentEnumerating;
+        QCOMPARE(item.caps, FileProvider::Capabilities(Capability::AllowsReading));
         Item other = item;
         QCOMPARE(other, item);
         other.pinned = true;
@@ -210,11 +209,21 @@ private Q_SLOTS:
         QCOMPARE(rootContainerId(), QStringLiteral("NSFileProviderRootContainerItemIdentifier"));
         QCOMPARE(workingSetId(), QStringLiteral("NSFileProviderWorkingSetContainerItemIdentifier"));
 
+        const QUuid uuid = QUuid::createUuid();
+        QCOMPARE(accountDataDir(uuid), ConfigFile::configPath() + QStringLiteral("fileprovider/") + uuid.toString(QUuid::WithoutBraces) + QStringLiteral("/"));
+
         FakeHost host;
         QSignalSpy connected(&host, &FileProviderHost::backendConnected);
         FakeSpaceService service(&host);
         host.connectBackend(&service);
         QCOMPARE(connected.count(), 1);
+
+        QString rootPath;
+        host.domainRootPath([&](const QString &error, const QString &path) {
+            QVERIFY(error.isEmpty());
+            rootPath = path;
+        });
+        QCOMPARE(rootPath, QStringLiteral("/domain/root"));
 
         bool called = false;
         static_cast<BackendService &>(service).itemForIdentifier(QStringLiteral("x"), [&](const Error &error, const Item &) {
@@ -222,6 +231,27 @@ private Q_SLOTS:
             QCOMPARE(error.code, ErrorCode::NoSuchItem);
         });
         QVERIFY(called);
+
+        // the never-routed methods answer Unsupported
+        ErrorCode helloCode = ErrorCode::None;
+        static_cast<BackendService &>(service).hello(1, QStringLiteral("domain"), [&](const Error &error, bool, const QString &) {
+            helloCode = error.code;
+        });
+        QCOMPARE(helloCode, ErrorCode::Unsupported);
+        ErrorCode changesCode = ErrorCode::None;
+        static_cast<BackendService &>(service).enumerateChanges(workingSetId(), {}, 10, [&](const Error &error, auto &&...) {
+            changesCode = error.code;
+        });
+        QCOMPARE(changesCode, ErrorCode::Unsupported);
+
+        // the signal arguments are registered metatypes (QSignalSpy stores them as QVariant)
+        QSignalSpy scanned(&service, &SpaceService::scanFinished);
+        QSignalSpy state(&service, &SpaceService::stateChanged);
+        service.requestScan();
+        QCOMPARE(scanned.count(), 1);
+        QVERIFY(!scanned.first().first().value<Error>());
+        Q_EMIT service.stateChanged(Vfs::BackendState::Offline, QStringLiteral("offline"));
+        QCOMPARE(state.first().first().value<Vfs::BackendState>(), Vfs::BackendState::Offline);
 
         SpaceServiceFactory factory = [](Account *, const SpaceRow &, ItemStore *, FileProviderHost *, QObject *parent) {
             return new FakeSpaceService(parent);

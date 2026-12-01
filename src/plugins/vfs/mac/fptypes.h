@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include "configfile.h"
+
 #include <QByteArray>
 #include <QFlags>
+#include <QMetaType>
 #include <QString>
+#include <QUuid>
 
 #include <optional>
 
@@ -15,25 +19,35 @@
  * No Objective-C here: everything behind BackendService is testable without Cocoa.
  * xpcbackendadapter_mac.mm converts between the two and static_asserts the
  * mirrored constants against the Objective-C headers and the FileProvider SDK.
+ * Items are built from the store in itemconversion.h only.
  */
 
 namespace OCC::FileProvider {
 
-/// Mirrors OCFPCapability.
+/** Mirrors OCFPCapability, which is identical to the SDK's NSFileProviderItemCapabilities raw values.
+ *
+ * As in the SDK, AllowsAddingSubItems aliases AllowsWriting and AllowsContentEnumerating
+ * aliases AllowsReading. AllowsTrashing and AllowsExcludingFromSync are declared but never set.
+ * Spell the flags type FileProvider::Capabilities where OCC is used: OCC::Capabilities is the server's.
+ */
 enum class Capability : quint32 {
-    Read = 1 << 0,
-    Write = 1 << 1,
-    Rename = 1 << 2,
-    Reparent = 1 << 3,
-    Delete = 1 << 4,
-    AddSubItems = 1 << 5,
-    Enumerate = 1 << 6,
-    Evict = 1 << 7,
+    AllowsReading = 1 << 0,
+    AllowsWriting = 1 << 1,
+    AllowsReparenting = 1 << 2,
+    AllowsRenaming = 1 << 3,
+    AllowsTrashing = 1 << 4,
+    AllowsDeleting = 1 << 5,
+    AllowsEvicting = 1 << 6,
+    AllowsExcludingFromSync = 1 << 7,
+    AllowsAddingSubItems = AllowsWriting,
+    AllowsContentEnumerating = AllowsReading,
 };
 Q_DECLARE_FLAGS(Capabilities, Capability)
 Q_DECLARE_OPERATORS_FOR_FLAGS(Capabilities)
 
-/// Mirrors OCFPContentPolicy.
+/** Mirrors OCFPContentPolicy, which is identical to the SDK's NSFileProviderContentPolicy raw values
+ * (Inherited, DownloadLazily, DownloadLazilyAndEvictOnRemoteUpdate, DownloadEagerlyAndKeepDownloaded).
+ */
 enum class ContentPolicy {
     Inherited = 0,
     Lazy = 1,
@@ -68,11 +82,17 @@ struct Item
     friend bool operator!=(const Item &a, const Item &b) { return !(a == b); }
 };
 
-/// The base version of a modify or delete ("baseVersion" dictionary on the wire).
+/// An item version: the base version of a modify or delete ("baseVersion" dictionary on the wire).
 struct ItemVersion
 {
     QByteArray contentVersion;
     QByteArray metadataVersion;
+
+    friend bool operator==(const ItemVersion &a, const ItemVersion &b)
+    {
+        return a.contentVersion == b.contentVersion && a.metadataVersion == b.metadataVersion;
+    }
+    friend bool operator!=(const ItemVersion &a, const ItemVersion &b) { return !(a == b); }
 };
 
 /// Mirrors OCFPErrorCode; None (0) means success.
@@ -123,6 +143,16 @@ inline QString workingSetId()
     return QStringLiteral("NSFileProviderWorkingSetContainerItemIdentifier");
 }
 
+/** The directory for an account's File Provider data: <ConfigFile::configPath()>fileprovider/<uuid without braces>/
+ *
+ * Ends with /. The only place the plugin builds this path. It holds items.db and the
+ * folders' stub directories, <accountDataDir>/<folderId>/ (FolderMan repeats that formula; tests pin it).
+ */
+inline QString accountDataDir(const QUuid &accountUuid)
+{
+    return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/');
+}
+
 /// Mirrors NSFileProviderItemFields (raw NSUInteger on the wire).
 namespace ItemField {
     constexpr quint64 Contents = 1ull << 0;
@@ -135,6 +165,7 @@ namespace ItemField {
     constexpr quint64 ContentModificationDate = 1ull << 7;
     constexpr quint64 FileSystemFlags = 1ull << 8;
     constexpr quint64 ExtendedAttributes = 1ull << 9;
+    constexpr quint64 TypeAndCreator = 1ull << 10;
 }
 
 /// Mirrors NSFileProviderCreateItemOptions.
@@ -156,3 +187,6 @@ namespace DeleteOption {
 }
 
 } // namespace OCC::FileProvider
+
+Q_DECLARE_METATYPE(OCC::FileProvider::Item)
+Q_DECLARE_METATYPE(OCC::FileProvider::Error)

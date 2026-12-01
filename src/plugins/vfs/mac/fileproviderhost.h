@@ -20,8 +20,8 @@ class BackendService;
  * and dials the extension; LoopbackFileProviderHost (fileproviderhost_loopback.cpp)
  * uses a plain directory and records the calls, for tests.
  *
- * Every completion is invoked exactly once, on the main thread, possibly
- * synchronously. An empty error string means success.
+ * Main-thread only. Every completion is invoked exactly once, on the main
+ * thread, possibly synchronously. An empty error string means success.
  */
 class FileProviderHost : public QObject
 {
@@ -45,7 +45,7 @@ public:
     virtual void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) = 0;
 
     /// The user-visible root directory of the domain (under ~/Library/CloudStorage).
-    virtual void domainRootPath(std::function<void(const QString &path, const QString &error)> completion) = 0;
+    virtual void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) = 0;
 
     /** Serves backend to the extension.
      *
@@ -55,7 +55,7 @@ public:
      */
     virtual void connectBackend(BackendService *backend) = 0;
 
-    /// Tells the system that the contents of a container (or the working set) changed.
+    /// Tells the system that the contents of a container changed. The backend signals workingSetId() only.
     virtual void signalEnumerator(const QString &containerId) = 0;
 
     virtual void evictItem(const QString &id, std::function<void(const Error &error)> completion) = 0;
