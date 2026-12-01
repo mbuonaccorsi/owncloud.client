@@ -155,6 +155,8 @@ int usage()
 
 int main(int argc, char *argv[])
 {
+    // a write to a descriptor whose reader went away must fail with EPIPE (StaticBackend reports it), not kill the probe
+    std::signal(SIGPIPE, SIG_IGN);
     qInstallMessageHandler(logToStderr);
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("owncloud-fpprobe"));
