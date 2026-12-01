@@ -56,6 +56,12 @@ public:
     ItemCompletion keptCompletion;
     /// every completion is invoked twice
     bool completeTwice = false;
+    /// enumerateItems answers pageItems and nextPageToken instead of the two default items
+    bool customPage = false;
+    QList<Item> pageItems;
+    QByteArray nextPageToken;
+    /// the page token of the last enumerateItems, byte for byte
+    QByteArray lastPageToken;
 
     void hello(qint64 protocolVersion, const QString &domainIdentifier, HelloCompletion completion) override
     {
@@ -72,6 +78,11 @@ public:
     void enumerateItems(const QString &containerId, const QByteArray &page, EnumerateItemsCompletion completion) override
     {
         record(QStringLiteral("enumerateItems(%1, %2)").arg(containerId, QString::fromUtf8(page)));
+        lastPageToken = page;
+        if (customPage) {
+            reply([=] { completion(error, pageItems, nextPageToken); });
+            return;
+        }
         reply([=] { completion(error, {item, item}, page.isEmpty() ? QByteArrayLiteral("page2") : QByteArray()); });
     }
 
@@ -230,6 +241,8 @@ Flag makeFlag()
 @property (atomic) int pings;
 @property (atomic) BOOL answerPings;
 @property (atomic) int progressReports;
+@property (atomic) int terminations;
+@property (atomic, copy) NSString *terminationReason;
 @end
 
 @implementation TestExtension
@@ -263,7 +276,8 @@ Flag makeFlag()
 
 - (void)terminateWithReason:(NSString *)reason
 {
-    Q_UNUSED(reason);
+    self.terminationReason = reason;
+    self.terminations = self.terminations + 1;
 }
 
 - (void)pingWithReply:(void (^)(void))reply
@@ -1083,6 +1097,453 @@ private Q_SLOTS:
         QCOMPARE(host->calls(), expected);
         host->clearCalls();
         QVERIFY(host->calls().isEmpty());
+    }
+
+    void testLoopbackDomainRoot()
+    {
+        QTemporaryDir root;
+        // a trailing slash on the test root must not double up
+        LoopbackFileProviderHost host(QStringLiteral("dom-1"), root.path() + QLatin1Char('/'), nullptr);
+        QCOMPARE(host.rootPath(), root.path() + QStringLiteral("/dom-1/"));
+        QVERIFY(!host.isDomainAdded());
+        QVERIFY(!QFileInfo::exists(host.rootPath()));
+
+        // before addDomain: an error, no path, and nothing is created
+        int calls = 0;
+        QString error;
+        QString path = QStringLiteral("unset");
+        host.domainRootPath([&](const QString &e, const QString &p) {
+            ++calls;
+            error = e;
+            path = p;
+        });
+        QCOMPARE(calls, 1);
+        QVERIFY(!error.isEmpty());
+        QVERIFY(path.isEmpty());
+        QVERIFY(!QFileInfo::exists(host.rootPath()));
+
+        // addDomain is idempotent and keeps what is in the directory
+        int added = 0;
+        QString addError;
+        host.addDomain(QStringLiteral("first"), [&](const QString &e) {
+            ++added;
+            addError = e;
+        });
+        QCOMPARE(added, 1);
+        QVERIFY(addError.isEmpty());
+        QVERIFY(QFile(host.rootPath() + QStringLiteral("file.txt")).open(QIODevice::WriteOnly));
+        host.addDomain(QStringLiteral("second"), [&](const QString &e) {
+            ++added;
+            addError = e;
+        });
+        QCOMPARE(added, 2);
+        QVERIFY(addError.isEmpty());
+        QCOMPARE(host.displayName(), QStringLiteral("second"));
+        QVERIFY(QFileInfo::exists(host.rootPath() + QStringLiteral("file.txt")));
+
+        // a failing addDomain reports it through the completion, once, and leaves the domain not added
+        QTemporaryDir blocker;
+        QFile blockingFile(blocker.path() + QStringLiteral("/plain-file"));
+        QVERIFY(blockingFile.open(QIODevice::WriteOnly));
+        blockingFile.close();
+        LoopbackFileProviderHost broken(QStringLiteral("dom"), blockingFile.fileName(), nullptr);
+        int brokenCalls = 0;
+        QString brokenError;
+        broken.addDomain(QStringLiteral("x"), [&](const QString &e) {
+            ++brokenCalls;
+            brokenError = e;
+        });
+        QCOMPARE(brokenCalls, 1);
+        QVERIFY(!brokenError.isEmpty());
+        QVERIFY(!broken.isDomainAdded());
+    }
+
+    void testLoopbackRemoveDomain()
+    {
+        QTemporaryDir root;
+        LoopbackFileProviderHost host(QStringLiteral("dom-1"), root.path(), nullptr);
+        // a neighbour in the same test root
+        LoopbackFileProviderHost other(QStringLiteral("dom-2"), root.path(), nullptr);
+        other.addDomain(QStringLiteral("other"), [](const QString &) {});
+        QVERIFY(QFile(other.rootPath() + QStringLiteral("keep.txt")).open(QIODevice::WriteOnly));
+
+        const auto removeWith = [&](FileProviderHost::RemovalMode mode, int &calls, QString &error, QString &preserved) {
+            host.removeDomain(mode, [&](const QString &e, const QString &p) {
+                ++calls;
+                error = e;
+                preserved = p;
+            });
+        };
+
+        for (const auto mode : {FileProviderHost::RemovalMode::RemoveAll, FileProviderHost::RemovalMode::PreserveDirtyUserData}) {
+            host.addDomain(QStringLiteral("d"), [](const QString &) {});
+            QVERIFY(QDir().mkpath(host.rootPath() + QStringLiteral("sub/dir")));
+            QVERIFY(QFile(host.rootPath() + QStringLiteral("sub/dir/f.txt")).open(QIODevice::WriteOnly));
+
+            int calls = 0;
+            QString error = QStringLiteral("unset");
+            QString preserved = QStringLiteral("unset");
+            removeWith(mode, calls, error, preserved);
+            // synchronous, once; a plain directory has nothing to preserve, in either mode
+            QCOMPARE(calls, 1);
+            QVERIFY(error.isEmpty());
+            QVERIFY(preserved.isEmpty());
+            QVERIFY(!QFileInfo::exists(host.rootPath()));
+            QVERIFY(!host.isDomainAdded());
+
+            // gone: the root path is an error again
+            QString rootError;
+            host.domainRootPath([&](const QString &e, const QString &) { rootError = e; });
+            QVERIFY(!rootError.isEmpty());
+        }
+
+        // the test root and the neighbour survive
+        QVERIFY(QFileInfo(root.path()).isDir());
+        QVERIFY(QFileInfo::exists(other.rootPath() + QStringLiteral("keep.txt")));
+
+        // removing again, with nothing there, still completes exactly once
+        int calls = 0;
+        QString error;
+        QString preserved;
+        removeWith(FileProviderHost::RemovalMode::RemoveAll, calls, error, preserved);
+        QCOMPARE(calls, 1);
+        QCOMPARE(host.calls().last(), QStringLiteral("removeDomain(RemoveAll)"));
+        QVERIFY(QFileInfo::exists(other.rootPath() + QStringLiteral("keep.txt")));
+    }
+
+    void testLoopbackRemoveDomainWithEmptyDomainId()
+    {
+        // DEFECT (reported, not fixed): an empty domainId makes rootPath() the test root itself, and
+        // removeDomain() then deletes the whole test root, including other domains. The test pins what
+        // should hold; QEXPECT_FAIL flips to an unexpected pass once production code refuses it.
+        QTemporaryDir root;
+        LoopbackFileProviderHost neighbour(QStringLiteral("dom-2"), root.path(), nullptr);
+        neighbour.addDomain(QStringLiteral("other"), [](const QString &) {});
+        QVERIFY(QFile(neighbour.rootPath() + QStringLiteral("keep.txt")).open(QIODevice::WriteOnly));
+
+        LoopbackFileProviderHost host(QString(), root.path(), nullptr);
+        host.addDomain(QStringLiteral("empty id"), [](const QString &) {});
+        host.removeDomain(FileProviderHost::RemovalMode::RemoveAll, [](const QString &, const QString &) {});
+
+        QEXPECT_FAIL("", "defect: removeDomain() with an empty domainId deletes the whole test root", Continue);
+        QVERIFY(QFileInfo::exists(neighbour.rootPath() + QStringLiteral("keep.txt")));
+    }
+
+    void testLoopbackCallLog()
+    {
+        QTemporaryDir root;
+        LoopbackFileProviderHost host(QStringLiteral("dom"), root.path(), nullptr);
+        QVERIFY(host.calls().isEmpty());
+
+        host.signalEnumerator(workingSetId());
+        host.signalEnumerator(rootContainerId());
+        host.signalEnumerator(QStringLiteral("folder id/with spaces"));
+        host.signalErrorResolved(ErrorCode::InsufficientQuota);
+        host.disconnectDomain(QStringLiteral("gone"), false);
+        host.reportTransferProgress(QStringLiteral("t"), -1, 0);
+        QCOMPARE(host.calls(),
+            (QStringList{
+                QStringLiteral("signalEnumerator(NSFileProviderWorkingSetContainerItemIdentifier)"),
+                QStringLiteral("signalEnumerator(NSFileProviderRootContainerItemIdentifier)"),
+                QStringLiteral("signalEnumerator(folder id/with spaces)"),
+                QStringLiteral("signalErrorResolved(InsufficientQuota)"),
+                QStringLiteral("disconnectDomain(gone, permanent)"),
+                QStringLiteral("reportTransferProgress(t, -1, 0)"),
+            }));
+
+        // clearCalls drops the log and logging continues
+        host.clearCalls();
+        host.requestDownload(QStringLiteral("a"));
+        QCOMPARE(host.calls(), QStringList{QStringLiteral("requestDownload(a)")});
+
+        // every error code has a distinct, non-empty name
+        QSet<QString> names;
+        for (int code = 0; code <= static_cast<int>(ErrorCode::DirectoryNotEmpty); ++code) {
+            const QString name = LoopbackFileProviderHost::errorCodeName(static_cast<ErrorCode>(code));
+            QVERIFY2(!name.isEmpty(), qPrintable(QString::number(code)));
+            names.insert(name);
+        }
+        QCOMPARE(names.size(), static_cast<int>(ErrorCode::DirectoryNotEmpty) + 1);
+    }
+
+    void testLoopbackCompletionsAreSynchronousAndOnce()
+    {
+        QTemporaryDir root;
+        LoopbackFileProviderHost host(QStringLiteral("dom"), root.path(), nullptr);
+        int count = 0;
+        // each completion has run when the call returns, and never runs again later
+        host.addDomain(QStringLiteral("d"), [&](const QString &) { ++count; });
+        QCOMPARE(count, 1);
+        host.domainRootPath([&](const QString &, const QString &) { ++count; });
+        QCOMPARE(count, 2);
+        host.evictItem(QStringLiteral("x"), [&](const Error &e) {
+            QVERIFY(!e);
+            ++count;
+        });
+        QCOMPARE(count, 3);
+        host.removeDomain(FileProviderHost::RemovalMode::RemoveAll, [&](const QString &, const QString &) { ++count; });
+        QCOMPARE(count, 4);
+        QTest::qWait(50);
+        QCOMPARE(count, 4);
+    }
+
+    void testLoopbackConnectBackendSignals()
+    {
+        QTemporaryDir root;
+        LoopbackFileProviderHost host(QStringLiteral("dom"), root.path(), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        // nothing connected: nullptr is recorded but is not a disconnect
+        host.connectBackend(nullptr);
+        QCOMPARE(disconnected.count(), 0);
+        QCOMPARE(host.backend(), static_cast<BackendService *>(nullptr));
+
+        FakeBackend first;
+        FakeBackend second;
+        host.connectBackend(&first);
+        host.connectBackend(&second);
+        QCOMPARE(host.backend(), &second);
+        QCOMPARE(connected.count(), 2);
+        QCOMPARE(disconnected.count(), 0);
+
+        host.connectBackend(nullptr);
+        host.connectBackend(nullptr);
+        QCOMPARE(disconnected.count(), 1);
+        QCOMPARE(host.backend(), static_cast<BackendService *>(nullptr));
+        QCOMPARE(host.calls(),
+            (QStringList{
+                QStringLiteral("connectBackend(nullptr)"),
+                QStringLiteral("connectBackend()"),
+                QStringLiteral("connectBackend()"),
+                QStringLiteral("connectBackend(nullptr)"),
+                QStringLiteral("connectBackend(nullptr)"),
+            }));
+    }
+
+    void testLargePageRoundTrips()
+    {
+        constexpr int count = 5000;
+        Item item = sampleItem();
+        for (int i = 0; i < count; ++i) {
+            item.id = QStringLiteral("id-%1").arg(i);
+            item.name = QStringLiteral("file-%1.txt").arg(i);
+            item.size = i;
+            _backend->pageItems.append(item);
+        }
+        _backend->customPage = true;
+        _backend->nextPageToken = QByteArrayLiteral("more");
+
+        auto done = makeFlag();
+        __block NSArray *items = nil;
+        __block NSData *next = nil;
+        __block NSError *err = nil;
+        [proxy() enumerateItemsInContainer:OCFPRootContainerId
+                                      page:nil
+                                     reply:^(NSArray<NSDictionary *> *replyItems, NSData *nextPage, NSError *error) {
+                                         items = replyItems;
+                                         next = nextPage;
+                                         err = error;
+                                         *done = true;
+                                     }];
+        QTRY_VERIFY_WITH_TIMEOUT(done->load(), 10000);
+        // a page this size must arrive whole, or fail cleanly; it must not arrive truncated
+        if (err) {
+            QVERIFY(!items);
+            QVERIFY(!next);
+            QCOMPARE(*_proxyErrors, 0);
+            QSKIP("the transport refused a page of 5000 items, with an error");
+        }
+        QCOMPARE(static_cast<int>(items.count), count);
+        QCOMPARE(*Xpc::itemFromDictionary(items[0]), _backend->pageItems.first());
+        QCOMPARE(*Xpc::itemFromDictionary(items[count - 1]), _backend->pageItems.last());
+        QCOMPARE(QByteArray::fromNSData(next), QByteArrayLiteral("more"));
+    }
+
+    void testUnicodeNamesSurviveByteExact()
+    {
+        // NFD, NFC, combining marks, emoji, a lone-surrogate-free astral char, an embedded space
+        const QStringList names = {
+            QString::fromUtf8("Ame\xCC\x81lie.txt"), // NFD: e + U+0301
+            QString::fromUtf8("Am\xC3\xA9lie.txt"), // NFC
+            QString::fromUtf8("\xE3\x81\x8B\xE3\x82\x99.txt"), // ka + combining dakuten, NFD
+            QString::fromUtf8("\xF0\x9F\x93\x81 folder \xF0\x9D\x95\x8F"),
+            QString::fromUtf8("tab\tname and trailing space "),
+        };
+        QList<Item> sent;
+        for (const QString &name : names) {
+            Item item = sampleItem();
+            item.name = name;
+            item.id = name;
+            sent.append(item);
+        }
+        _backend->customPage = true;
+        _backend->pageItems = sent;
+
+        auto done = makeFlag();
+        __block NSArray *items = nil;
+        [proxy() enumerateItemsInContainer:OCFPRootContainerId
+                                      page:nil
+                                     reply:^(NSArray<NSDictionary *> *replyItems, NSData *, NSError *) {
+                                         items = replyItems;
+                                         *done = true;
+                                     }];
+        QTRY_VERIFY(done->load());
+        QCOMPARE(static_cast<int>(items.count), names.size());
+        for (int i = 0; i < names.size(); ++i) {
+            const auto back = Xpc::itemFromDictionary(items[i]);
+            QVERIFY(back);
+            // byte-exact: no normalisation on the way
+            QCOMPARE(back->name.toUtf8(), names[i].toUtf8());
+            QCOMPARE(back->id.toUtf8(), names[i].toUtf8());
+        }
+        // NFD and NFC stay distinct
+        QVERIFY(Xpc::itemFromDictionary(items[0])->name != Xpc::itemFromDictionary(items[1])->name);
+        QCOMPARE(QString::fromNSString(Xpc::toDictionary(sent[0])[OCFPItemFilenameKey]).toUtf8(), names[0].toUtf8());
+    }
+
+    void testPageTokenSemantics()
+    {
+        _backend->customPage = true;
+        id<OCFPBackendProtocol> backend = proxy();
+
+        const auto enumerate = [&](NSData *page, NSData *__strong *next) {
+            auto done = makeFlag();
+            __block NSData *received = nil;
+            [backend enumerateItemsInContainer:OCFPRootContainerId
+                                          page:page
+                                         reply:^(NSArray<NSDictionary *> *, NSData *nextPage, NSError *) {
+                                             received = nextPage;
+                                             *done = true;
+                                         }];
+            QTRY_VERIFY(done->load());
+            *next = received;
+        };
+
+        // an empty nextPage means "no more": nil on the wire, not empty data
+        NSData *next = [NSData dataWithBytes:"x" length:1];
+        _backend->nextPageToken = QByteArray();
+        enumerate(nil, &next);
+        QVERIFY(next == nil);
+
+        // a non-empty token arrives byte-exact, also with NULs and non-UTF-8 bytes
+        const QByteArray binary("\x00\xFF\x80tok\x00", 7);
+        _backend->nextPageToken = binary;
+        enumerate(nil, &next);
+        QVERIFY(next != nil);
+        QCOMPARE(QByteArray::fromNSData(next), binary);
+
+        // the incoming token reaches the backend byte-exact; nil and empty data both mean "first page"
+        enumerate(binary.toNSData(), &next);
+        QCOMPARE(_backend->lastPageToken, binary);
+        enumerate(nil, &next);
+        QVERIFY(_backend->lastPageToken.isNull() || _backend->lastPageToken.isEmpty());
+        enumerate([NSData data], &next);
+        QVERIFY(_backend->lastPageToken.isEmpty());
+    }
+
+    void testHostIgnoresProgressAndTerminationWhileDisconnected()
+    {
+        HostFixture fixture;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        // never dialled
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+        host.requestExtensionTermination(QStringLiteral("before"));
+        QCOMPARE(fixture.obtains->load(), 0);
+
+        host.connectBackend(&backend);
+        QTRY_COMPARE(connected.count(), 1);
+
+        // positive control: connected, both reach the extension
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+        host.requestExtensionTermination(QStringLiteral("while connected"));
+        QTRY_COMPARE(fixture.extension.progressReports, 1);
+        QTRY_COMPARE(fixture.extension.terminations, 1);
+        QCOMPARE(QString::fromNSString(fixture.extension.terminationReason), QStringLiteral("while connected"));
+
+        // lost connection: nothing is sent, and nothing re-dials
+        [fixture.extension.accepted invalidate];
+        QTRY_COMPARE(disconnected.count(), 1);
+        for (int i = 0; i < 5; ++i) {
+            host.reportTransferProgress(QStringLiteral("t"), i, 5);
+            host.requestExtensionTermination(QStringLiteral("while disconnected"));
+        }
+        QTest::qWait(300);
+        QCOMPARE(fixture.extension.progressReports, 1);
+        QCOMPARE(fixture.extension.terminations, 1);
+        QCOMPARE(fixture.obtains->load(), 1);
+
+        // after connectBackend(nullptr) as well
+        host.connectBackend(nullptr);
+        host.reportTransferProgress(QStringLiteral("t"), 9, 9);
+        host.requestExtensionTermination(QStringLiteral("no backend"));
+        QTest::qWait(100);
+        QCOMPARE(fixture.extension.progressReports, 1);
+        QCOMPARE(fixture.extension.terminations, 1);
+    }
+
+    void testHostConnectBackendNullptrMidDial()
+    {
+        HostFixture fixture;
+        fixture.hold = true;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend first;
+        FakeBackend second;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        host.connectBackend(&first);
+        QCOMPARE(fixture.obtains->load(), 1);
+        host.connectBackend(nullptr);
+        // never established: nothing to disconnect
+        QCOMPARE(disconnected.count(), 0);
+
+        // no backend: the bell dials nothing, and the late connection is dropped unused
+        fixture.ringBell();
+        QTest::qWait(300);
+        QCOMPARE(fixture.obtains->load(), 1);
+        fixture.release();
+        QTest::qWait(300);
+        QCOMPARE(connected.count(), 0);
+        QCOMPARE(fixture.extension.pings, 0);
+        host.reportTransferProgress(QStringLiteral("t"), 1, 2);
+        QCOMPARE(fixture.extension.progressReports, 0);
+
+        // the next connectBackend() starts a fresh dial with the new backend
+        fixture.hold = false;
+        host.connectBackend(&second);
+        QTRY_COMPARE(connected.count(), 1);
+        QCOMPARE(fixture.obtains->load(), 2);
+        QCOMPARE(disconnected.count(), 0);
+    }
+
+    void testHostConnectBackendNullptrWhenConnectedDisconnectsOnce()
+    {
+        HostFixture fixture;
+        setMacFileProviderHostSeam(fixture.seam());
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+        QSignalSpy disconnected(&host, &FileProviderHost::backendDisconnected);
+
+        host.connectBackend(&backend);
+        QTRY_COMPARE(connected.count(), 1);
+        host.connectBackend(nullptr);
+        QCOMPARE(disconnected.count(), 1);
+        host.connectBackend(nullptr);
+        QCOMPARE(disconnected.count(), 1);
+
+        // the bell no longer dials
+        fixture.ringBell();
+        QTest::qWait(300);
+        QCOMPARE(fixture.obtains->load(), 1);
+        QCOMPARE(connected.count(), 1);
     }
 
     void testHostConnectsAndServesBackend()
