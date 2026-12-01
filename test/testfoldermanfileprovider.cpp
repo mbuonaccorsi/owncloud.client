@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "accountmanager.h"
 #include "accountstate.h"
 #include "common/vfs.h"
 #include "configfile.h"
@@ -507,6 +508,275 @@ private Q_SLOTS:
         QCOMPARE(folder->definition().virtualFilesMode(), Vfs::MacFileProvider);
         QCOMPARE(folder->vfs().mode(), Vfs::MacFileProvider);
         QVERIFY(folder->isReady());
+    }
+
+    void testSettingsRoundTripAcrossRestart()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        const QString spaceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+        Folder *folder = addFileProviderFolder(accountState.get(), spaceId, QStringLiteral("Roundtrip"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        const QByteArray folderId = folder->id();
+        const QString stub = expectedStubPath(account->uuid(), folderId);
+        const QString visible = folder->userVisiblePath();
+        QVERIFY(!visible.isEmpty());
+
+        // what the settings hold, before and after a restart: the mode, the stub and a relative journal name, and
+        // never the directory the plugin presents (in production ~/Library/CloudStorage/...)
+        const auto verifySettings = [&] {
+            auto settings = ConfigFile::makeQSettings();
+            QCOMPARE(settings.value(folderSettingsKey(account, folderId, QStringLiteral("virtualFilesMode"))).toString(), QStringLiteral("macfileprovider"));
+            QCOMPARE(settings.value(folderSettingsKey(account, folderId, QStringLiteral("localPath"))).toString(), stub);
+            const QString journalPath = settings.value(folderSettingsKey(account, folderId, QStringLiteral("journalPath"))).toString();
+            QVERIFY(!journalPath.isEmpty());
+            QVERIFY(!QFileInfo(journalPath).isAbsolute());
+            QCOMPARE(journalPath, SyncJournalDb::makeDbName(stub));
+
+            settings.beginGroup(QStringLiteral("Accounts/%1/Folders/%2").arg(account->groupIndex(), QString::fromUtf8(folderId)));
+            const QStringList keys = settings.allKeys();
+            QVERIFY(keys.contains(QStringLiteral("localPath")));
+            for (const QString &key : keys) {
+                const QString value = settings.value(key).toString();
+                QVERIFY2(!value.contains(_testRoot.path()), qPrintable(key + QStringLiteral(" = ") + value));
+                QVERIFY2(!value.contains(QStringLiteral("CloudStorage")), qPrintable(key + QStringLiteral(" = ") + value));
+            }
+        };
+        verifySettings();
+
+        // quit and launch
+        folderMan->shutdown();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        verifySettings();
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+
+        Folder *reloaded = folderMan->folder(account->uuid(), spaceId);
+        QVERIFY(reloaded);
+        QCOMPARE(reloaded->definition().virtualFilesMode(), Vfs::MacFileProvider);
+        QCOMPARE(reloaded->definition().localPath(), stub);
+        QVERIFY(reloaded->userVisiblePath().isEmpty());
+        QTRY_VERIFY(reloaded->isReady());
+        QCOMPARE(reloaded->userVisiblePath(), visible);
+
+        // and another restart
+        folderMan->shutdown();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        verifySettings();
+    }
+
+    void testSyncStateFollowsConditionsWithPrecedence()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        const QString spaceId = QStringLiteral("space-state");
+
+        FolderMan *folderMan = TestUtils::folderMan();
+        // the server doesn't serve any space yet
+        Folder *folder = addFileProviderFolder(accountState.get(), spaceId, QStringLiteral("State"));
+        QVERIFY(folder);
+
+        // not started yet: only the pause shows
+        QVERIFY(!folder->isReady());
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::NotYetStarted);
+        QTRY_COMPARE(folder->syncResult().status(), SyncResult::Success);
+
+        // its space is gone (the spaces aren't loaded yet): Unavailable, announced like before
+        QSignalSpy stateChanged(folder, &Folder::syncStateChange);
+        QSignalSpy canSyncChanged(folder, &Folder::canSyncChanged);
+        folder->setAvailable(false);
+        QVERIFY(!folder->isAvailable());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+        QVERIFY(!folder->syncResult().errorStrings().isEmpty());
+        QCOMPARE(stateChanged.count(), 1);
+        QVERIFY(canSyncChanged.count() >= 1);
+
+        // launch again: FolderMan listens to the account's spaces now, and the folder's space is unknown
+        folderMan->shutdown();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        folder = folderMan->folder(account->uuid(), spaceId);
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QVERIFY(!folder->isAvailable());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+
+        // Paused wins over Unavailable, and the pause ending reveals it again
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+
+        // the space arrives while paused: still Paused, then Success
+        folder->setSyncPaused(true);
+        QVERIFY(serveDrives(account, {{spaceId, Utility::concatUrlPath(account->url(), QStringLiteral("/dav/spaces/") + spaceId)}}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(folder->isAvailable());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        QVERIFY(!folder->canSync());
+    }
+
+    void testSetupErrorIsKept()
+    {
+        auto accountState = createDummyAccount();
+        // the plugin can't start: no File Provider backend
+        const QByteArray root = qgetenv(testRootEnv);
+        qunsetenv(testRootEnv);
+        auto restoreRoot = qScopeGuard([root] { qputenv(testRootEnv, root); });
+
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Broken"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->hasSetupError());
+        QVERIFY(!folder->isReady());
+
+        // no condition replaces it
+        folder->setAvailable(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::SetupError);
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::SetupError);
+        QVERIFY(!folder->definition().paused());
+    }
+
+    void testClassicSyncStateUnchanged()
+    {
+        auto accountState = createDummyAccount();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+
+        Folder *folder = folderMan->addFolder(accountState.get(), TestUtils::createDummyFolderDefinition(accountState->account(), dir.path()));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::NotYetStarted);
+
+        QSignalSpy stateChanged(folder, &Folder::syncStateChange);
+        QSignalSpy canSyncChanged(folder, &Folder::canSyncChanged);
+        folder->setAvailable(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+        QVERIFY(!folder->syncResult().errorStrings().isEmpty());
+        QCOMPARE(stateChanged.count(), 1);
+        QCOMPARE(canSyncChanged.count(), 1);
+
+        // a classic folder has no precedence: resuming goes to NotYetStarted whatever the space is doing
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::NotYetStarted);
+    }
+
+    void testClassicFolderFromGuiUnchanged()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        const QString spaceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString localPath = dir.path() + QStringLiteral("/classic");
+
+        auto description = connectionDescription(account, spaceId, QStringLiteral("Classic"), false);
+        description.localPath = localPath;
+        folderMan->addFolderFromGui(accountState.get(), description);
+
+        Folder *folder = folderMan->folder(account->uuid(), spaceId);
+        QVERIFY(folder);
+        QCOMPARE(folder->definition().virtualFilesMode(), Vfs::Off);
+        QVERIFY(folder->vfs().usesSyncEngine());
+        // the local path is the requested one, the journal sits in it under the usual name
+        QCOMPARE(folder->definition().localPath(), localPath + QLatin1Char('/'));
+        QVERIFY(QFileInfo(localPath).isDir());
+        QCOMPARE(folder->definition().journalPath(), SyncJournalDb::makeDbName(folder->definition().localPath()));
+        QVERIFY(QFileInfo::exists(folder->definition().absoluteJournalPath()));
+        QVERIFY(!folder->definition().localPath().contains(QStringLiteral("fileprovider")));
+        // the selective sync list of the request is applied
+        QCOMPARE(folder->selectiveSyncExclusions(), QSet<QString>{QStringLiteral("excluded/")});
+
+        // removing it removes neither the local folder nor anything in the stub area
+        folderMan->removeFolderFromGui(folder);
+        QVERIFY(QFileInfo(localPath).isDir());
+    }
+
+    void testAccountRemovalForgetsKeptDefinitions()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+
+        // the account has nothing but a File Provider definition the last launch couldn't load
+        FolderDefinition kept(account->davUrl(), QStringLiteral("space-kept"), QStringLiteral("Kept"));
+        kept.setVirtualFilesMode(Vfs::MacFileProvider);
+        kept.setLocalPath(expectedStubPath(account->uuid(), kept.id()));
+        saveDefinition(account, kept);
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+
+        Q_EMIT AccountManager::instance()->accountRemoved(accountState.get());
+
+        // the account is gone for the tracking: its space is an ordinary one now, offered like any other
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-kept"), kept.webDavUrl()}}));
+        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(!unsynced.isEmpty());
+        QCOMPARE(unsynced.last().at(1).toInt(), 1);
+        QCOMPARE(unsynced.last().at(2).toInt(), 1);
+    }
+
+    void testAccountRemovalDeletesStubsOfLoadedFolders()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        FolderMan *folderMan = TestUtils::folderMan();
+        const QString spaceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+        Folder *folder = addFileProviderFolder(accountState.get(), spaceId, QStringLiteral("Loaded"));
+        QVERIFY(folder);
+        const QString stub = folder->definition().localPath();
+        const QString journal = folder->definition().absoluteJournalPath();
+        const QString itemsDb = accountDataDir(account->uuid()) + QStringLiteral("items.db");
+        QVERIFY(writeFile(itemsDb));
+
+        FolderDefinition kept(account->davUrl(), QStringLiteral("space-kept"), QStringLiteral("Kept"));
+        kept.setVirtualFilesMode(Vfs::MacFileProvider);
+        kept.setLocalPath(expectedStubPath(account->uuid(), kept.id()));
+        saveDefinition(account, kept);
+
+        // launch: the loaded folder comes back, the kept definition doesn't
+        folderMan->shutdown();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        QVERIFY(folderMan->folder(account->uuid(), spaceId));
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+        QVERIFY(QFileInfo(stub).isDir());
+        QVERIFY(QFileInfo::exists(journal));
+        const QString keptStub = kept.localPath();
+
+        Q_EMIT AccountManager::instance()->accountRemoved(accountState.get());
+
+        QVERIFY(!folderMan->folder(account->uuid(), spaceId));
+        QVERIFY(!QFileInfo::exists(stub));
+        QVERIFY(!QFileInfo::exists(journal));
+        // only loaded folders are cleaned up, the account's directory and the kept definition's stub stay
+        QVERIFY(QFileInfo(accountDataDir(account->uuid())).isDir());
+        QVERIFY(QFileInfo::exists(itemsDb));
+        QVERIFY(QFileInfo(keptStub).isDir());
+
+        // the kept space is forgotten, too
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-kept"), kept.webDavUrl()}}));
+        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(!unsynced.isEmpty());
+        QCOMPARE(unsynced.last().at(1).toInt(), 1);
     }
 
     void testClassicFolderUnchanged()
