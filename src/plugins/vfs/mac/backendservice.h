@@ -52,8 +52,9 @@ namespace OCC::FileProvider {
  *   tagData, favoriteRank, creationDate, fileSystemFlags, extendedAttributes and
  *   typeAndCreator; contentModificationDate alone is stored in mtime without a
  *   server call.
- * - shouldFetchContent is false, except when a 412 conflict reply returns the
- *   server's item (plan §4.7 row 1).
+ * - shouldFetchContent is false except when a 412 conflict reply returns the
+ *   server's item (plan §4.7 row 1), or when the post-upload depth-0 PROPFIND
+ *   etag differs from the PUT's returned etag (ruling 13).
  */
 class BackendService
 {
