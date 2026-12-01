@@ -1,0 +1,682 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 ownCloud GmbH
+#
+# Repeatable checks for the macOS File Provider packaging and the development signing,
+# installing and branding scripts (W1-D): admin/osx/{sign_dev,install_dev,setup_dev_branding}.sh,
+# cmake/modules/OCMacDevSign.cmake and the extension's Info.plist / entitlements wiring.
+#
+# Usage: test_dev_packaging.sh [stage...]
+#   scripts     (default) sign_dev.sh, install_dev.sh, setup_dev_branding.sh against synthetic
+#               bundles and a throwaway git worktree: seconds, needs nothing built
+#   configure   scratch CMake configures (no client build) and an xcodebuild of the extension
+#               with exactly the command line CMake generated, for several team/identity
+#               settings: Info.plist, entitlements, peer team: a minute or two
+#   build       the real bundle in $OC_TEST_BUILD_DIR after the mac_sign_dev target (ad hoc only):
+#               signed entitlements of the extension, the app and Finder Sync
+#   toggle      BUILD_FILE_PROVIDER ON -> OFF in $OC_TEST_BUILD_DIR: leftovers are removed, and
+#               kept when "mac" is requested explicitly. REWRITES that build dir's configuration
+#               (restored to ON at the end) and rebuilds: slow
+#   all         every stage
+#
+# Env:
+#   OC_TEST_BUILD_DIR  an already configured and built dir with BUILD_FILE_PROVIDER=ON and
+#                      OC_CODESIGN_IDENTITY=- (default: <checkout>/build-fp); stages build, toggle
+#   OC_DEPS_DIR        the shared Conan deps with oc-build.sh (default: <main checkout>/build-deps);
+#                      stages configure, build, toggle
+#   OC_TEST_KEEP=1     keep the scratch directory
+#
+# Nothing here launches an app, runs pluginkit, installs outside the scratch directory or signs
+# with anything but the ad hoc identity: sign_dev.sh runs against a stub codesign when it is given
+# an identity name. Exit status is the number of failed checks (capped at 100).
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(cd "$here/../.." && pwd -P)"
+main_root="$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd -P)"
+deps="${OC_DEPS_DIR:-$main_root/build-deps}"
+build_dir="${OC_TEST_BUILD_DIR:-$root/build-fp}"
+work="$(mktemp -d "${TMPDIR:-/tmp}/oc-dev-packaging.XXXXXX")"
+work="$(cd "$work" && pwd -P)"
+worktree=""
+
+cleanup() {
+    if [ -n "$worktree" ]; then
+        git -C "$root" worktree remove --force "$worktree" >/dev/null 2>&1
+        git -C "$root" worktree prune
+    fi
+    if [ "${OC_TEST_KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
+}
+trap cleanup EXIT
+
+PB=/usr/libexec/PlistBuddy
+passed=0; failed=0; skipped=0
+RC=0; OUT=""
+
+pass() { passed=$((passed + 1)); }
+fail() { failed=$((failed + 1)); printf 'FAIL: %s\n' "$1" >&2; [ -z "${2:-}" ] || printf '      %s\n' "$2" >&2; }
+skip() { skipped=$((skipped + 1)); printf 'SKIP: %s\n' "$1"; }
+section() { printf '\n== %s\n' "$1"; }
+
+# run <command...>: RC and OUT (stdout and stderr) of the command
+run() { OUT="$("$@" 2>&1)"; RC=$?; }
+
+assert_eq() { # name expected actual
+    if [ "$2" = "$3" ]; then pass; else fail "$1" "expected '$2', got '$3'"; fi
+}
+assert_contains() { # name text needle
+    case "$2" in *"$3"*) pass ;; *) fail "$1" "expected to contain '$3', got: $2" ;; esac
+}
+assert_not_contains() {
+    case "$2" in *"$3"*) fail "$1" "must not contain '$3', got: $2" ;; *) pass ;; esac
+}
+assert_rc_ok() { if [ "$RC" -eq 0 ]; then pass; else fail "$1" "exit $RC: $OUT"; fi; }
+assert_rc_refused() { # name [message fragment]
+    if [ "$RC" -eq 0 ]; then fail "$1" "expected a refusal, exit 0: $OUT"; return; fi
+    if [ -n "${2:-}" ]; then assert_contains "$1 (message)" "$OUT" "$2"; else pass; fi
+}
+assert_exists() { if [ -e "$2" ]; then pass; else fail "$1" "missing: $2"; fi; }
+assert_absent() { if [ -e "$2" ] || [ -L "$2" ]; then fail "$1" "must not exist: $2"; else pass; fi; }
+
+# plist_get <plist> <:Key:Path>: prints the value, status 1 when the key is absent
+plist_get() { "$PB" -c "Print $2" "$1" 2>/dev/null; }
+# plist_assert <name> <plist> <:Key:Path> <expected>: the key exists and has exactly this value
+plist_assert() {
+    local value
+    if value="$(plist_get "$2" "$3")"; then assert_eq "$1" "$4" "$value"; else fail "$1" "$3 is missing in $2"; fi
+}
+# ent_dump <signed code> <out file>: its entitlements as a plist, empty file when it has none
+ent_dump() { codesign -d --entitlements :- "$1" >"$2" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------------------------
+# Synthetic bundles
+# ---------------------------------------------------------------------------------------------
+
+mkdir -p "$work/bin" "$work/stub" "$work/nolaunch"
+
+# A Mach-O that records that it was started. It is every bundle's executable, so a test
+# would notice an installer or signer launching the app.
+LAUNCH_MARKER="$work/LAUNCHED"
+cat > "$work/launcher.c" <<'C'
+#include <stdio.h>
+int main(void) { FILE *f = fopen(MARKER, "a"); if (f) { fputs("started\n", f); fclose(f); } return 0; }
+C
+cc -DMARKER="\"$LAUNCH_MARKER\"" -o "$work/bin/launcher" "$work/launcher.c" 2>"$work/cc.err" || { cat "$work/cc.err" >&2; echo "cannot compile the launcher stub (needs Xcode command line tools)" >&2; exit 100; }
+
+# Commands that would start or register something: only recorded, and they fail.
+for cmd in open launchctl pluginkit lsregister osascript killall fileproviderctl; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$cmd" "$work/LAUNCH_CALLS" > "$work/nolaunch/$cmd"
+    chmod +x "$work/nolaunch/$cmd"
+done
+
+# codesign stand-in for sign_dev.sh: records every call; -dv reports $STUB_TEAM as the signed team.
+cat > "$work/stub/codesign" <<'SH'
+#!/bin/sh
+echo "$*" >> "$STUB_LOG"
+if [ "$1" = "-dv" ]; then
+    echo "Executable=/stub" >&2
+    echo "TeamIdentifier=${STUB_TEAM:-not set}" >&2
+fi
+exit 0
+SH
+chmod +x "$work/stub/codesign"
+
+# mkbundle <dir> <name> <bundle id> <mode>
+#   mode: plain       the app only
+#         ext:<team>  with FileProviderExt.appex built for peer team <team> ("" = ad hoc), plus
+#                     a Finder Sync appex, which has no OCFPTeamIdentifier, and a loose plugin
+#         ext:NONE    FileProviderExt.appex without an OCFPTeamIdentifier key
+# Creates <dir>/<name>.app and <dir>/ents (the entitlements dir sign_dev.sh expects).
+write_entitlements() { # file sandbox(true|false) group
+    {
+        echo '<?xml version="1.0" encoding="UTF-8"?>'
+        echo '<plist version="1.0"><dict>'
+        if [ "$2" = true ]; then echo '<key>com.apple.security.app-sandbox</key><true/>'; fi
+        echo "<key>com.apple.security.application-groups</key><array><string>$3</string></array>"
+        echo '</dict></plist>'
+    } > "$1"
+}
+mkapp_dir() { # dir bundle-name exec-name id
+    mkdir -p "$1/Contents/MacOS"
+    cp "$work/bin/launcher" "$1/Contents/MacOS/$3"
+    "$PB" -c "Add :CFBundleExecutable string $3" -c "Add :CFBundleIdentifier string $4" \
+        -c "Add :CFBundlePackageType string $5" "$1/Contents/Info.plist" >/dev/null
+}
+mkbundle() {
+    local dir="$1" name="$2" id="$3" mode="$4" app
+    app="$dir/$name.app"
+    mkdir -p "$dir/ents"
+    mkapp_dir "$app" "$name" "$name" "$id" APPL
+    write_entitlements "$dir/ents/app.entitlements" false "ABCDE12345.$id"
+    mkdir -p "$app/Contents/Resources"; echo data > "$app/Contents/Resources/data.txt"
+    case "$mode" in
+        plain) ;;
+        ext:*)
+            mkapp_dir "$app/Contents/PlugIns/FileProviderExt.appex" x FileProviderExt "$id.FileProviderExt" XPC!
+            mkapp_dir "$app/Contents/PlugIns/FinderSyncExt.appex" x FinderSyncExt "$id.FinderSyncExt" XPC!
+            if [ "${mode#ext:}" != NONE ]; then
+                "$PB" -c "Add :OCFPTeamIdentifier string ${mode#ext:}" "$app/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist" >/dev/null
+            fi
+            cp "$work/bin/launcher" "$app/Contents/PlugIns/vfs_plugin.so"
+            write_entitlements "$dir/ents/FileProviderExt.entitlements" true "ABCDE12345.$id"
+            write_entitlements "$dir/ents/FinderSyncExt.entitlements" true "ABCDE12345.$id"
+            ;;
+        *) echo "bad mode $mode" >&2; exit 100 ;;
+    esac
+}
+
+# sign_log_calls: the codesign calls that sign (not -dv / --verify)
+sign_calls() { grep -c -- '--sign' "$STUB_LOG" 2>/dev/null || true; }
+
+# ---------------------------------------------------------------------------------------------
+# sign_dev.sh
+# ---------------------------------------------------------------------------------------------
+
+test_sign_dev() {
+    section "sign_dev.sh"
+    local sign="$here/sign_dev.sh" d app out
+    export STUB_LOG="$work/stub.log"
+
+    # stub_sign <app> <identity> <ents>: runs sign_dev.sh with the stub codesign first on PATH
+    stub_sign() { : > "$STUB_LOG"; run env PATH="$work/stub:$PATH" "$sign" "$@"; }
+
+    # -- usage and argument errors: nothing is signed
+    d="$work/sd-usage"; mkbundle "$d" App com.example.dev plain; app="$d/App.app"
+    stub_sign; assert_rc_refused "no arguments are refused" "usage"
+    stub_sign "$app" "-"; assert_rc_refused "two arguments are refused" "usage"
+    stub_sign "$d/Missing.app" - "$d/ents"; assert_rc_refused "a non-bundle is refused" "not an app bundle"
+    rm "$d/ents/app.entitlements"
+    stub_sign "$app" - "$d/ents"; assert_rc_refused "missing app.entitlements is refused" "missing"
+    assert_eq "usage errors call no codesign" "0" "$(wc -l < "$STUB_LOG" | tr -d ' ')"
+
+    # -- pre-flight refusals: all before the first codesign call
+    d="$work/sd-adhoc-team"; mkbundle "$d" App com.example.dev ext:ABCDE12345; app="$d/App.app"
+    stub_sign "$app" - "$d/ents"
+    assert_rc_refused "ad hoc identity with an extension built for a team is refused" "built to require team ABCDE12345, but the identity is ad hoc"
+    assert_eq "ad hoc vs team: no codesign call" "0" "$(wc -l < "$STUB_LOG" | tr -d ' ')"
+
+    d="$work/sd-real-empty"; mkbundle "$d" App com.example.dev ext:""; app="$d/App.app"
+    stub_sign "$app" "Fake Identity" "$d/ents"
+    assert_rc_refused "a real identity with an extension built for ad hoc is refused" "built for ad hoc signing (no peer team), but the identity is 'Fake Identity'"
+    assert_eq "real vs empty: no codesign call" "0" "$(wc -l < "$STUB_LOG" | tr -d ' ')"
+
+    d="$work/sd-noent"; mkbundle "$d" App com.example.dev ext:""; app="$d/App.app"
+    rm "$d/ents/FileProviderExt.entitlements"
+    stub_sign "$app" - "$d/ents"
+    assert_rc_refused "an appex without configured entitlements is refused" "no entitlements for FileProviderExt.appex"
+    assert_eq "missing entitlements: no codesign call" "0" "$(wc -l < "$STUB_LOG" | tr -d ' ')"
+
+    # the refusal is decided for every appex before any is signed: Finder Sync sorts after
+    # FileProviderExt, so a pre-flight that signed as it went would already have signed one
+    d="$work/sd-noent-2nd"; mkbundle "$d" App com.example.dev ext:""; app="$d/App.app"
+    rm "$d/ents/FinderSyncExt.entitlements"
+    stub_sign "$app" - "$d/ents"
+    assert_rc_refused "a second appex without entitlements is refused" "no entitlements for FinderSyncExt.appex"
+    assert_eq "second appex: still no codesign call" "0" "$(wc -l < "$STUB_LOG" | tr -d ' ')"
+
+    # -- stubbed success: the order and shape of the signing calls
+    d="$work/sd-ok"; mkbundle "$d" App com.example.dev ext:ABCDE12345; app="$d/App.app"
+    STUB_TEAM=ABCDE12345 stub_sign "$app" "Fake Identity" "$d/ents"
+    assert_rc_ok "real identity, matching signed team: success"
+    assert_contains "success is reported" "$OUT" "Signed $app with 'Fake Identity'"
+    local signs; signs="$(grep -- '--sign' "$STUB_LOG")"
+    assert_eq "three components and the app are signed" "4" "$(printf '%s\n' "$signs" | wc -l | tr -d ' ')"
+    assert_contains "extension signed first, with its own entitlements" \
+        "$(printf '%s\n' "$signs" | sed -n 1p)" "--entitlements $d/ents/FileProviderExt.entitlements $app/Contents/PlugIns/FileProviderExt.appex"
+    assert_contains "Finder Sync gets its entitlements back" \
+        "$(printf '%s\n' "$signs" | sed -n 2p)" "--entitlements $d/ents/FinderSyncExt.entitlements $app/Contents/PlugIns/FinderSyncExt.appex"
+    assert_eq "loose plugin signed after the extensions, without entitlements" \
+        "--force --sign Fake Identity --timestamp=none $app/Contents/PlugIns/vfs_plugin.so" "$(printf '%s\n' "$signs" | sed -n 3p)"
+    assert_contains "the app is signed last, with the app entitlements" \
+        "$(printf '%s\n' "$signs" | sed -n 4p)" "--entitlements $d/ents/app.entitlements $app"
+    assert_eq "the main executable is not signed on its own" "0" "$(grep -c -- "--sign.* $app/Contents/MacOS/App\$" "$STUB_LOG")"
+    assert_eq "the appex executable is not signed on its own" "0" "$(grep -c -- "--sign.*/FileProviderExt.appex/Contents/MacOS" "$STUB_LOG")"
+    assert_eq "no --deep and no hardened runtime while signing" "0" "$(printf '%s\n' "$signs" | grep -c -e '--deep' -e 'runtime' -e '--options')"
+    assert_contains "the result is verified strictly at the end" "$(tail -1 "$STUB_LOG")" "--verify --strict --deep $app"
+
+    # trailing slash on the bundle
+    STUB_TEAM=ABCDE12345 stub_sign "$app/" "Fake Identity" "$d/ents"
+    assert_rc_ok "a trailing slash on the bundle is accepted"
+
+    # -- post-sign TeamIdentifier check
+    STUB_TEAM=ZZZZZ99999 stub_sign "$app" "Fake Identity" "$d/ents"
+    assert_rc_refused "a signed team that differs from the peer team is refused" "signs with team 'ZZZZZ99999', but the build requires team 'ABCDE12345'"
+    assert_eq "mismatch: the bundle was signed before the check" "4" "$(sign_calls)"
+    assert_eq "mismatch: never reported as verified" "0" "$(grep -c -e '--verify' "$STUB_LOG")"
+    assert_not_contains "mismatch: no success message" "$OUT" "Signed $app"
+
+    STUB_TEAM="" stub_sign "$app" "Fake Identity" "$d/ents"   # codesign prints "not set"
+    assert_rc_refused "a signature without a team when one is required is refused" "signs with team '', but the build requires team 'ABCDE12345'"
+
+    d="$work/sd-ok-adhoc-stub"; mkbundle "$d" App com.example.dev ext:""; app="$d/App.app"
+    STUB_TEAM="" stub_sign "$app" - "$d/ents"
+    assert_rc_ok "ad hoc: an unset team matches the empty peer team"
+    STUB_TEAM=ABCDE12345 stub_sign "$app" - "$d/ents"
+    assert_rc_refused "ad hoc: a team in the signature is refused" "signs with team 'ABCDE12345', but the build requires team ''"
+
+    # an app without a File Provider extension has no peer team to check, and no -dv call
+    d="$work/sd-plain"; mkbundle "$d" App com.example.dev plain; app="$d/App.app"
+    stub_sign "$app" "Fake Identity" "$d/ents"
+    assert_rc_ok "no extension, real identity: signs without a team check"
+    assert_eq "no extension: no -dv call" "0" "$(grep -c -e '^-dv' "$STUB_LOG")"
+
+    # an appex without OCFPTeamIdentifier (Finder Sync, or an older extension) is not checked
+    d="$work/sd-nokey"; mkbundle "$d" App com.example.dev ext:NONE; app="$d/App.app"
+    stub_sign "$app" "Fake Identity" "$d/ents"
+    assert_rc_ok "appexes without OCFPTeamIdentifier are not team-checked"
+
+    # -- real ad hoc signing of a synthetic bundle
+    d="$work/sd-real"; mkbundle "$d" App com.example.dev ext:""; app="$d/App.app"
+    run "$sign" "$app" - "$d/ents"
+    assert_rc_ok "ad hoc signing of the synthetic bundle"
+    run codesign --verify --strict --deep "$app"; assert_rc_ok "the ad hoc signed app verifies"
+    run codesign --verify --strict "$app/Contents/PlugIns/FileProviderExt.appex"; assert_rc_ok "the ad hoc signed extension verifies"
+    ent_dump "$app/Contents/PlugIns/FileProviderExt.appex" "$d/fp.ent"
+    plist_assert "signed extension: sandbox on" "$d/fp.ent" ":com.apple.security.app-sandbox" true
+    plist_assert "signed extension: app group" "$d/fp.ent" ":com.apple.security.application-groups:0" "ABCDE12345.com.example.dev"
+    assert_absent_key() { if plist_get "$2" "$3" >/dev/null; then fail "$1" "$3 must not be in $2"; else pass; fi; }
+    assert_absent_key "signed extension: no network client" "$d/fp.ent" ":com.apple.security.network.client"
+    assert_absent_key "signed extension: no network server" "$d/fp.ent" ":com.apple.security.network.server"
+    ent_dump "$app" "$d/app.ent"
+    plist_assert "signed app: app group" "$d/app.ent" ":com.apple.security.application-groups:0" "ABCDE12345.com.example.dev"
+    assert_absent_key "signed app: not sandboxed" "$d/app.ent" ":com.apple.security.app-sandbox"
+    ent_dump "$app/Contents/PlugIns/FinderSyncExt.appex" "$d/fs.ent"
+    plist_assert "signed Finder Sync: sandbox on" "$d/fs.ent" ":com.apple.security.app-sandbox" true
+    plist_assert "signed Finder Sync: app group" "$d/fs.ent" ":com.apple.security.application-groups:0" "ABCDE12345.com.example.dev"
+    run codesign -dv "$app"
+    assert_contains "ad hoc signature has no team" "$OUT" "TeamIdentifier=not set"
+    assert_absent "signing never started the app" "$LAUNCH_MARKER"
+    unset -f assert_absent_key
+}
+
+# ---------------------------------------------------------------------------------------------
+# install_dev.sh
+# ---------------------------------------------------------------------------------------------
+
+# signed_app <dir> <name> <id>: a plain ad hoc signed app bundle <dir>/<name>.app
+signed_app() {
+    mkbundle "$1" "$2" "$3" plain
+    codesign --force --deep --sign - "$1/$2.app" >/dev/null 2>&1
+}
+
+test_install_dev() {
+    section "install_dev.sh"
+    local inst="$here/install_dev.sh" d id=com.example.dev
+    # ins <args...>: install_dev.sh with the launch-ish commands stubbed on PATH
+    ins() { run env PATH="$work/nolaunch:$PATH" "$inst" "$@"; }
+    : > "$work/LAUNCH_CALLS"
+
+    # -- arguments, stock id, signature
+    d="$work/in-args"; signed_app "$d" App $id; mkdir -p "$d/dest"
+    ins; assert_rc_refused "no arguments are refused" "usage"
+    ins a b c; assert_rc_refused "three arguments are refused" "usage"
+    ins "$d/Nope.app" "$d/dest"; assert_rc_refused "a non-bundle is refused" "not an app bundle"
+    ins "$d/App.app" "$d/no-such-dir"; assert_rc_refused "a missing destination directory is refused" "no such directory"
+
+    d="$work/in-stock"; signed_app "$d" App com.owncloud.desktopclient; mkdir -p "$d/dest"
+    ins "$d/App.app" "$d/dest"
+    assert_rc_refused "the stock bundle id is refused" "stock bundle id com.owncloud.desktopclient"
+    assert_absent "stock id: nothing installed" "$d/dest/App.app"
+
+    d="$work/in-unsigned"; mkbundle "$d" App $id plain; mkdir -p "$d/dest"
+    ins "$d/App.app" "$d/dest"
+    assert_rc_refused "an unsigned app is refused" "not validly signed"
+    assert_absent "unsigned: nothing installed" "$d/dest/App.app"
+
+    # -- success into a scratch destination, bundle intact, signature kept
+    d="$work/in-ok"; signed_app "$d" App $id; mkdir -p "$d/dest"
+    ins "$d/App.app" "$d/dest"
+    assert_rc_ok "install into an empty destination"
+    assert_contains "install reports and does not start" "$OUT" "Installed $id to $d/dest/App.app (not started)"
+    run codesign --verify --strict --deep "$d/dest/App.app"; assert_rc_ok "the installed copy verifies"
+    assert_eq "the installed copy is identical" "$(codesign -dv "$d/App.app" 2>&1 | sed -n 's/^CDHash=//p')" "$(codesign -dv "$d/dest/App.app" 2>&1 | sed -n 's/^CDHash=//p')"
+    ins "$d/App.app/" "$d/dest/"; assert_rc_ok "trailing slashes on both arguments are accepted when replacing the same id"
+
+    # -- same source and destination, however it is spelled; the source survives each refusal
+    d="$work/in-same"; signed_app "$d/Inst" App $id; mkdir -p "$d/real"; mv "$d/Inst/App.app" "$d/real/App.app"; rm -rf "$d/Inst"
+    ins "$d/real/App.app" "$d/real"
+    assert_rc_refused "same source and destination" "already at"
+    ins "$d/real/App.app/" "$d/real/"
+    assert_rc_refused "same source and destination, trailing slashes" "already at"
+    ln -s real "$d/link"
+    ins "$d/real/App.app" "$d/link"
+    assert_rc_refused "destination reached through a symlinked parent" "already at"
+    ins "$d/link/App.app" "$d/real"
+    assert_rc_refused "source reached through a symlinked parent" "already at"
+    mkdir -p "$d/Case"; mv "$d/real/App.app" "$d/Case/App.app"
+    if [ -d "$d/CASE" ]; then   # case-insensitive volume
+        ins "$d/Case/App.app" "$d/CASE"
+        assert_rc_refused "destination spelled in a different case" "already at"
+    else
+        skip "different-case destination (case-sensitive volume)"
+    fi
+    run codesign --verify --strict --deep "$d/Case/App.app"; assert_rc_ok "the source survived every refused install"
+
+    # -- only a destination with the same bundle id is replaced
+    d="$work/in-replace"; signed_app "$d/src" App $id; signed_app "$d/other" App com.example.other
+    mkdir -p "$d/dest"; cp -R "$d/other/App.app" "$d/dest/App.app"; echo keep > "$d/dest/App.app/Contents/Resources/mine.txt"
+    ins "$d/src/App.app" "$d/dest"
+    assert_rc_refused "a destination with another bundle id is not replaced" "exists and is not $id (it is 'com.example.other')"
+    assert_exists "the other app is untouched" "$d/dest/App.app/Contents/Resources/mine.txt"
+
+    rm -rf "$d/dest/App.app"; mkdir -p "$d/dest/App.app/Contents"; echo keep > "$d/dest/App.app/precious"
+    ins "$d/src/App.app" "$d/dest"
+    assert_rc_refused "a destination that is not a bundle is not replaced" "exists and is not $id"
+    # (the id shown in that message is PlistBuddy's own "File Doesn't Exist" text: cosmetic, pinned as-is)
+    assert_absent "the non-bundle destination gained no Info.plist" "$d/dest/App.app/Contents/Info.plist"
+    assert_exists "the non-bundle destination is untouched" "$d/dest/App.app/precious"
+
+    rm -rf "$d/dest/App.app"; cp -R "$d/src/App.app" "$d/dest/App.app"; echo stale > "$d/dest/App.app/Contents/Resources/stale.txt"
+    ins "$d/src/App.app" "$d/dest"
+    assert_rc_ok "a destination with the same bundle id is replaced"
+    assert_absent "the replaced copy has no leftovers from the old one" "$d/dest/App.app/Contents/Resources/stale.txt"
+    run codesign --verify --strict --deep "$d/dest/App.app"; assert_rc_ok "the replacement verifies"
+
+    # -- never launched
+    assert_absent "no installed or built app was started" "$LAUNCH_MARKER"
+    assert_eq "no open, launchctl, pluginkit, lsregister, osascript, killall or fileproviderctl call" "" "$(cat "$work/LAUNCH_CALLS")"
+}
+
+# ---------------------------------------------------------------------------------------------
+# setup_dev_branding.sh, in a throwaway detached worktree
+# ---------------------------------------------------------------------------------------------
+
+test_branding() {
+    section "setup_dev_branding.sh"
+    worktree="$work/wt"
+    if ! git -C "$root" worktree add --detach "$worktree" HEAD >/dev/null 2>&1; then
+        fail "cannot create the throwaway worktree"; return
+    fi
+    # the script under test, even when it has uncommitted changes
+    cp "$here/setup_dev_branding.sh" "$worktree/admin/osx/setup_dev_branding.sh"
+    local setup="$worktree/admin/osx/setup_dev_branding.sh" b="$worktree/branding" dom=com.example.owncloud-dev
+
+    # -- refusals leave nothing behind
+    run "$setup"; assert_rc_refused "no argument is refused" "usage"
+    run "$setup" a.b c.d; assert_rc_refused "two arguments are refused" "usage"
+    run "$setup" com.owncloud.desktopclient; assert_rc_refused "the stock domain is refused" "stock identity"
+    local bad
+    for bad in "" foo "a..b" ".a.b" "a.b." "a b.c" "a.b/c" 'a.b"c' 'a.b;touch x' 'a.$(x)' "a.b_c" "-" "a.b
+c.d"; do
+        run "$setup" "$bad"; assert_rc_refused "malformed domain '$(printf %s "$bad" | tr '\n' ' ')' is refused" "not a reverse domain"
+    done
+    assert_absent "refusals write no branding" "$b"
+
+    # -- what is written
+    run "$setup" $dom; assert_rc_ok "setup with $dom"
+    local oem="$b/OEM.cmake"
+    assert_eq "OEM.cmake starts with the ownership marker" "# Written by admin/osx/setup_dev_branding.sh" "$(sed -n 1p "$oem")"
+    assert_contains "OEM.cmake: the stock values are the base" "$(cat "$oem")" 'include("${CMAKE_SOURCE_DIR}/OWNCLOUD.cmake")'
+    local want
+    for want in 'APPLICATION_NAME       "ownCloud Dev"' 'APPLICATION_SHORTNAME  "ownCloudDev"' 'APPLICATION_EXECUTABLE "owncloud-dev"' "APPLICATION_REV_DOMAIN \"$dom\""; do
+        if grep -qxF "set($want)" "$oem"; then pass; else fail "OEM.cmake sets $want"; fi
+    done
+    if grep -qxF "set(WITHOUT_AUTO_UPDATER ON)" "$oem"; then pass; else fail "OEM.cmake disables the updater (WITHOUT_AUTO_UPDATER ON)"; fi
+    assert_eq "APPLICATION_ICON_NAME is not overridden" "0" "$(grep -c APPLICATION_ICON_NAME "$oem" | tr -d ' ' | sed 's/^[1-9].*/0/')"
+    assert_eq "git ignores the branding" "" "$(git -C "$worktree" status --porcelain -- branding)"
+
+    # -- the theme: relative symlinks, every one resolving, every qrc alias present
+    local theme="$b/theme" expected_aliases links
+    expected_aliases="$(grep -c '<file alias="theme/' "$worktree/src/resources/core_theme.qrc" | tr -d ' ')"
+    assert_contains "the script reports the alias count" "$OUT" "($expected_aliases aliases)"
+    [ "$expected_aliases" -gt 0 ] && pass || fail "core_theme.qrc has aliases"
+    assert_eq "no dangling symlink in the theme" "" "$(find -L "$theme" -type l)"
+    assert_eq "no absolute symlink in the theme" "" "$(find "$theme" -type l -lname '/*')"
+    assert_eq "no regular file in the theme except the marker" ".written-by-setup_dev_branding" "$(find "$theme" -type f ! -type l | sed "s|^$theme/||")"
+    links="$(find "$theme" -type l | wc -l | tr -d ' ')"
+    assert_eq "one link per stock file and per alias" "$(( $(find "$worktree/src/resources/theme" -type f | wc -l) + expected_aliases ))" "$links"
+    assert_exists "an alias resolves to the stock file (theme/colored/state-ok.svg)" "$theme/colored/state-ok.svg"
+    assert_eq "an alias is the stock file's content" "$(cat "$worktree/src/resources/theme/colored/ui-light-plain-color-state-checkmark.svg")" "$(cat "$theme/colored/state-ok.svg")"
+
+    # -- idempotent, and replaces only its own output
+    local sum1 sum2
+    sum1="$( (cat "$oem"; cd "$theme" && find . -type l | sort | while read -r l; do echo "$l $(readlink "$l")"; done) | shasum)"
+    run "$setup" $dom; assert_rc_ok "second run with the same domain"
+    sum2="$( (cat "$oem"; cd "$theme" && find . -type l | sort | while read -r l; do echo "$l $(readlink "$l")"; done) | shasum)"
+    assert_eq "second run changes nothing" "$sum1" "$sum2"
+    echo stray > "$theme/stray.txt"; mkdir "$theme/strayd"
+    run "$setup" com.example.other-dev; assert_rc_ok "a run with another domain"
+    assert_contains "the new domain replaces the old one" "$(cat "$oem")" 'set(APPLICATION_REV_DOMAIN "com.example.other-dev")'
+    assert_not_contains "the old domain is gone" "$(cat "$oem")" "$dom"
+    assert_absent "files the script didn't write are removed from its theme" "$theme/stray.txt"
+    assert_eq "still no dangling symlink" "" "$(find -L "$theme" -type l)"
+
+    # -- never replaces what it didn't write; a refusal writes nothing
+    rm -rf "$b"; mkdir -p "$b"; echo "# mine" > "$oem"
+    run "$setup" $dom; assert_rc_refused "a foreign OEM.cmake is not replaced" "not written by this script"
+    assert_eq "the foreign OEM.cmake is intact" "# mine" "$(cat "$oem")"
+    assert_absent "no theme was created next to a foreign OEM.cmake" "$theme"
+    rm -rf "$b"; mkdir -p "$theme"; echo mine > "$theme/own.txt"
+    run "$setup" $dom; assert_rc_refused "a foreign theme directory is not replaced" "not written by this script"
+    assert_exists "the foreign theme is intact" "$theme/own.txt"
+    assert_absent "no OEM.cmake was written next to a foreign theme" "$oem"
+    rm -rf "$b"; mkdir -p "$b"; ln -s /nonexistent "$theme"
+    run "$setup" $dom; assert_rc_ok "a symlink in place of the theme is replaced (documented: only dirs without the marker are protected)"
+    rm -rf "$b"
+}
+
+# ---------------------------------------------------------------------------------------------
+# configure: Info.plist, entitlements and peer team as CMake wires them
+# ---------------------------------------------------------------------------------------------
+
+need_deps() {
+    [ -f "$deps/generators/conan_toolchain.cmake" ] && [ -x "$deps/oc-build.sh" ] && return 0
+    skip "$1: no shared deps in $deps (set OC_DEPS_DIR)"; return 1
+}
+
+# configure_only <src> <build dir> <cmake args...>: what oc-build.sh configures, without building
+configure_only() {
+    local src="$1" b="$2"; shift 2
+    (
+        # shellcheck disable=SC1091
+        source "$deps/generators/conanbuild.sh" >/dev/null 2>&1
+        cmake -S "$src" -B "$b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$deps/generators/conan_toolchain.cmake" \
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DFORCE_ASSERTS=ON -DWITH_AUTO_UPDATER=ON "$@"
+    )
+}
+
+# plist_case <label> <src> <expected rev domain> <expected group> <expected peer team> <cmake args...>
+# Configures a scratch build dir, builds the extension with the xcodebuild command line CMake
+# generated for the mac_fileprovider target, and checks the appex.
+plist_case() {
+    local label="$1" src="$2" rev="$3" group="$4" team="$5"; shift 5
+    local b="$work/cfg-$(printf %s "$label" | tr -c 'A-Za-z0-9\n' _)"
+    configure_only "$src" "$b" "$@" >"$work/cfg.out" 2>&1
+    if [ $? -ne 0 ]; then fail "$label: configure" "$(tail -5 "$work/cfg.out")"; return; fi
+    pass
+    CFG_OUT="$(cat "$work/cfg.out")"
+    local cmd; cmd="$(cd "$b" && ninja -t commands mac_fileprovider | grep -e '-target FileProviderExt' | head -1)"
+    [ -n "$cmd" ] && pass || { fail "$label: no xcodebuild command for mac_fileprovider"; return; }
+    if ! (cd "$b" && bash -c "$cmd" >"$work/xcb.out" 2>&1); then fail "$label: xcodebuild of the extension" "$(tail -15 "$work/xcb.out")"; return; fi
+    local appex="$b/shell_integration/MacOSX/OwnCloudFileProvider/Debug/FileProviderExt.appex" plist
+    plist="$appex/Contents/Info.plist"
+    plist_assert "$label: CFBundleIdentifier" "$plist" ":CFBundleIdentifier" "$rev.FileProviderExt"
+    plist_assert "$label: NSExtensionPointIdentifier" "$plist" ":NSExtension:NSExtensionPointIdentifier" "com.apple.fileprovider-nonui"
+    plist_assert "$label: NSExtensionPrincipalClass" "$plist" ":NSExtension:NSExtensionPrincipalClass" "FileProviderExt.FileProviderExtension"
+    plist_assert "$label: NSExtensionFileProviderDocumentGroup" "$plist" ":NSExtension:NSExtensionFileProviderDocumentGroup" "$group"
+    plist_assert "$label: NSExtensionFileProviderSupportsEnumeration" "$plist" ":NSExtension:NSExtensionFileProviderSupportsEnumeration" true
+    plist_assert "$label: OCFPAppBundleIdentifier" "$plist" ":OCFPAppBundleIdentifier" "$rev"
+    plist_assert "$label: OCFPTeamIdentifier (peer team)" "$plist" ":OCFPTeamIdentifier" "$team"
+    # the same value in the client's mac VFS plugin
+    local def
+    def="$(grep -o 'OC_FP_TEAM_ID=[^ ]*' "$b/compile_commands.json" | head -1 | tr -d '\\"')"
+    assert_eq "$label: OC_FP_TEAM_ID of the VFS plugin" "OC_FP_TEAM_ID=$team" "$def"
+    def="$(grep -o 'OC_FP_EXTENSION_BUNDLE_ID=[^ ]*' "$b/compile_commands.json" | head -1 | tr -d '\\"')"
+    assert_eq "$label: OC_FP_EXTENSION_BUNDLE_ID of the VFS plugin" "OC_FP_EXTENSION_BUNDLE_ID=$rev.FileProviderExt" "$def"
+    def="$(grep -o 'OC_FP_APP_GROUP=[^ ]*' "$b/compile_commands.json" | head -1 | tr -d '\\"')"
+    assert_eq "$label: OC_FP_APP_GROUP of the VFS plugin" "OC_FP_APP_GROUP=$group" "$def"
+
+    # entitlements written by the configure for mac_sign_dev
+    local e="$b/mac_sign_dev" k
+    plist_assert "$label: extension entitlements: sandbox" "$e/FileProviderExt.entitlements" ":com.apple.security.app-sandbox" true
+    plist_assert "$label: extension entitlements: group" "$e/FileProviderExt.entitlements" ":com.apple.security.application-groups:0" "$group"
+    plist_assert "$label: app entitlements: group" "$e/app.entitlements" ":com.apple.security.application-groups:0" "$group"
+    plist_assert "$label: Finder Sync entitlements: group" "$e/FinderSyncExt.entitlements" ":com.apple.security.application-groups:0" "$group"
+    plist_assert "$label: Finder Sync entitlements: sandbox" "$e/FinderSyncExt.entitlements" ":com.apple.security.app-sandbox" true
+    for k in :com.apple.security.network.client :com.apple.security.network.server; do
+        if plist_get "$e/FileProviderExt.entitlements" "$k" >/dev/null; then fail "$label: extension entitlements must not have $k"; else pass; fi
+    done
+    if plist_get "$e/app.entitlements" ":com.apple.security.app-sandbox" >/dev/null; then fail "$label: the app must not be sandboxed"; else pass; fi
+    assert_eq "$label: no unexpanded Xcode variable in the entitlements" "" "$(grep -l '\$(' "$e"/*.entitlements)"
+    assert_eq "$label: no unexpanded @variable@ in the entitlements" "" "$(grep -l '@[A-Z_]*@' "$e"/*.entitlements)"
+
+    # Finder Sync's xcodebuild gets a team only when one is configured
+    FS_CMD="$(cd "$b" && ninja -t commands mac_overlayplugin | grep -e '-target FinderSyncExt' | head -1)"
+    CFG_DIR="$b"
+}
+
+test_configure() {
+    section "configure + extension build (Info.plist, entitlements, peer team)"
+    need_deps configure || return
+    local rev=com.owncloud.desktopclient cmd
+
+    plist_case "empty prefix, ad hoc" "$root" $rev "$rev" "" -DBUILD_FILE_PROVIDER=ON
+    assert_not_contains "empty prefix: Finder Sync keeps the project's team" "$FS_CMD" "DEVELOPMENT_TEAM="
+
+    plist_case "prefix ABCDE12345., ad hoc" "$root" $rev "ABCDE12345.$rev" "" \
+        -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=ABCDE12345.
+    assert_contains "prefix: Finder Sync gets the effective team" "$FS_CMD" "DEVELOPMENT_TEAM=ABCDE12345"
+
+    plist_case "prefix ABCDE12345., identity configured only" "$root" $rev "ABCDE12345.$rev" "ABCDE12345" \
+        -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=ABCDE12345. "-DOC_CODESIGN_IDENTITY=Fake Identity"
+    assert_not_contains "identity configured: nothing is signed with it at build time" "$(cd "$CFG_DIR" && ninja -t commands mac_fileprovider | grep -e '-target FileProviderExt')" "Fake Identity"
+    assert_not_contains "identity configured: the extension is still built ad hoc" "$(cd "$CFG_DIR" && ninja -t commands mac_fileprovider | grep -e '-target FileProviderExt')" "CODE_SIGN_IDENTITY=Fake"
+    if [ "$(codesign -dv "$CFG_DIR/shell_integration/MacOSX/OwnCloudFileProvider/Debug/FileProviderExt.appex" 2>&1 | sed -n 's/^TeamIdentifier=//p')" = "not set" ]; then pass; else fail "identity configured: the built extension is ad hoc signed (no team)"; fi
+
+    plist_case "OC_DEVELOPMENT_TEAM wins over the prefix" "$root" $rev "ABCDE12345.$rev" "ZYXWV98765" \
+        -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=ABCDE12345. "-DOC_CODESIGN_IDENTITY=Fake Identity" -DOC_DEVELOPMENT_TEAM=ZYXWV98765
+
+    plist_case "identity without any team" "$root" $rev "$rev" "" -DBUILD_FILE_PROVIDER=ON "-DOC_CODESIGN_IDENTITY=Fake Identity"
+    assert_contains "identity without a team warns at configure time" "$CFG_OUT" "no development team is set"
+
+    # -- a branded dev build: the branding script's output configures, and carries its domain
+    if [ -z "$worktree" ]; then
+        worktree="$work/wt"
+        git -C "$root" worktree add --detach "$worktree" HEAD >/dev/null 2>&1 || { fail "cannot create the throwaway worktree"; return; }
+        cp "$here/setup_dev_branding.sh" "$worktree/admin/osx/setup_dev_branding.sh"
+    fi
+    run "$worktree/admin/osx/setup_dev_branding.sh" com.example.owncloud-dev; assert_rc_ok "branding for the configure"
+    plist_case "branded dev build" "$worktree" com.example.owncloud-dev "ABCDE12345.com.example.owncloud-dev" "" \
+        -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=ABCDE12345.
+    assert_contains "branded build: the theme disables the updater" "$CFG_OUT" "WITHOUT_AUTO_UPDATER was defined in the theme"
+    assert_contains "branded build: the app is bin/owncloud-dev.app" "$(cd "$CFG_DIR" && ninja -t targets all | grep -e '^bin/owncloud-dev.app/Contents/MacOS/owncloud-dev:')" "owncloud-dev.app/Contents/MacOS/owncloud-dev"
+    rm -rf "$worktree/branding"
+}
+
+# ---------------------------------------------------------------------------------------------
+# build: the real bundle after mac_sign_dev, ad hoc
+# ---------------------------------------------------------------------------------------------
+
+need_build_dir() {
+    need_deps "$1" || return 1
+    [ -f "$build_dir/CMakeCache.txt" ] || { skip "$1: no configured build dir at $build_dir (set OC_TEST_BUILD_DIR)"; return 1; }
+    local ident; ident="$(sed -n 's/^OC_CODESIGN_IDENTITY:STRING=//p' "$build_dir/CMakeCache.txt")"
+    if [ "$ident" != "-" ]; then fail "$1: $build_dir is configured with identity '$ident'; these checks only ever sign ad hoc"; return 1; fi
+    return 0
+}
+
+build_target() { # target [cmake args...]: oc-build.sh builds one target (reconfigures when args are given)
+    local target="$1"; shift
+    OC_BUILD_TARGET="$target" "$deps/oc-build.sh" "$root" "$build_dir" "$@" >"$work/build.out" 2>&1
+}
+
+check_real_bundle_entitlements() { # label
+    local app="$build_dir/bin/owncloud.app" label="$1" prefix rev group k
+    prefix="$(sed -n 's/^SOCKETAPI_TEAM_IDENTIFIER_PREFIX:STRING=//p' "$build_dir/CMakeCache.txt")"
+    rev="$(plist_get "$app/Contents/Info.plist" :CFBundleIdentifier)"
+    group="$prefix$rev"
+    run codesign --verify --strict --deep "$app"; assert_rc_ok "$label: the signed app verifies"
+    run codesign --verify --strict "$app/Contents/PlugIns/FinderSyncExt.appex"; assert_rc_ok "$label: Finder Sync verifies"
+    local t="$work/real-ent"; mkdir -p "$t"
+    ent_dump "$app" "$t/app"
+    plist_assert "$label: app group" "$t/app" ":com.apple.security.application-groups:0" "$group"
+    assert_eq "$label: app has only the group entitlement" "1" "$(plutil -convert json -o - "$t/app" | tr ',' '\n' | grep -c 'com.apple')"
+    ent_dump "$app/Contents/PlugIns/FinderSyncExt.appex" "$t/fs"
+    plist_assert "$label: Finder Sync sandbox" "$t/fs" ":com.apple.security.app-sandbox" true
+    plist_assert "$label: Finder Sync group" "$t/fs" ":com.apple.security.application-groups:0" "$group"
+    assert_eq "$label: Finder Sync has exactly sandbox and group" "2" "$(plutil -convert json -o - "$t/fs" | tr ',' '\n' | grep -c 'com.apple')"
+    if [ -d "$app/Contents/PlugIns/FileProviderExt.appex" ]; then
+        run codesign --verify --strict "$app/Contents/PlugIns/FileProviderExt.appex"; assert_rc_ok "$label: the extension verifies"
+        ent_dump "$app/Contents/PlugIns/FileProviderExt.appex" "$t/fp"
+        plist_assert "$label: extension sandbox" "$t/fp" ":com.apple.security.app-sandbox" true
+        plist_assert "$label: extension group" "$t/fp" ":com.apple.security.application-groups:0" "$group"
+        for k in :com.apple.security.network.client :com.apple.security.network.server; do
+            if plist_get "$t/fp" "$k" >/dev/null; then fail "$label: the extension must not have $k"; else pass; fi
+        done
+        assert_eq "$label: extension has exactly sandbox and group" "2" "$(plutil -convert json -o - "$t/fp" | tr ',' '\n' | grep -c 'com.apple')"
+        local plist="$app/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist"
+        plist_assert "$label: copied appex CFBundleIdentifier" "$plist" ":CFBundleIdentifier" "$rev.FileProviderExt"
+        plist_assert "$label: copied appex has no peer team (ad hoc)" "$plist" ":OCFPTeamIdentifier" ""
+        plist_assert "$label: copied appex document group" "$plist" ":NSExtension:NSExtensionFileProviderDocumentGroup" "$group"
+        run codesign -dv "$app/Contents/PlugIns/FileProviderExt.appex"
+        assert_contains "$label: extension signature has no team" "$OUT" "TeamIdentifier=not set"
+    fi
+    run codesign -dv "$app"; assert_contains "$label: app signature has no team" "$OUT" "TeamIdentifier=not set"
+}
+
+test_build() {
+    section "real bundle after mac_sign_dev ($build_dir)"
+    need_build_dir build || return
+    if [ "$(sed -n 's/^BUILD_FILE_PROVIDER:BOOL=//p' "$build_dir/CMakeCache.txt")" != ON ]; then skip "build: BUILD_FILE_PROVIDER is not ON in $build_dir"; return; fi
+    build_target mac_sign_dev; if [ $? -eq 0 ]; then pass; else fail "build: mac_sign_dev" "$(tail -15 "$work/build.out")"; return; fi
+    [ -d "$build_dir/bin/owncloud.app/Contents/PlugIns/FileProviderExt.appex" ] && pass || fail "build: FileProviderExt.appex is in the bundle"
+    check_real_bundle_entitlements "ON"
+}
+
+# ---------------------------------------------------------------------------------------------
+# toggle: BUILD_FILE_PROVIDER ON -> OFF
+# ---------------------------------------------------------------------------------------------
+
+test_toggle() {
+    section "BUILD_FILE_PROVIDER ON -> OFF ($build_dir; reconfigures it, restores ON)"
+    need_build_dir toggle || return
+    local app="$build_dir/bin/owncloud.app" plug=ownCloud_vfs_macfileprovider.so
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=ON "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win"
+    if [ $? -ne 0 ]; then fail "toggle: ON build" "$(tail -15 "$work/build.out")"; return; fi
+    assert_exists "ON: the extension is in the bundle" "$app/Contents/PlugIns/FileProviderExt.appex"
+    assert_exists "ON: the mac plugin is in the bundle" "$app/Contents/PlugIns/$plug"
+    assert_exists "ON: the mac plugin is in bin" "$build_dir/bin/$plug"
+
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=OFF
+    if [ $? -ne 0 ]; then fail "toggle: OFF build" "$(tail -15 "$work/build.out")"; else
+        pass
+        assert_absent "OFF: the extension is removed from the bundle" "$app/Contents/PlugIns/FileProviderExt.appex"
+        assert_absent "OFF: the mac plugin is removed from the bundle" "$app/Contents/PlugIns/$plug"
+        assert_absent "OFF: the mac plugin is removed from bin" "$build_dir/bin/$plug"
+        assert_absent "OFF: no entitlements for the extension" "$build_dir/mac_sign_dev/FileProviderExt.entitlements"
+        assert_exists "OFF: Finder Sync stays" "$app/Contents/PlugIns/FinderSyncExt.appex"
+        check_real_bundle_entitlements "OFF (signing succeeded without the extension)"
+    fi
+
+    # the explicit exception: "mac" requested by hand keeps the plugin (not the extension)
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=OFF "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win;mac"
+    if [ $? -ne 0 ]; then fail "toggle: OFF + explicit mac build" "$(tail -15 "$work/build.out")"; else
+        pass
+        assert_exists "OFF + explicit mac: the plugin is kept in the bundle" "$app/Contents/PlugIns/$plug"
+        assert_exists "OFF + explicit mac: the plugin is kept in bin" "$build_dir/bin/$plug"
+        assert_absent "OFF + explicit mac: still no extension" "$app/Contents/PlugIns/FileProviderExt.appex"
+    fi
+
+    build_target mac_sign_dev -DBUILD_FILE_PROVIDER=ON "-DVIRTUAL_FILE_SYSTEM_PLUGINS=off;win"
+    if [ $? -eq 0 ]; then pass; assert_exists "restored: the extension is back" "$app/Contents/PlugIns/FileProviderExt.appex"
+    else fail "toggle: restoring ON" "$(tail -15 "$work/build.out")"; fi
+}
+
+# ---------------------------------------------------------------------------------------------
+
+stages=("$@"); [ ${#stages[@]} -gt 0 ] || stages=(scripts)
+for s in "${stages[@]}"; do
+    case "$s" in
+        scripts) test_sign_dev; test_install_dev; test_branding ;;
+        configure) test_configure ;;
+        build) test_build ;;
+        toggle) test_toggle ;;
+        all) test_sign_dev; test_install_dev; test_branding; test_configure; test_build; test_toggle ;;
+        -h|--help) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit 0 ;;
+        *) echo "unknown stage: $s" >&2; exit 100 ;;
+    esac
+done
+
+printf '\n%d passed, %d failed, %d skipped\n' "$passed" "$failed" "$skipped"
+[ "$failed" -le 100 ] && exit "$failed" || exit 100
