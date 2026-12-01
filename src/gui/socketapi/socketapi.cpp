@@ -322,6 +322,10 @@ void SocketApi::slotRegisterPath(Folder *folder)
     if (_registeredFolders.contains(folder))
         return;
 
+    // the folder's path is a private stub, its shell integration is the vfs plugin's
+    if (!folder->vfs().usesSyncEngine())
+        return;
+
     broadcastMessage(buildRegisterPathMessage(Utility::stripTrailingSlash(folder->path())));
     _registeredFolders.insert(folder);
 }
@@ -338,6 +342,11 @@ void SocketApi::slotUnregisterPath(Folder *folder)
 void SocketApi::slotUpdateFolderView(Folder *f)
 {
     if (_listeners.isEmpty()) {
+        return;
+    }
+
+    // never registered (see slotRegisterPath()), and its engine has no status to send
+    if (f && !f->vfs().usesSyncEngine()) {
         return;
     }
 

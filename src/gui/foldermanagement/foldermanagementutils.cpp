@@ -16,6 +16,8 @@
 
 #include "common/asserts.h"
 #include "common/filesystembase.h"
+#include "common/utility.h"
+#include "configfile.h"
 #include "theme.h"
 
 #include <QDir>
@@ -128,6 +130,19 @@ QString FolderManagementUtils::validateFolderPath(const QString &path)
         qCWarning(lcFolderManagementUtils) << error;
     }
     return error;
+}
+
+QString FolderManagementUtils::fileProviderStubPath(const QUuid &accountUuid, const QByteArray &folderId)
+{
+    return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/')
+        + QString::fromUtf8(folderId) + QLatin1Char('/');
+}
+
+bool FolderManagementUtils::isInFileProviderStubArea(const QString &path)
+{
+    const QString area = QDir::cleanPath(ConfigFile::configPath() + QStringLiteral("fileprovider")) + QLatin1Char('/');
+    const QString cleanPath = QDir::cleanPath(path);
+    return cleanPath.startsWith(area, Utility::fsCaseSensitivity()) && cleanPath.size() > area.size();
 }
 
 } // OCC

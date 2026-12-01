@@ -464,6 +464,9 @@ private:
     /** Queues all folders for syncing. */
     void scheduleAllFolders();
 
+    /// Whether any folder of the account uses the macOS File Provider: new folders of that account do, too
+    bool accountUsesFileProvider(const QUuid &accountId) const;
+
     // finds all folder configuration files
     // and create the folders
     QString getBackupName(QString fullPathName) const;
