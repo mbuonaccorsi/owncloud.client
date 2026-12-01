@@ -215,6 +215,7 @@ void DomainController::finishCurrent(const QString &error, const QString &filesy
         attach.completion(error, error.isEmpty() ? filesystemRoot : QString());
     }
     processQueue();
+    checkPendingRemoval();
 }
 
 void DomainController::failAll(const QString &error)
@@ -234,6 +235,7 @@ void DomainController::failAll(const QString &error)
         }
     }
     processQueue();
+    checkPendingRemoval();
 }
 
 void DomainController::setupDomain()
@@ -242,34 +244,13 @@ void DomainController::setupDomain()
         failAll(tr("The account is gone"));
         return;
     }
-    if (!_host) {
-        const auto &factory = hostFactory();
-        _host = factory ? factory(_domainId, this) : defaultHost(_domainId, this);
-        if (!_host) {
-            failAll(tr("File Provider backend not available in this build"));
-            return;
-        }
-        connect(_host, &FileProviderHost::backendConnected, this, &DomainController::onBackendConnected);
-        connect(
-            _host, &FileProviderHost::backendDisconnected, this, [this] { qCInfo(lcFpDomain) << "The extension of domain" << _domainId << "disconnected"; });
+    if (!ensureHost()) {
+        failAll(tr("File Provider backend not available in this build"));
+        return;
     }
-    if (!_storeOpen) {
-        const QString dir = accountDataDir(_accountUuid);
-        if (!QDir().mkpath(dir)) {
-            failAll(tr("Could not create the directory %1").arg(dir));
-            return;
-        }
-        // an error leaves the file alone: it may hold the only record of the domain's items
-        const auto opened = _store.open(dir + QStringLiteral("items.db"));
-        if (!opened) {
-            failAll(tr("Could not open the File Provider item store: %1").arg(opened.error()));
-            return;
-        }
-        _storeOpen = true;
-        _freshStorePendingSignal = _store.isFresh();
-        if (_store.isFresh()) {
-            qCInfo(lcFpDomain) << "New item store for domain" << _domainId << "- the Spaces are recorded again as they attach";
-        }
+    if (const QString error = openStore(); !error.isEmpty()) {
+        failAll(error);
+        return;
     }
 
     _displayName = domainDisplayName(_account);
@@ -293,6 +274,8 @@ void DomainController::setupDomain()
             _domainRoot = path.endsWith(QLatin1Char('/')) ? path : path + QLatin1Char('/');
             _domainReady = true;
             qCInfo(lcFpDomain) << "Domain" << _domainId << _displayName << "at" << _domainRoot;
+            // the last quit disconnected it temporarily; harmless when it isn't
+            _host->reconnectDomain();
             _host->connectBackend(this);
             if (!_current) {
                 return;
@@ -304,6 +287,49 @@ void DomainController::setupDomain()
             attachCurrent();
         });
     });
+}
+
+bool DomainController::ensureHost()
+{
+    if (_host) {
+        return true;
+    }
+    const auto &factory = hostFactory();
+    _host = factory ? factory(_domainId, this) : defaultHost(_domainId, this);
+    if (!_host) {
+        return false;
+    }
+    connect(_host, &FileProviderHost::backendConnected, this, &DomainController::onBackendConnected);
+    connect(_host, &FileProviderHost::backendDisconnected, this, &DomainController::onBackendDisconnected);
+    return true;
+}
+
+QString DomainController::openStore()
+{
+    if (_storeOpen) {
+        return {};
+    }
+    const QString dir = accountDataDir(_accountUuid);
+    if (!QDir().mkpath(dir)) {
+        return tr("Could not create the directory %1").arg(dir);
+    }
+    // an error leaves the file alone: it may hold the only record of the domain's items
+    const auto opened = _store.open(dir + QStringLiteral("items.db"));
+    if (!opened) {
+        return tr("Could not open the File Provider item store: %1").arg(opened.error());
+    }
+    _storeOpen = true;
+    _freshStorePendingSignal = _store.isFresh();
+    if (_store.isFresh()) {
+        qCInfo(lcFpDomain) << "New item store for domain" << _domainId << "- the Spaces are recorded again as they attach";
+    }
+    return {};
+}
+
+bool DomainController::hasStoredRoot(const QString &spaceId)
+{
+    const auto space = _store.space(spaceId);
+    return space && !space->rootItemId.isEmpty() && _store.item(space->rootItemId);
 }
 
 QString DomainController::uniqueFolderName(const QString &displayName, const QString &spaceId)
@@ -383,15 +409,22 @@ void DomainController::attachCurrent()
 
     _starting = service;
     const qint64 seqBefore = _store.currentSeq();
+    const bool rootStoredBefore = hasStoredRoot(spaceId);
     const QString folderName = row.folderName;
     QPointer<DomainController> guard(this);
     QPointer<SpaceService> serviceGuard(service);
-    service->start([this, guard, serviceGuard, ticket, spaceId, folderName, seqBefore](const Error &error, const Item &rootItem) {
+    service->start([this, guard, serviceGuard, ticket, spaceId, folderName, seqBefore, rootStoredBefore](const Error &error, const Item &) {
         if (!guard) {
             return;
         }
         if (_starting == serviceGuard) {
             _starting = nullptr;
+        }
+        // a new root row is a new entry of the root listing, whether or not the start succeeded
+        bool signalled = false;
+        if (!_shutDown && _storeOpen && !rootStoredBefore && hasStoredRoot(spaceId)) {
+            _host->signalEnumerator(workingSetId());
+            signalled = true;
         }
         const bool isCurrent = _current && _current->ticket == ticket;
         if (error || !isCurrent || _current->cancelled || _shutDown) {
@@ -411,12 +444,12 @@ void DomainController::attachCurrent()
             return;
         }
 
-        _attached.insert(spaceId, {serviceGuard.data(), folderName, rootItem});
-        // the Space's root row is new or changed, or the store is new and the system's anchors are foreign
-        if (_store.currentSeq() != seqBefore || _freshStorePendingSignal) {
-            _freshStorePendingSignal = false;
+        _attached.insert(spaceId, {serviceGuard.data(), folderName});
+        // the Space's rows changed, or the store is new and the system's anchors are foreign
+        if (!signalled && (_store.currentSeq() != seqBefore || _freshStorePendingSignal)) {
             _host->signalEnumerator(workingSetId());
         }
+        _freshStorePendingSignal = false;
         serviceGuard->requestScan();
         finishCurrent({}, filesystemRootFor(folderName));
     });
@@ -474,32 +507,73 @@ void DomainController::removeSpace(const QString &spaceId, std::function<void()>
         done();
         return;
     }
-    if (!_storeOpen) {
-        // the domain was never set up: no rows, nothing to remove
-        if (!_current && _queue.isEmpty() && _attached.isEmpty()) {
-            retire();
+    if (!_storeOpen && QFileInfo::exists(accountDataDir(_accountUuid) + QStringLiteral("items.db"))) {
+        // its row may be left from an earlier launch
+        if (const QString error = openStore(); !error.isEmpty()) {
+            qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << ":" << error;
         }
+    }
+    if (_storeOpen) {
+        if (!_store.removeSpace(spaceId)) {
+            qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << "from the item store";
+        }
+        if (_host) {
+            _host->signalEnumerator(workingSetId());
+        }
+        qCInfo(lcFpDomain) << "Removed Space" << spaceId;
+    }
+    removeDomainIfUnused(spaceId, done);
+}
+
+void DomainController::removeDomainIfUnused(const QString &removedSpaceId, std::function<void()> done)
+{
+    if (_shutDown || _removingDomain) {
+        // the removal in flight covers it
         done();
         return;
     }
-
-    if (!_store.removeSpace(spaceId)) {
-        qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << "from the item store";
-    }
-    if (_host) {
-        _host->signalEnumerator(workingSetId());
-    }
-    qCInfo(lcFpDomain) << "Removed Space" << spaceId;
-    if (!_store.spaces().isEmpty() || _current || !_queue.isEmpty() || !_attached.isEmpty()) {
+    if (_busy || _current || !_queue.isEmpty()) {
+        _removalPending = true;
         done();
         return;
     }
+    _removalPending = false;
+    if (!_attached.isEmpty()) {
+        done();
+        return;
+    }
+    if (!_storeOpen) {
+        // no store: the domain was never set up here (no file), or its rows can't be read (kept, with the domain)
+        retire();
+        done();
+        return;
+    }
+    const auto rows = _store.spaces();
+    for (const auto &row : rows) {
+        if (row.spaceId != removedSpaceId) {
+            done();
+            return;
+        }
+    }
+    removeDomain(std::move(done));
+}
 
+void DomainController::checkPendingRemoval()
+{
+    if (_removalPending && !_busy && !_current && _queue.isEmpty()) {
+        removeDomainIfUnused({}, [] { });
+    }
+}
+
+void DomainController::removeDomain(std::function<void()> done)
+{
     // the last Space: the domain goes
+    _removingDomain = true;
     _busy = true;
     _domainReady = false;
-    if (!_host) {
+    if (!ensureHost()) {
         closeStoreAndDeleteFiles();
+        _removingDomain = false;
         _busy = false;
         retire();
         done();
@@ -521,6 +595,7 @@ void DomainController::removeSpace(const QString &spaceId, std::function<void()>
         }
         _host->connectBackend(nullptr);
         closeStoreAndDeleteFiles();
+        _removingDomain = false;
         _busy = false;
         if (!_shutDown) {
             if (_queue.isEmpty()) {
@@ -617,6 +692,8 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
 
 void DomainController::onBackendConnected()
 {
+    // a new connection sends the materialised set from its start
+    _materialized.clear();
     QList<QPointer<SpaceService>> services;
     for (const auto &space : std::as_const(_attached)) {
         services.append(space.service);
@@ -626,6 +703,12 @@ void DomainController::onBackendConnected()
             service->requestScan();
         }
     }
+}
+
+void DomainController::onBackendDisconnected()
+{
+    qCInfo(lcFpDomain) << "The extension of domain" << _domainId << "disconnected";
+    _materialized.clear();
 }
 
 void DomainController::onSpaceChanged(GraphApi::Space *space)
@@ -643,19 +726,7 @@ void DomainController::onSpaceChanged(GraphApi::Space *space)
 
 QString DomainController::spaceOf(const QString &id)
 {
-    if (_storeOpen) {
-        const QString spaceId = _store.spaceIdFor(id);
-        if (!spaceId.isEmpty()) {
-            return spaceId;
-        }
-    }
-    // a root item that is not stored (OfflineSpaceService)
-    for (auto it = _attached.cbegin(); it != _attached.cend(); ++it) {
-        if (!it->rootItem.id.isEmpty() && it->rootItem.id == id) {
-            return it.key();
-        }
-    }
-    return {};
+    return _storeOpen ? _store.spaceIdFor(id) : QString();
 }
 
 DomainController::Route DomainController::route(const QString &id)
@@ -698,14 +769,19 @@ QList<Item> DomainController::toItems(const QList<StoredItem> &rows) const
     return items;
 }
 
-Item DomainController::rootListingItem(const QString &spaceId, const AttachedSpace &attached)
+QList<Item> DomainController::rootListing()
 {
-    if (const auto space = _store.space(spaceId); space && !space->rootItemId.isEmpty()) {
-        if (const auto row = _store.item(space->rootItemId)) {
-            return toItem(*row, attached.service->writable());
+    QList<Item> items;
+    const auto spaces = _store.spaces();
+    for (const auto &space : spaces) {
+        if (space.rootItemId.isEmpty()) {
+            continue;
+        }
+        if (const auto row = _store.item(space.rootItemId)) {
+            items.append(toItem(*row, writableFor(space.spaceId)));
         }
     }
-    return attached.rootItem;
+    return items;
 }
 
 // BackendService
@@ -736,6 +812,13 @@ void DomainController::itemForIdentifier(const QString &id, ItemCompletion compl
         completion({}, rootContainerItem(_displayName));
         return;
     }
+    // a Space root: from its stored row, attached or not
+    if (_storeOpen) {
+        if (const auto row = _store.item(id); row && row->parentId == rootContainerId()) {
+            completion({}, toItem(*row, writableFor(row->spaceId)));
+            return;
+        }
+    }
     const Route target = route(id);
     if (!target.service) {
         completion(target.error, {});
@@ -747,16 +830,16 @@ void DomainController::itemForIdentifier(const QString &id, ItemCompletion compl
 void DomainController::enumerateItems(const QString &containerId, const QByteArray &page, EnumerateItemsCompletion completion)
 {
     if (containerId == rootContainerId()) {
-        // the attached Spaces, all on one page
+        // the stored Space roots, all on one page
+        if (!_storeOpen) {
+            completion(makeError(ErrorCode::ServerUnreachable, tr("The File Provider domain is not ready")), {}, {});
+            return;
+        }
         if (!page.isEmpty()) {
             completion(makeError(ErrorCode::PageExpired, tr("Unknown page")), {}, {});
             return;
         }
-        QList<Item> items;
-        for (auto it = _attached.cbegin(); it != _attached.cend(); ++it) {
-            items.append(rootListingItem(it.key(), it.value()));
-        }
-        completion({}, items, {});
+        completion({}, rootListing(), {});
         return;
     }
 

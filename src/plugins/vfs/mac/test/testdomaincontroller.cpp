@@ -463,9 +463,9 @@ private Q_SLOTS:
         QVERIFY(_host);
         QCOMPARE(controller->host(), _host.data());
         QCOMPARE(_host->domainId, account->uuid().toString(QUuid::WithoutBraces));
-        QCOMPARE(_host->calls.mid(0, 3),
-            QStringList(
-                {QStringLiteral("addDomain(%1)").arg(domainDisplayName(account)), QStringLiteral("domainRootPath()"), QStringLiteral("connectBackend()")}));
+        QCOMPARE(_host->calls.mid(0, 4),
+            QStringList({QStringLiteral("addDomain(%1)").arg(domainDisplayName(account)), QStringLiteral("domainRootPath()"),
+                QStringLiteral("reconnectDomain()"), QStringLiteral("connectBackend()")}));
         QCOMPARE(_host->backend, controller);
 
         // the store lives in the account's data directory and holds the Space
@@ -488,6 +488,7 @@ private Q_SLOTS:
         QCOMPARE(project->root, rootPath + QStringLiteral("/Project/"));
         QCOMPARE(_hostsCreated, 1);
         QCOMPARE(_host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 1);
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 1);
         QCOMPARE(_host->count(QStringLiteral("connectBackend()")), 1);
 
         // attaching an attached Space again (Vfs::start() may run twice) answers the same root, no new service
@@ -872,12 +873,13 @@ private Q_SLOTS:
         QVERIFY(!starting->error.isEmpty());
         processDeferredDeletes();
         QVERIFY(!space);
-        // the root listing doesn't have it
+        // the stored root rows are listed, attached or not; a and b never stored theirs
         Error error;
         QByteArray next;
         const auto roots = listContainer(controller, rootContainerId(), {}, &error, &next);
-        QCOMPARE(roots.size(), 1);
-        QCOMPARE(roots.first().id, FakeSpaceService::rootId(QStringLiteral("space-c")));
+        QCOMPARE(roots.size(), 2);
+        QCOMPARE(roots.at(0).id, FakeSpaceService::rootId(QStringLiteral("space-c")));
+        QCOMPARE(roots.at(1).id, FakeSpaceService::rootId(QStringLiteral("space-d")));
     }
 
     void testStartFailure()
@@ -944,11 +946,14 @@ private Q_SLOTS:
         DomainController *controller = DomainController::forAccount(account);
         _serviceConfigs[QStringLiteral("space-a")].writable = true;
         _serviceConfigs[QStringLiteral("space-c")].storeRoot = false;
+        _serviceConfigs[QStringLiteral("space-d")].writable = true;
         QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("Writable"))->ok());
         QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("Read only"))->ok());
         QVERIFY(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("Unstored"))->ok());
         QVERIFY(attach(controller, account, QStringLiteral("space-d"), QStringLiteral("Detached"))->ok());
         controller->detachSpace(QStringLiteral("space-d"));
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        const QString rootD = FakeSpaceService::rootId(QStringLiteral("space-d"));
 
         Item root;
         controller->itemForIdentifier(rootContainerId(), [&](const Error &error, const Item &item) {
@@ -962,24 +967,89 @@ private Q_SLOTS:
         const auto items = listContainer(controller, rootContainerId(), {}, &error, &next);
         QVERIFY(!error);
         QVERIFY(next.isEmpty());
-        // the attached Spaces only
+        // every stored root row, attached or not; a Space without one (c) is left out
         QCOMPARE(items.size(), 3);
         ItemStore *store = controller->store();
-        QCOMPARE(items.at(0), toItem(*store->item(FakeSpaceService::rootId(QStringLiteral("space-a"))), true));
+        QCOMPARE(items.at(0), toItem(*store->item(rootA), true));
         QCOMPARE(items.at(1), toItem(*store->item(FakeSpaceService::rootId(QStringLiteral("space-b"))), false));
+        // detached: still listed, not writable
+        QCOMPARE(items.at(2), toItem(*store->item(rootD), false));
         QVERIFY(items.at(0).caps.testFlag(Capability::AllowsAddingSubItems));
         QVERIFY(!items.at(1).caps.testFlag(Capability::AllowsAddingSubItems));
+        QVERIFY(!items.at(2).caps.testFlag(Capability::AllowsAddingSubItems));
         QCOMPARE(items.at(0).name, QStringLiteral("Writable"));
-        // a root the service didn't store: its start() item
-        QCOMPARE(items.at(2).id, FakeSpaceService::unstoredRootId(QStringLiteral("space-c")));
-        QCOMPARE(items.at(2).name, QStringLiteral("Unstored"));
-        // ... which is routed to its Space all the same
-        QVERIFY(!itemError(controller, FakeSpaceService::unstoredRootId(QStringLiteral("space-c"))));
-        QCOMPARE(service(QStringLiteral("space-c"))->calls.last(), QStringLiteral("item(%1)").arg(FakeSpaceService::unstoredRootId(QStringLiteral("space-c"))));
+
+        // a Space root's item comes from the store, attached or not, without reaching the Space
+        service(QStringLiteral("space-a"))->calls.clear();
+        Item item;
+        controller->itemForIdentifier(rootA, [&](const Error &e, const Item &i) {
+            error = e;
+            item = i;
+        });
+        QVERIFY(!error);
+        QCOMPARE(item, items.at(0));
+        QVERIFY(service(QStringLiteral("space-a"))->calls.isEmpty());
+        controller->itemForIdentifier(rootD, [&](const Error &e, const Item &i) {
+            error = e;
+            item = i;
+        });
+        QVERIFY(!error);
+        QCOMPARE(item, items.at(2));
+        // ... while anything routed into the detached Space is unreachable, for the system to retry
+        listContainer(controller, rootD, {}, &error, &next);
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
+        // an unstored root id is unknown
+        QCOMPARE(itemError(controller, FakeSpaceService::unstoredRootId(QStringLiteral("space-c"))).code, ErrorCode::NoSuchItem);
 
         // one page only
         listContainer(controller, rootContainerId(), QByteArrayLiteral("page"), &error, &next);
         QCOMPARE(error.code, ErrorCode::PageExpired);
+    }
+
+    void testRootListedWhileStarting()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        _serviceConfigs[QStringLiteral("space-b")].deferStart = true;
+        const int signalsBefore = _host->workingSetSignals();
+
+        // b's start() has stored its root row but not completed
+        auto starting = attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"));
+        QVERIFY(!starting->done());
+        const QString rootB = FakeSpaceService::rootId(QStringLiteral("space-b"));
+        Error error;
+        QByteArray next;
+        const auto roots = listContainer(controller, rootContainerId(), {}, &error, &next);
+        QVERIFY(!error);
+        QCOMPARE(roots.size(), 2);
+        QCOMPARE(roots.at(1), toItem(*controller->store()->item(rootB), false));
+        // a call into b: unreachable until it is attached
+        listContainer(controller, rootB, {}, &error, &next);
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(service(QStringLiteral("space-b"))->calls, QStringList({QStringLiteral("start")}));
+
+        // the new root row is announced once, when the start completes
+        service(QStringLiteral("space-b"))->finishStart();
+        QVERIFY(starting->ok());
+        QCOMPARE(_host->workingSetSignals(), signalsBefore + 1);
+        listContainer(controller, rootB, {}, &error, &next);
+        QVERIFY(!error);
+
+        // attaching again stores nothing new: no signal
+        controller->detachSpace(QStringLiteral("space-b"));
+        _serviceConfigs[QStringLiteral("space-b")].deferStart = false;
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QCOMPARE(_host->workingSetSignals(), signalsBefore + 1);
+
+        // a start that stored its root row and then failed still announces it
+        _serviceConfigs[QStringLiteral("space-c")].deferStart = true;
+        auto failing = attach(controller, account, QStringLiteral("space-c"), QStringLiteral("C"));
+        service(QStringLiteral("space-c"))->config.startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        service(QStringLiteral("space-c"))->finishStart();
+        QCOMPARE(failing->error, QStringLiteral("offline"));
+        QCOMPARE(_host->workingSetSignals(), signalsBefore + 2);
     }
 
     void testRouting()
@@ -1102,9 +1172,13 @@ private Q_SLOTS:
         QCOMPARE(a->calls, QStringList({QStringLiteral("cancel(t9)")}));
         QCOMPARE(b->calls, QStringList({QStringLiteral("cancel(t9)")}));
 
-        // a Space whose service is detached
+        // a Space whose service is detached: its root still answers from the store, calls into it are unreachable
+        QVERIFY(store->upsert(storedItem(QStringLiteral("b-other"), QStringLiteral("space-b"), rootB, QStringLiteral("other"))) > 0);
         controller->detachSpace(QStringLiteral("space-b"));
-        QCOMPARE(itemError(controller, rootB).code, ErrorCode::ServerUnreachable);
+        QVERIFY(!itemError(controller, rootB));
+        QCOMPARE(itemError(controller, QStringLiteral("b-other")).code, ErrorCode::ServerUnreachable);
+        listContainer(controller, rootB, {}, &error, &next);
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
     }
 
     void testPerformActionGroupsBySpace()
@@ -1509,30 +1583,216 @@ private Q_SLOTS:
         QCOMPARE(result->root, rootPath + QStringLiteral("/Personal/"));
         QVERIFY(_servicesCreated.isEmpty());
 
-        // the root listing has its unstored root
+        // its root isn't stored: not listed, and its id is unknown
         Error error;
         QByteArray next;
-        const auto roots = listContainer(controller, rootContainerId(), {}, &error, &next);
-        QCOMPARE(roots.size(), 1);
-        const Item root = roots.first();
-        QCOMPARE(root.id, OfflineSpaceService::rootItemId(QStringLiteral("space-a")));
-        QCOMPARE(root.id, QStringLiteral("offline:space-a"));
-        QCOMPARE(root.parentId, rootContainerId());
-        QCOMPARE(root.name, QStringLiteral("Personal"));
-        QVERIFY(root.isDir);
-        QCOMPARE(root.caps, FileProvider::Capabilities(Capability::AllowsReading | Capability::AllowsContentEnumerating));
-
-        // everything else is unreachable, and nothing is written
-        QCOMPARE(itemError(controller, root.id).code, ErrorCode::ServerUnreachable);
-        listContainer(controller, root.id, {}, &error, &next);
-        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
-        const int fd = makeDescriptor();
-        controller->fetchContents(root.id, {}, fd, QStringLiteral("t"), [&](const Error &e, const Item &) { error = e; });
-        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
-        QVERIFY(!isOpen(fd));
+        QVERIFY(listContainer(controller, rootContainerId(), {}, &error, &next).isEmpty());
+        QVERIFY(!error);
+        QCOMPARE(itemError(controller, OfflineSpaceService::rootItemId(QStringLiteral("space-a"))).code, ErrorCode::NoSuchItem);
+        // it writes nothing
         QVERIFY(controller->store()->workingSet({}, -1).isEmpty());
         QCOMPARE(controller->store()->space(QStringLiteral("space-a"))->folderName, QStringLiteral("Personal"));
         QVERIFY(controller->store()->space(QStringLiteral("space-a"))->rootItemId.isEmpty());
+
+        // the service itself
+        SpaceRow row;
+        row.spaceId = QStringLiteral("space-x");
+        row.folderName = QStringLiteral("Offline");
+        OfflineSpaceService offline(row, nullptr);
+        Item root;
+        offline.start([&](const Error &e, const Item &item) {
+            error = e;
+            root = item;
+        });
+        QVERIFY(!error);
+        QCOMPARE(root.id, QStringLiteral("offline:space-x"));
+        QCOMPARE(root.parentId, rootContainerId());
+        QCOMPARE(root.name, QStringLiteral("Offline"));
+        QVERIFY(root.isDir);
+        QCOMPARE(root.caps, FileProvider::Capabilities(Capability::AllowsReading | Capability::AllowsContentEnumerating));
+        offline.itemForIdentifier(root.id, [&](const Error &e, const Item &) { error = e; });
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
+        offline.enumerateItems(root.id, {}, [&](const Error &e, const QList<Item> &, const QByteArray &) { error = e; });
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
+        const int fd = makeDescriptor();
+        offline.fetchContents(root.id, {}, fd, QStringLiteral("t"), [&](const Error &e, const Item &) { error = e; });
+        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(!isOpen(fd));
+    }
+
+    void testStartReconnectsTheDomain()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+
+        // the relaunch undoes the quit's temporary disconnection before serving the extension
+        controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        const auto reconnect = _host->calls.indexOf(QStringLiteral("reconnectDomain()"));
+        QVERIFY(reconnect > _host->calls.indexOf(QStringLiteral("domainRootPath()")));
+        QVERIFY(reconnect < _host->calls.indexOf(QStringLiteral("connectBackend()")));
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 1);
+    }
+
+    void testRemoveWhileAttachWaitsOnAddDomain()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        _hostConfig.deferred = true;
+
+        auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
+        QPointer<FakeHost> host = _host;
+        bool removed = false;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { removed = true; });
+        QVERIFY(removed);
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
+
+        // the attach finishes (detached), then the unused domain goes
+        host->releaseAll();
+        QCOMPARE(result->calls, 1);
+        QVERIFY(!result->error.isEmpty());
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QCOMPARE(host->calls.last(), QStringLiteral("connectBackend(nullptr)"));
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        QVERIFY(_services.isEmpty());
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        QVERIFY(!host);
+    }
+
+    void testRemoveWhileStarting()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        _serviceConfigs[QStringLiteral("space-a")].deferStart = true;
+
+        auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
+        QVERIFY(!result->done());
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(result->calls, 1);
+        QVERIFY(!result->error.isEmpty());
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+    }
+
+    void testOneDomainRemovalAtATime()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QPointer<FakeHost> host = _host;
+        host->config.deferred = true;
+
+        // the last Space goes: removal in flight; b arrives and goes again meanwhile
+        bool removedA = false;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { removedA = true; });
+        auto attachB = attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"));
+        bool removedB = false;
+        controller->removeSpace(QStringLiteral("space-b"), [&] { removedB = true; });
+        QVERIFY(removedB);
+        QCOMPARE(attachB->calls, 1);
+        QVERIFY(!attachB->error.isEmpty());
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+
+        host->releaseAll();
+        QVERIFY(removedA);
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QCOMPARE(host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 1);
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+    }
+
+    void testRemoveSpaceOpensTheStore()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        const int hostsBefore = _hostsCreated;
+
+        // a launch where neither Space attaches: removing them still removes their rows, and the last one the domain
+        controller = DomainController::forAccount(account);
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(controller->store()->spaces().size(), 1);
+        QCOMPARE(controller->store()->spaces().first().spaceId, QStringLiteral("space-b"));
+        QVERIFY(QFileInfo::exists(itemsDbPath(account)));
+        QCOMPARE(_hostsCreated, hostsBefore);
+
+        controller->removeSpace(QStringLiteral("space-b"), {});
+        QCOMPARE(_hostsCreated, hostsBefore + 1);
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)"), QStringLiteral("connectBackend(nullptr)")}));
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+    }
+
+    void testRemoveSpaceKeepsAnUnreadableStore()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+        for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            QFile::remove(itemsDbPath(account) + suffix);
+        }
+        {
+            QFile file(itemsDbPath(account));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("not a database");
+        }
+        const int hostsBefore = _hostsCreated;
+
+        controller = DomainController::forAccount(account);
+        bool removed = false;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { removed = true; });
+        QVERIFY(removed);
+        // its rows can't be read: the file and the domain stay
+        QCOMPARE(_hostsCreated, hostsBefore);
+        QFile file(itemsDbPath(account));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), QByteArrayLiteral("not a database"));
+    }
+
+    void testMaterializedSetIsPerConnection()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        for (const auto &id : {QStringLiteral("f1"), QStringLiteral("f2")}) {
+            QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-a"), rootA, id)) > 0);
+        }
+
+        // the connection drops mid-set: the next set starts afresh
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        _host->connectBackend(nullptr);
+        controller->materializedItemsChanged({QStringLiteral("f2")}, true, [] { });
+        QCOMPARE(store->materializedDescendants(rootA), QStringList({QStringLiteral("f2")}));
+
+        // and so when a new connection arrives
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        _host->connectBackend(controller);
+        controller->materializedItemsChanged({}, true, [] { });
+        QVERIFY(store->materializedDescendants(rootA).isEmpty());
     }
 };
 

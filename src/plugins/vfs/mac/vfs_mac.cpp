@@ -59,9 +59,14 @@ void VfsMac::unregisterFolder()
     ++_startGeneration;
     if (_controller) {
         disconnect(_controller, nullptr, this, nullptr);
-        _controller->removeSpace(_spaceId, {});
+    }
+    // the account's current controller: the one this started with may have shut down (its Space row must go all the same)
+    DomainController *controller = _account ? DomainController::forAccount(_account) : _controller.data();
+    if (controller && !_spaceId.isEmpty()) {
+        controller->removeSpace(_spaceId, {});
     }
     _controller = nullptr;
+    _account = nullptr;
 }
 
 bool VfsMac::socketApiPinStateActionsShown() const
@@ -116,6 +121,7 @@ void VfsMac::startImpl(const VfsSetupParams &params)
         disconnect(_controller, nullptr, this, nullptr);
     }
     _controller = controller;
+    _account = params.account;
     _spaceId = params.spaceId;
 
     connect(controller, &DomainController::spaceStateChanged, this, [this](const QString &spaceId, Vfs::BackendState state, const QString &message) {

@@ -11,8 +11,9 @@ namespace OCC::FileProvider {
 /** The SpaceService DomainController uses while no factory is set (until the real SpaceBackend is wired).
  *
  * start() succeeds with a root item that is not stored: id "offline:<spaceId>", named
- * after SpaceRow::folderName. Every other request replies ServerUnreachable (descriptors
- * are closed). It writes nothing, scans nothing and emits nothing.
+ * after SpaceRow::folderName (so the Space is not in the root listing, which comes from
+ * stored root rows). Every other request replies ServerUnreachable (descriptors are
+ * closed). It writes nothing, scans nothing and emits nothing.
  */
 class OfflineSpaceService : public SpaceService
 {

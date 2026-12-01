@@ -391,6 +391,41 @@ private Q_SLOTS:
         QCOMPARE(vfs.filesystemRoot(), QStringLiteral("/domain/root/Personal/"));
     }
 
+    void testUnregisterAfterTheControllerShutDown()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory(
+            [](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) { return new RecordingSpaceService(row, parent); });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        const QString itemsDb = accountDataDir(account->uuid()) + QStringLiteral("items.db");
+
+        VfsMac personal;
+        VfsMac project;
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!host);
+
+        // the folders are removed after their controller shut down: the rows go all the same, and with the last one the domain
+        personal.stop();
+        personal.unregisterFolder();
+        QVERIFY(QFileInfo::exists(itemsDb));
+        project.stop();
+        project.unregisterFolder();
+        QVERIFY(host);
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QVERIFY(!QFileInfo::exists(itemsDb));
+        // a second unregister does nothing
+        project.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+    }
+
     void testStopOvertakesStart()
     {
         QPointer<RecordingHost> host;
@@ -461,9 +496,11 @@ private Q_SLOTS:
         vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
         QCOMPARE(service->hostStates, QList<Vfs::HostState>({Vfs::HostState::Offline}));
 
+        // (the domain setup reconnects once)
+        QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 1);
         vfs.setHostState(Vfs::HostState::Online);
         QCOMPARE(service->hostStates.last(), Vfs::HostState::Online);
-        QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 1);
+        QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 2);
         QCOMPARE(host->calls.count(QStringLiteral("signalErrorResolved")), 1);
     }
 

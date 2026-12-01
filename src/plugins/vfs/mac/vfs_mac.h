@@ -11,6 +11,8 @@
 
 namespace OCC {
 
+class Account;
+
 namespace FileProvider {
     class DomainController;
 }
@@ -62,6 +64,7 @@ protected:
 
 private:
     QPointer<FileProvider::DomainController> _controller;
+    QPointer<Account> _account;
     QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;

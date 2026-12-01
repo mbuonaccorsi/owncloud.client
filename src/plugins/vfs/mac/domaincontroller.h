@@ -41,13 +41,19 @@ class FileProviderHost;
  * (routing rule: spaceservice.h).
  *
  * Domain setup, on the first attach (and again after a failed one): open the store at
- * accountDataDir(uuid) + "items.db", then strictly addDomain() → domainRootPath() → connectBackend(this).
+ * accountDataDir(uuid) + "items.db", then strictly addDomain() → domainRootPath() → reconnectDomain()
+ * (undoes the temporary disconnection of the last quit) → connectBackend(this).
  * The domain id is the account uuid without braces, the display name "<davDisplayName> – <url host>".
  * Attaches are served one at a time, in the order they arrive; attaches arriving while one is in flight
  * are queued, and a failed domain setup fails every attach queued at that time.
  *
- * Lifetime: survives its last detachSpace(). Destroyed (deleteLater) only after the last removeSpace(),
- * at QCoreApplication::aboutToQuit, or when its account is destroyed.
+ * The root listing, and itemForIdentifier() of a Space root, come from the stored root row of every
+ * SpaceRow, attached or not (a SpaceRow whose root row isn't stored yet is left out); detaching changes
+ * nothing there, removeSpace() does. A routed request for a Space that is stored but not attached, or
+ * still starting, replies ServerUnreachable.
+ *
+ * Lifetime: survives its last detachSpace(). Destroyed (deleteLater) only after the domain was removed
+ * with the last Space, at QCoreApplication::aboutToQuit, or when its account is destroyed.
  *
  * Main-thread only.
  */
@@ -80,8 +86,10 @@ public:
 
     /** Vfs::unregisterFolder(): detaches the Space and deletes its rows.
      *
-     * When no Space is left, removes the domain (PreserveDirtyUserData), deletes items.db and its -wal and -shm,
-     * and retires this controller. completion runs when that is done.
+     * Opens the store first if needed (an open error deletes nothing and keeps the domain). When no
+     * other Space is stored, attached or waiting to attach, removes the domain (PreserveDirtyUserData),
+     * deletes items.db and its -wal and -shm, and retires this controller; completion runs when that
+     * is done. If an attach is still in flight, the check runs again when it finishes.
      */
     void removeSpace(const QString &spaceId, std::function<void()> completion);
 
@@ -132,8 +140,6 @@ private:
     {
         SpaceService *service = nullptr;
         QString folderName;
-        /// The root item start() replied with (not stored by an OfflineSpaceService).
-        Item rootItem;
     };
 
     /// The owning Space of an id, or the error to reply with.
@@ -153,6 +159,10 @@ private:
     /// Completes the current attach and every queued one with error.
     void failAll(const QString &error);
     void setupDomain();
+    /// Creates the host if there is none; false when no host can be had.
+    bool ensureHost();
+    /// Opens the store if it isn't; the error, empty on success. Never deletes the file on an error.
+    QString openStore();
     void attachCurrent();
     /// The SpaceRow for the current attach: the existing one, or a new one with a unique folder name.
     SpaceRow spaceRowFor(const PendingAttach &attach);
@@ -160,20 +170,32 @@ private:
     QString filesystemRootFor(const QString &folderName) const;
 
     void onBackendConnected();
+    void onBackendDisconnected();
     void onSpaceChanged(GraphApi::Space *space);
     /// Stops everything; disconnects the domain (temporary) when disconnectDomain is set; retires.
     void shutdown(bool disconnectDomain);
     /// Drops this controller from the registry and deletes it later.
     void retire();
     void closeStoreAndDeleteFiles();
+    /** Removes the domain when no Space other than removedSpaceId is stored, attached or waiting to attach.
+     *
+     * While an attach is in flight it only notes the request (_removalPending); finishing the queue checks again.
+     */
+    void removeDomainIfUnused(const QString &removedSpaceId, std::function<void()> done);
+    void removeDomain(std::function<void()> done);
+    /// After the attach queue ran dry: a pending removal check.
+    void checkPendingRemoval();
+    /// The Space's root row is stored.
+    bool hasStoredRoot(const QString &spaceId);
 
-    /// The Space an id belongs to: the store, else the root item of an attached Space. Empty when unknown.
+    /// The Space a stored item belongs to; empty when unknown.
     QString spaceOf(const QString &id);
     Route route(const QString &id);
     /// SpaceService::writable() of the attached Space, false when not attached.
     bool writableFor(const QString &spaceId) const;
     QList<Item> toItems(const QList<StoredItem> &rows) const;
-    Item rootListingItem(const QString &spaceId, const AttachedSpace &attached);
+    /// The stored root rows of all SpaceRows.
+    QList<Item> rootListing();
 
     QPointer<Account> _account;
     QUuid _accountUuid;
@@ -197,6 +219,9 @@ private:
     QPointer<SpaceService> _starting;
     /// An attach or the domain removal is in flight.
     bool _busy = false;
+    bool _removingDomain = false;
+    /// removeSpace() found no Space left but an attach in flight.
+    bool _removalPending = false;
     /// processQueue() is running (re-entrancy guard).
     bool _processing = false;
     bool _shutDown = false;
