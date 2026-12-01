@@ -268,3 +268,101 @@ Binding like the Contracts. The headers in `src/plugins/vfs/mac/` and `Shared/` 
 - **W3-P Probe full mode**: `test/fileprovider/**`; real DomainController + SpaceBackend against FakeAM, sets the space-service factory itself; ships `live_gate_l1.sh`.
 
 **W4-A test addition**: an upload followed by a scan yields zero change events.
+
+## Wave 2 final briefs (architect, after the end-of-Wave-1 review) — supersede earlier Wave 2 text
+
+Paths: `MAC` = `src/plugins/vfs/mac`, `EXT` = `shell_integration/MacOSX/OwnCloudFileProvider`.
+Shorthand adds `XCT : xcodebuild test -project $WT/shell_integration/MacOSX/OwnCloudFileProvider/OwnCloudFileProvider.xcodeproj -scheme FileProviderExtTests -destination 'platform=macOS' CODE_SIGN_IDENTITY=- SYMROOT=$WT/build-fp/fp-xctest`.
+Rules: the rulings above are binding; never launch a stock-identity app or run pluginkit in a worktree; report any new file name outside the planned lists.
+
+### End-of-Wave-1 review findings (folded into the briefs)
+1. W2-B must ship a default `OfflineSpaceService` so `FolderManFileProviderTest` stays green when the skeleton is replaced.
+2. The XPC class whitelist lives only in `xpcbackendadapter_mac.mm:206-221`; W2-C creates `EXT/Shared/OCFileProviderInterfaces.h` with the same whitelist; W3-A switches the adapter to it.
+3. `folderDisplayName` is not stable across launches; the Finder folder name is chosen once and persisted in `SpaceRow.folderName` (W2-B).
+4. `OWNCLOUD_FILEPROVIDER_TEST_ROOT` is honoured by production builds; W2-B logs a warning when the loopback host is selected.
+5. Pause has no backend effect yet (W4-B scope).
+
+### W2-A SpaceBackend read path + scanner (starts after W1-E passes review)
+Owns `MAC/spacebackend.{h,cpp}`, `MAC/remotechangescanner.{h,cpp}`, `MAC/test/testspacebackend.cpp`, `MAC/test/testremotechangescanner.cpp`. Read plan §2.3, §4.2–§4.4; `spaceservice.h`, `itemstore.h`, `itemconversion.h`, `fptypes.h`, `remotelisting.h`, `transfermanager.h`.
+Contract: `class SpaceBackend : public SpaceService`, ctor `(Account*, const SpaceRow&, ItemStore*, FileProviderHost*, QObject *parent)` matching `SpaceServiceFactory`; `writable()` stays false.
+- `start()`: depth-0 listing of the Space root; upsert root row (`id` = self id, `parentId = rootContainerId()`, `name = SpaceRow.folderName`); write `rootItemId` back with `upsertSpace`; complete with `toItem(row, writable())`.
+- Root self entry in any later listing/scan: build the upsert from the existing row, change `etag`/`perms` only (+ `setChildrenEtag`); never name or parent.
+- `enumerateItems(container, page)`: first page = depth-1 listing, upsert children in one `Transaction`, tombstone children no longer listed, `setChildrenEtag`, then serve from the store with `children(parentId, afterId, limit)`; tokens only via `encodePageToken`/`decodePageToken` (foreign/undecodable → `PageExpired`); last page: if `currentSeq() != startSeq` → `host->signalEnumerator(workingSetId())`; later pages no network.
+- Name clashes: withhold the second of two names clashing case-insensitively or under NFC; log; keep per-Space `withheldNames()` for W4-B.
+- `itemForIdentifier`: from the store; no network if the row exists.
+- `fetchContents`: `TransferManager::download` with empty `expectedEtag`; returned etag == stored → leave row (never store the transmission checksum); else depth-0 `RemoteListingJob`, upsert, reply `toItem`; 404 → tombstone, `NoSuchItem`, signal working set; progress → `host->reportTransferProgress`; `cancelTransfer` → `TransferManager::cancel`.
+- `createItem`/`modifyItem`/`deleteItem`/`performAction` → `NotPermitted`; close any descriptor passed in.
+- Scanner (`requestScan()`): one at a time, a trigger during a scan queues exactly one follow-up; depth-1 on root, self etag == `last_root_etag` ends it; recurse only into listed dirs (`children_etag` not NULL) whose etag changed; apply all upserts first, then tombstone ids not seen in any listed directory, in one `Transaction`; set `last_root_etag` only after a fully successful pass; `signalEnumerator(workingSetId())` if any seq was taken; emit `scanFinished` and `stateChanged` (Busy→Idle; Offline/Error with message); `authenticationFailed` → `scanFinished(NotAuthenticated)`.
+- `stop()`: `abortAll` listings and transfers; every pending completion `ServerUnreachable` exactly once; no emissions afterwards.
+- `setHostState`: store; non-Online → new requests `ServerUnreachable` (`NotAuthenticated` for SignedOut) and scans suspended.
+- Every bulk store write inside one `Transaction`.
+Exit `TEST -R "SpaceBackend|RemoteChangeScanner"` + full TEST. Test-engineer (FakeAM, real ItemStore in temp dir, loopback host): unchanged root etag → exactly one PROPFIND; one PROPFIND per changed listed dir, unlisted not walked; remote add/edit/rename/move (one update)/delete; failed PROPFIND mid-scan keeps `last_root_etag` and committed rows; root name/parent unchanged after scan; download then scan = zero change events; tombstone-between-pages probe; 404 on fetch; clash withholding; `stop()` with listing+download in flight (exactly-once, fds closed); queued follow-up scan runs once.
+
+### W2-B DomainController + VfsMac
+Owns `MAC/domaincontroller.{h,cpp}`, `MAC/vfs_mac.{h,cpp}`, `MAC/CMakeLists.txt`, `MAC/test/CMakeLists.txt`, `MAC/test/testdomaincontroller.cpp`, `MAC/test/testvfsmac.cpp`, new `MAC/offlinespaceservice.{h,cpp}`. Read plan §2.5, §4.1, §4.8; routing rule in `spaceservice.h`/`backendservice.h`; `fileproviderhost.h` docs; `test/testfoldermanfileprovider.cpp` (must stay green).
+Publish `domaincontroller.h`:
+```cpp
+class DomainController : public QObject, public BackendService {
+    static DomainController *forAccount(Account *account);          // registry keyed by uuid
+    void attachSpace(const VfsSetupParams &params, std::function<void(const QString &error, const QString &filesystemRoot)>);
+    void detachSpace(const QString &spaceId);                        // Vfs::stop
+    void removeSpace(const QString &spaceId, std::function<void()>); // Vfs::unregisterFolder
+    void setHostState(const QString &spaceId, Vfs::HostState);
+    static void setSpaceServiceFactory(SpaceServiceFactory);         // null => OfflineSpaceService
+    static void setHostFactory(std::function<FileProviderHost*(const QString &domainId, QObject*)>); // null => createFileProviderHost
+    ItemStore *store(); FileProviderHost *host();
+Q_SIGNALS:
+    void spaceStateChanged(const QString &spaceId, OCC::Vfs::BackendState, const QString &message);
+};
+```
+- First attach: mkpath `accountDataDir(uuid)`; open `ItemStore` at `accountDataDir(uuid) + "items.db"`; `open()` error = attach error (never delete the db here); then strictly `addDomain(displayName)` → `domainRootPath` → `connectBackend(this)`. Display name `<davDisplayName> – <url host>` with `/` and `:` → `-`. Domain id = uuid without braces. Attaches arriving while in flight are queued and completed in order.
+- `folderName` chosen once per `spaceId`: reuse an existing `SpaceRow.folderName` whatever `params.folderDisplayName` says; else sanitise (`/`,`:` → `-`, trim, empty → "Space") and make unique among the account's rows with " (2)", " (3)"…; write the `SpaceRow` before creating the service; `filesystemRoot` = `<domain root>/<folderName>/`.
+- `isFresh()` store with an existing domain: re-create `SpaceRow`s as Spaces attach, then `signalEnumerator(workingSetId())` once.
+- Routing exactly per the headers: `toItem(row, owningSpace->writable())`, false when no attached service; root listing = `toItem` of each attached Space's root row; working set and `changesSince` from the store with `fptypes.h` tokens and the `startSeq` last-page rule; `enumerateChanges` for non-working-set → `SyncAnchorExpired`; `materializedItemsChanged` accumulate, `setMaterialized` on `isLastBatch`.
+- `hello`: version mismatch → ok=false + `host->requestExtensionTermination`; `domainIdentifier` mismatch → error.
+- `OfflineSpaceService` (default while no factory, until W3-A): `start()` succeeds with a non-persisted root `Item` (`id = "offline:" + spaceId`, name = `folderName`); every other call `ServerUnreachable`; writes nothing.
+- Lifetime: survives its last `detachSpace`; destroyed only by the last `removeSpace` or at `aboutToQuit` (`stop()` every service, `disconnectDomain(reason, true)`, `connectBackend(nullptr)`, close store).
+- `removeSpace`: `stop()` + delete service; `ItemStore::removeSpace`; signal working set; if last `SpaceRow`: `removeDomain(PreserveDirtyUserData)` (log preserved path at warning), close store, delete `items.db`, `-wal`, `-shm`, drop from registry.
+- Host signals are synchronous: never delete host/controller in a slot (deleteLater); `connectBackend(nullptr)`/`removeDomain` emit `backendDisconnected` synchronously.
+- `SpacesManager::spaceChanged(space)` → `requestScan()` on the matching service; also once after a successful `start()` and on `backendConnected`.
+- `setHostState`: forward; on transition back to Online → `host->reconnectDomain()` + `host->signalErrorResolved(ServerUnreachable)`.
+- `VfsMac`: `startImpl` → `attachSpace` → `started()`/`error()`; `stop()` → `detachSpace`; `unregisterFolder()` → `removeSpace`; `setHostState` forwards; `spaceStateChanged` filtered by Space → `backendStateChanged`; `filesystemRoot()` empty before start; pin/availability stay stubs.
+- Warn when `OWNCLOUD_FILEPROVIDER_TEST_ROOT` selects the loopback host.
+- CMake: link `SQLite::SQLite3` to `vfs_plugin_mac_static`; add `offlinespaceservice.cpp` to planned sources.
+Exit `TEST -R "DomainController|VfsMac|FolderManFileProvider"`, full TEST, OFF. Test-engineer (fake SpaceService; own fake host with deferred completions): every routing line (unknown id, create in root, cross-Space move, performAction grouping); attach order; two attaches during addDomain; addDomain failure fails queued attaches; two Spaces same display name; folderName stable across re-attach with changed display name; fresh-store recovery; stop-then-unregister; last removeSpace removes domain + db files; hello mismatch; working-set paging with a tombstone in between; non-working-set enumerateChanges → SyncAnchorExpired; materializedItemsChanged batches; aboutToQuit sequence; no deletion inside a host signal.
+
+### W2-C Extension read path (Swift)
+Owns `EXT/FileProviderExt/**`, `EXT/FileProviderExtTests/**`, new `EXT/Shared/OCFileProviderInterfaces.h`, and `EXT/OwnCloudFileProvider.xcodeproj/**` only if membership exceptions are needed. Read plan §2.2, §3.2, §4.2–§4.4, §6 Swift row; `EXT/Shared/*.h`; `MAC/xpcbackendadapter_mac.mm:200-225`; `MAC/fileproviderhost_mac.mm`.
+Adding files: drop Swift into `FileProviderExt/` or `FileProviderExtTests/` (synchronised groups); non-Swift files need `membershipExceptions`; tests use extension types directly via the bridging header.
+- `Shared/OCFileProviderInterfaces.h`: `NS_INLINE NSXPCInterface *OCFPBackendInterface(void)` and `OCFPExtensionInterface(void)` with exactly the adapter's `setClasses:` whitelist; import in the bridging header (don't touch `MAC/`).
+- `ServiceSource.swift`: `NSFileProviderServicing`, one source for every item identifier named `OCFPServiceName(<own bundle id>)`; anonymous `NSXPCListener`; on accept: peer check from Info.plist `OCFPAppBundleIdentifier`/`OCFPTeamIdentifier` ("anchor apple generic and identifier … and certificate leaf[subject.OU] = …"), empty team → skip with warning; set both interfaces from the shared header; export the `OCFPExtensionProtocol` object; hand the connection to `BackendConnection`; `pingWithReply:` replies immediately and unconditionally, before any hello; `terminateWithReason:` logs and exits; `transferProgress…` → `Transfers`.
+- `BackendConnection.swift` (actor): `withBackend { proxy in … }`; first use per connection sends `hello` (`OCFP_PROTOCOL_VERSION`, domain identifier), ok=false → `serverUnreachable` + drop; no connection → ring the bell (`OCFPBellName(<NSExtensionFileProviderDocumentGroup>)` via `notify_post`) at once and every 2 s up to 10 s, then `serverUnreachable`; clear on invalidation/interruption, fail in-flight calls with `serverUnreachable`; every proxy call via `remoteObjectProxyWithErrorHandler`.
+- `Extension.swift`: `item(for:)`, `fetchContents`, `enumerator(for:)`; create/modify/delete error locally (W3-C); `materializedItemsDidChange` no-op; `invalidate()`; trash container enumerator finishes empty.
+- `Enumerator.swift`: stateless; opaque `Data` pages; `enumerateChanges`; `currentSyncAnchor`; identifiers cross as `rawValue`.
+- `Item.swift`: from `OCFileProviderKeys.h` keys; `capabilities`/`contentPolicy` by `rawValue:`; `documentSize = nil` for directories; `contentType` folder or by extension; `itemVersion` from the two blobs.
+- `Transfers.swift`: temp file in `manager.temporaryDirectoryURL()`; write `FileHandle`; `Progress` per transfer id; `cancellationHandler` → `cancelTransfer`; close the handle before completing; only regular files are passed.
+- `ErrorMapping.swift`: `OCFPErrorDomain` code → `NSFileProviderError`/Cocoa error, incl. item-carrying collision and rejected-deletion built from `OCFPErrorItemKey`.
+Exit XCT green; BUILD green (appex in bundle); `admin/osx/test_dev_packaging.sh` passes. Test-engineer (mock `OCFPBackendProtocol`): item mapping incl. dir nil size, caps/policy pass-through, versions; enumerator pages and change batches incl. `moreComing` and `syncAnchorExpired`; no connection → ≥4 rings then `serverUnreachable`; connection arriving mid-wait resumes; hello once per connection, ok=false; ping needs no hello; `Progress` cancel → `cancelTransfer`; every `OCFPErrorCode` maps; shared interface header covers the protocol selectors.
+
+### W2-D Opt-in UI
+Owns `src/gui/newaccountwizard/**`, `src/gui/folderwizard/**`, `src/gui/FoldersGui/accountfolderscontroller.cpp`, `src/gui/application.cpp`, `src/gui/socketapi/socketapi.cpp`, and `src/gui/newaccount*.{h,cpp}` if the root-dir rule lives there (report which). Read plan §2.7, §3.4 GUI rows; recon-core "GUI gating"; `Folder::userVisiblePath()` doc.
+- Wizard availability: `preferredVfsModeForNewFolders() != Vfs::Off`. Default `USE_VFS` only when that mode is `WindowsCfApi` or the theme forces VFS; macOS stays `SYNC_ALL`.
+- Mode `MacFileProvider` + virtual files selected: disable local-folder picker; no sync-root requirement/validation; skip `pathSupportDetail`.
+- Folder wizard: generalise the `WindowsCfApi` comparisons (`folderwizard.cpp:94`, `:133`, `folderwizardselectivesync.cpp:44`); no local-path page and no selective-sync page for this mode.
+- `accountfolderscontroller.cpp`: `:204` exists(path()) and `:237-238` showInFileManager(path()) → `userVisiblePath()`; "Show in Finder" disabled while empty; `:224` pathSupportDetail skipped for this mode; "Choose what to sync" and the VFS toggle hidden for FP folders; `:126`, `:161` keep `bestAvailableVfsMode()` (Windows-only).
+- `application.cpp:72-76`: log whether the mac plugin is available.
+- `SocketApi::registerAccount`: don't broadcast `defaultSyncRoot` for an account whose folders are all FP folders.
+Exit BUILD, TEST, OFF. Test-engineer (controller/model level, `OWNCLOUD_FILEPROVIDER_TEST_ROOT`): macOS default SYNC_ALL with plugin available; selecting VFS → useVfs with no root requirement; forced-VFS theme path; folder-wizard result has useVirtualFiles and no local path; option OFF identical to before.
+
+### W2-P Probe (static) + Live Gate L0 script
+Owns `test/fileprovider/**` (new), `test/CMakeLists.txt`, `admin/osx/sign_dev.sh`, `admin/osx/test_dev_packaging.sh`, `cmake/modules/OCMacDevSign.cmake`. Read plan Phase 0 questions (plan line 497); `MAC/fileproviderhost_mac.h` incl. `MacFileProviderHostSeam`; `MAC/backendservice.h`; `admin/osx/sign_dev.sh`.
+- `owncloud-fpprobe`: only when `BUILD_TESTING AND BUILD_FILE_PROVIDER`; links `vfs_plugin_mac_static` (host only, doesn't load the plugin module); output `$<TARGET_FILE_DIR:owncloud>` (`Contents/MacOS`); `QCoreApplication`.
+- `--static`: `createFileProviderHost("fpprobe-static")`, display name "Probe"; built-in `BackendService`: root has folder `probe` containing `hello.txt` (fixed bytes, constant versions), read-only caps, constant anchor, empty changes; `fetchContents` writes the bytes to the fd and reports progress.
+- Stdout one line per event: `DOMAIN_ADDED`, `ROOT_PATH=<path>`, `CONNECTED`, `HELLO version=<n>`, `ENUMERATE container=<id>`, `FETCH id=<id>`, `DISCONNECTED`, `ERROR <text>`. `--remove` removes the domain and exits. SIGTERM → clean `connectBackend(nullptr)`.
+- `sign_dev.sh`: sign the probe if present with `--identifier <rev-domain>` and `${OC_MAC_DEV_SIGN_ENTITLEMENTS_DIR}/app.entitlements`, before the app; keep the identity/peer-team mismatch failure; respect `include_guard` and the `CACHE INTERNAL` dir; script header says re-run `mac_sign_dev` after every build.
+- `test/fileprovider/live_gate_l0.sh <app bundle>`: refuse bundle id `com.owncloud.desktopclient` or a bundle not under `/Applications`; per-step timeouts (background + kill); steps: (1) start `probe --static`, wait for `ROOT_PATH`; (2) `ls` root; (3) `ls` root/probe; (4) `cat hello.txt`, compare bytes; (5) confirm `HELLO`/`ENUMERATE`/`FETCH`; (6) kill probe, `ls` again (listed content still lists), `cat` of the downloaded file succeeds; (7) restart probe, wait ≤15 s for `CONNECTED`; (8) bell test: `pkill -f FileProviderExt`, `ls` an unlisted path, confirm `CONNECTED` follows without restarting the probe; (9) `--remove`, CloudStorage dir gone. Capture `log show --last 5m --predicate 'subsystem CONTAINS "fileprovider" OR process == "FileProviderExt"'`; record which service route connected and any TCC prompt text. `--dry-run` validates args and guard only.
+- Extend `test_dev_packaging.sh`: probe present, identifier, entitlements.
+Exit (worktree): BUILD and OFF green; `live_gate_l0.sh --dry-run`; `test_dev_packaging.sh` passes. Do not run the probe. Test-engineer: packaging checks only.
+
+### Live Gate L0 (orchestrator, after W2-C and W2-P merge)
+`admin/osx/setup_dev_branding.sh cloud.buonaccorsi.owncloud`; confirm `OEM.cmake` sets `WITHOUT_AUTO_UPDATER`; `$D/oc-build.sh <root> <root>/build-dev -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=CXRPKP22Y7. -DOC_CODESIGN_IDENTITY="Apple Development: Michael Buonaccorsi (9P88XTR362)"`; `OC_BUILD_TARGET=mac_sign_dev` same args; `admin/osx/install_dev.sh`; `test/fileprovider/live_gate_l0.sh /Applications/owncloud-dev.app`. Bring output + log capture to the architect (transport ruling, anchor-ordering question, Wave 3 briefs). A run with identity `-` is informational only (separate build dir).
