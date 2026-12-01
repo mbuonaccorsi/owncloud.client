@@ -117,12 +117,21 @@ final class ServiceSourceTests: XCTestCase {
     // MARK: Over XPC
 
     func testPingNeedsNoHello() async throws {
+        // the app never answers hello
+        let helloReply = HeldReply<Void>()
+        backend.hello = { _, _, reply in helloReply.hold { reply(true, "1.0", nil) } }
         let app = try dial()
         await ping(app)
 
-        XCTAssertEqual(backend.calls, [], "the ping is answered before and without any hello")
-        let connected = await waitUntil { await self.connection.isConnected }
-        XCTAssertTrue(connected, "the accepted connection is handed to BackendConnection")
+        let connected = await connection.isConnected
+        XCTAssertFalse(connected, "the ping is answered without a hello reply")
+        let greeted = await waitUntil { helloReply.isHeld }
+        XCTAssertTrue(greeted, "the accepted connection is greeted at once")
+
+        helloReply.release(())
+        let promoted = await waitUntil { await self.connection.isConnected }
+        XCTAssertTrue(promoted, "and used once the app replied")
+        XCTAssertEqual(backend.calls, ["hello"])
         XCTAssertEqual(bell.rings, 0)
     }
 
@@ -301,7 +310,14 @@ final class ServiceSourceTests: XCTestCase {
 
         let disconnected = await waitUntil { await !self.connection.isConnected }
         XCTAssertTrue(disconnected)
+        let rings = bell.rings
+        let start = Date()
         let (_, error) = await item("x")
+
         assertServerUnreachable(error)
+        // refused at once, not after the 500 ms bell wait
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
+        XCTAssertEqual(bell.rings, rings)
+        XCTAssertEqual(rings, 0)
     }
 }

@@ -15,12 +15,8 @@ final class ErrorMappingTests: XCTestCase {
 
     /// The whole table: every OCFPErrorCode.
     func testEveryCodeMaps() {
-        let versionConflict: (String, Int)
-        if #available(macOS 26.0, *) {
-            versionConflict = provider(.localVersionConflictingWithServer)
-        } else {
-            versionConflict = provider(.cannotSynchronize)
-        }
+        // outside a modifyItem with failOnConflict
+        let versionConflict = provider(.cannotSynchronize)
         let table: [(OCFPErrorCode, (String, Int))] = [
             (.noSuchItem, provider(.noSuchItem)),
             (.serverUnreachable, provider(.serverUnreachable)),
@@ -53,6 +49,22 @@ final class ErrorMappingTests: XCTestCase {
             XCTAssertEqual(local.nsError.domain, domain, "local code \(code.rawValue)")
             XCTAssertEqual(local.nsError.code, expected, "local code \(code.rawValue)")
         }
+    }
+
+    func testVersionConflictOfAModifyFailingOnConflict() {
+        let conflict = MockBackend.error(.versionConflict, "changed on the server")
+        let expected: NSFileProviderError.Code
+        if #available(macOS 26.0, *) {
+            expected = .localVersionConflictingWithServer
+        } else {
+            expected = .cannotSynchronize
+        }
+        assertError(ErrorMapping.fileProviderError(conflict, modifyFailsOnConflict: true), NSFileProviderErrorDomain, expected.rawValue)
+        assertError(ErrorMapping.fileProviderError(code: .versionConflict, modifyFailsOnConflict: true), NSFileProviderErrorDomain, expected.rawValue)
+        assertError(ErrorMapping.fileProviderError(conflict), NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
+        // the hook changes nothing else
+        assertError(ErrorMapping.fileProviderError(MockBackend.error(.noSuchItem), modifyFailsOnConflict: true),
+                    NSFileProviderErrorDomain, NSFileProviderError.Code.noSuchItem.rawValue)
     }
 
     func testCollisionCarriesTheExistingItem() throws {

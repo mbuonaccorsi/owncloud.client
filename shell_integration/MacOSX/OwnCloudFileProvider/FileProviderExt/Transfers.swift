@@ -30,7 +30,7 @@ final class Transfers: @unchecked Sendable {
         // a non-empty content version, else the current one
         let contentVersion = requestedVersion.flatMap { $0.contentVersion.isEmpty ? nil : $0.contentVersion }
 
-        Task {
+        let task = Task {
             defer { self.end(transferId) }
             let file: URL
             let handle: FileHandle
@@ -69,6 +69,14 @@ final class Transfers: @unchecked Sendable {
                 completionHandler(nil, nil, ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
             }
         }
+        // still waiting for the app: the wait ends at once; sent: the app answers the call with Cancelled
+        progress.cancellationHandler = { [backend, logger] in
+            logger.info("transfer \(transferId, privacy: .public) cancelled")
+            task.cancel()
+            Task {
+                await backend.sendIfConnected { $0.cancelTransfer(transferId) }
+            }
+        }
         return progress
     }
 
@@ -88,12 +96,6 @@ final class Transfers: @unchecked Sendable {
 
     private func begin(_ transferId: String) -> Progress {
         let progress = Progress(totalUnitCount: 0)
-        progress.cancellationHandler = { [backend, logger] in
-            logger.info("transfer \(transferId, privacy: .public) cancelled")
-            Task {
-                await backend.sendIfConnected { $0.cancelTransfer(transferId) }
-            }
-        }
         lock.withLock {
             progresses[transferId] = progress
         }

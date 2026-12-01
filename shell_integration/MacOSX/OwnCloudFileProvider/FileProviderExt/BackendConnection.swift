@@ -30,9 +30,6 @@ final class BackendLink: @unchecked Sendable {
     private var nextCallId: UInt64 = 0
     private var failed = false
 
-    /// The hello of this link; set and read by BackendConnection only.
-    fileprivate var handshake: Task<Void, Error>?
-
     init(channel: BackendChannel) {
         self.channel = channel
     }
@@ -91,11 +88,18 @@ private final class OnceContinuation<T>: @unchecked Sendable {
 /// The extension's way to the app's backend (OCFPBackendProtocol).
 ///
 /// Only the app can dial: it connects to ServiceSource's listener, which hands
-/// each connection to attach(). withBackend waits for a connection, ringing the
-/// bell (a Darwin notification the app observes) at once and every
-/// bellInterval, and fails with serverUnreachable after waitTimeout. The first
-/// call on every connection is hello; a refused hello drops the connection.
-/// A lost connection fails its calls in flight with serverUnreachable.
+/// each connection to attach(). A new connection is greeted at once (hello) and
+/// only replaces the current one when the app's reply arrives: replies are
+/// messages, so they pass the peer check, while merely connecting does not.
+/// Until then the current connection keeps serving; a new connection lost or
+/// failing before its reply is discarded.
+///
+/// withBackend waits for a greeted connection, ringing the bell (a Darwin
+/// notification the app observes) at once and every bellInterval, and fails
+/// with serverUnreachable after waitTimeout, or with userCancelled when its task
+/// is cancelled. A hello the app refuses fails the waiting calls with
+/// serverUnreachable. A lost connection fails its calls in flight with
+/// serverUnreachable.
 actor BackendConnection {
     struct Timing {
         var waitTimeout: Duration = .seconds(10)
@@ -107,7 +111,10 @@ actor BackendConnection {
     private let ring: @Sendable () -> Void
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "backend")
 
+    /// The greeted connection calls go to.
     private var link: BackendLink?
+    /// New connections waiting for their hello reply.
+    private var candidates: [ObjectIdentifier: BackendLink] = [:]
     private var waiters: [UInt64: (continuation: CheckedContinuation<BackendLink, Error>, timeout: Task<Void, Never>)] = [:]
     private var nextWaiterId: UInt64 = 0
     private var bell: Task<Void, Never>?
@@ -135,20 +142,20 @@ actor BackendConnection {
 
     // MARK: Calls
 
-    /// Calls the backend once connected and greeted.
+    /// Calls the backend once a greeted connection exists.
     ///
     /// call gets the proxy and a completion to finish with, exactly once. A backend
     /// error ends the call as is (OCFPErrorDomain), a connection failure as
-    /// serverUnreachable; map both with ErrorMapping.
+    /// serverUnreachable; map both with ErrorMapping. Cancelling the calling task
+    /// ends a wait for the connection with userCancelled (not a call already sent).
     func withBackend<T>(_ call: @escaping (OCFPBackendProtocol, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
         let link = try await connectedLink()
-        try await greet(link)
         return try await perform(on: link, call)
     }
 
     /// Calls the backend only if a greeted connection exists now; for messages without a reply (cancelTransfer).
-    func sendIfConnected(_ message: (OCFPBackendProtocol) -> Void) async {
-        guard let link, !link.isFailed, let handshake = link.handshake, (try? await handshake.value) != nil,
+    func sendIfConnected(_ message: (OCFPBackendProtocol) -> Void) {
+        guard let link, !link.isFailed,
               let proxy = link.channel.backendProxy(errorHandler: { [logger] error in
                   logger.error("message to the app failed: \(error.localizedDescription, privacy: .public)")
               })
@@ -179,36 +186,63 @@ actor BackendConnection {
         }
     }
 
-    // MARK: Connection
+    // MARK: Waiting for a connection
 
     private func connectedLink() async throws -> BackendLink {
         if invalidated {
             throw Self.unreachable("the extension was invalidated")
         }
         if let link {
-            return link
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            nextWaiterId += 1
-            let waiterId = nextWaiterId
-            let timeout = Task { [timing] in
-                try? await Task.sleep(for: timing.waitTimeout)
-                if !Task.isCancelled {
-                    self.waitTimedOut(waiterId)
-                }
+            // lost, but its detach() has not arrived yet: as good as none
+            guard link.isFailed else {
+                return link
             }
-            waiters[waiterId] = (continuation, timeout)
-            startRinging()
+            drop(link)
+        }
+        nextWaiterId += 1
+        let waiterId = nextWaiterId
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: ErrorMapping.fileProviderError(code: .cancelled))
+                    return
+                }
+                let timeout = Task { [timing] in
+                    try? await Task.sleep(for: timing.waitTimeout)
+                    if !Task.isCancelled {
+                        self.endWait(waiterId, throwing: Self.unreachable("no connection within \(timing.waitTimeout)"))
+                    }
+                }
+                waiters[waiterId] = (continuation, timeout)
+                startRinging()
+            }
+        } onCancel: {
+            Task {
+                await self.endWait(waiterId, throwing: ErrorMapping.fileProviderError(code: .cancelled))
+            }
         }
     }
 
-    private func waitTimedOut(_ waiterId: UInt64) {
+    /// Ends one wait with error, if it is still waiting.
+    private func endWait(_ waiterId: UInt64, throwing error: Error) {
         guard let waiter = waiters.removeValue(forKey: waiterId) else {
             return
         }
-        logger.error("no connection from the app in time")
+        logger.info("a request stopped waiting for the app: \(error.localizedDescription, privacy: .public)")
+        waiter.timeout.cancel()
         stopRingingIfIdle()
-        waiter.continuation.resume(throwing: Self.unreachable("no connection within \(timing.waitTimeout)"))
+        waiter.continuation.resume(throwing: error)
+    }
+
+    /// Ends every wait, with the link or with error.
+    private func endAllWaits(_ result: Result<BackendLink, Error>) {
+        let ended = waiters.values
+        waiters.removeAll()
+        stopRingingIfIdle()
+        for waiter in ended {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(with: result)
+        }
     }
 
     private func startRinging() {
@@ -231,61 +265,69 @@ actor BackendConnection {
         }
     }
 
-    /// Hello once per link; every caller waits for the same one.
-    private func greet(_ link: BackendLink) async throws {
-        let handshake: Task<Void, Error>
-        if let existing = link.handshake {
-            handshake = existing
-        } else {
-            handshake = Task { try await self.hello(on: link) }
-            link.handshake = handshake
-        }
-        try await handshake.value
-    }
+    // MARK: Connections
 
-    private func hello(on link: BackendLink) async throws {
-        let reply: (ok: Bool, appVersion: String?)
-        do {
-            reply = try await perform(on: link) { [domainIdentifier] proxy, finish in
-                proxy.hello(withProtocolVersion: Int(OCFP_PROTOCOL_VERSION), domainIdentifier: domainIdentifier) { ok, appVersion, error in
-                    if let error {
-                        finish(.failure(error))
-                    } else {
-                        finish(.success((ok, appVersion)))
-                    }
-                }
-            }
-        } catch {
-            logger.error("hello failed: \(error.localizedDescription, privacy: .public)")
-            drop(link)
-            throw Self.unreachable("the app did not accept the connection")
-        }
-        guard reply.ok else {
-            logger.error("the app (\(reply.appVersion ?? "unknown version", privacy: .public)) refused protocol version \(OCFP_PROTOCOL_VERSION)")
-            drop(link)
-            throw Self.unreachable("the app speaks another protocol version")
-        }
-        logger.info("connected to the app, version \(reply.appVersion ?? "unknown", privacy: .public)")
-    }
-
-    /// A connection from the app; replaces the current one. Resumes everyone waiting for a connection.
+    /// A connection from the app: greeted now, used once the app replies.
     func attach(_ newLink: BackendLink) {
         if invalidated || newLink.isFailed {
             newLink.channel.invalidate()
             return
         }
-        if let link {
-            logger.info("a new connection from the app replaces the current one")
-            drop(link)
+        candidates[ObjectIdentifier(newLink)] = newLink
+        Task {
+            await self.greet(newLink)
         }
-        link = newLink
-        let resumed = waiters.values
-        waiters.removeAll()
-        stopRingingIfIdle()
-        logger.info("the app connected; \(resumed.count) request(s) were waiting")
-        for waiter in resumed {
-            waiter.timeout.cancel()
-            waiter.continuation.resume(returning: newLink)
+    }
+
+    private enum HelloOutcome {
+        case accepted(appVersion: String?)
+        /// The app replied, refusing (another protocol version, another domain).
+        case refused(String)
+        /// No reply: the connection failed, or the peer's reply did not pass the check.
+        case lost(Error)
+    }
+
+    private func greet(_ candidate: BackendLink) async {
+        let outcome: HelloOutcome
+        do {
+            outcome = try await perform(on: candidate) { [domainIdentifier] proxy, finish in
+                proxy.hello(withProtocolVersion: Int(OCFP_PROTOCOL_VERSION), domainIdentifier: domainIdentifier) { ok, appVersion, error in
+                    if let error {
+                        finish(.success(.refused(error.localizedDescription)))
+                    } else if !ok {
+                        finish(.success(.refused("the app (\(appVersion ?? "unknown version")) speaks another protocol version than \(OCFP_PROTOCOL_VERSION)")))
+                    } else {
+                        finish(.success(.accepted(appVersion: appVersion)))
+                    }
+                }
+            }
+        } catch {
+            outcome = .lost(error)
+        }
+        candidates.removeValue(forKey: ObjectIdentifier(candidate))
+
+        switch outcome {
+        case .accepted(let appVersion):
+            if invalidated || candidate.isFailed {
+                drop(candidate)
+                return
+            }
+            if let link {
+                logger.info("a new connection from the app replaces the current one")
+                drop(link)
+            }
+            link = candidate
+            logger.info("connected to the app, version \(appVersion ?? "unknown", privacy: .public); \(self.waiters.count) request(s) were waiting")
+            endAllWaits(.success(candidate))
+        case .refused(let reason):
+            logger.error("the app refused the connection: \(reason, privacy: .public)")
+            drop(candidate)
+            // the current connection, if any, keeps serving; nobody waits while there is one
+            endAllWaits(.failure(Self.unreachable(reason)))
+        case .lost(let error):
+            // silently: whoever connected never answered as the app
+            logger.info("a new connection was lost before the app greeted it: \(error.localizedDescription, privacy: .public)")
+            drop(candidate)
         }
     }
 
@@ -300,12 +342,9 @@ actor BackendConnection {
     /// The extension is going away: fails everything and refuses new calls.
     func invalidate() {
         invalidated = true
-        let failed = waiters.values
-        waiters.removeAll()
-        stopRingingIfIdle()
-        for waiter in failed {
-            waiter.timeout.cancel()
-            waiter.continuation.resume(throwing: Self.unreachable("the extension was invalidated"))
+        endAllWaits(.failure(Self.unreachable("the extension was invalidated")))
+        for candidate in Array(candidates.values) {
+            drop(candidate)
         }
         if let link {
             drop(link)
@@ -316,13 +355,15 @@ actor BackendConnection {
         if link === lostLink {
             link = nil
         }
+        candidates.removeValue(forKey: ObjectIdentifier(lostLink))
         lostLink.fail(Self.unreachable("the connection was lost"))
         lostLink.channel.invalidate()
     }
 
     // MARK: For tests
 
+    /// A greeted connection serves calls.
     var isConnected: Bool {
-        link != nil
+        link.map { !$0.isFailed } ?? false
     }
 }

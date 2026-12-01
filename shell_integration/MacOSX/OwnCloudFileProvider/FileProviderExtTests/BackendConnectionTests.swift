@@ -18,6 +18,11 @@ final class BackendConnectionTests: XCTestCase {
         }
     }
 
+    /// For tasks: a dictionary is not Sendable.
+    private func fetchItemId(_ connection: BackendConnection, _ identifier: String = "a") async throws -> String? {
+        try await fetchItem(connection, identifier)[OCFPItemIdKey] as? String
+    }
+
     private func fetchItemError(_ connection: BackendConnection, _ identifier: String = "a") async -> Error? {
         do {
             _ = try await fetchItem(connection, identifier)
@@ -43,12 +48,13 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertEqual(backend.helloArguments.first?.1, testDomainIdentifier)
     }
 
-    func testConcurrentFirstCallsShareOneHello() async throws {
+    func testCallsDuringHelloWaitForItAndShareIt() async throws {
         let backend = MockBackend()
         // hold hello until every call is queued behind it
         let helloReply = HeldReply<(Bool, String?, Error?)>()
         backend.hello = { _, _, reply in helloReply.hold { reply($0.0, $0.1, $0.2) } }
-        let (connection, _, _, _) = await makeConnectedBackend(backend)
+        let (connection, _, _, _) = await makeConnectedBackend(backend, timing: .init(waitTimeout: .seconds(5), bellInterval: .seconds(1)),
+                                                               greeted: false)
 
         async let first = fetchItem(connection, "1")
         async let second = fetchItem(connection, "2")
@@ -60,6 +66,17 @@ final class BackendConnectionTests: XCTestCase {
 
         XCTAssertEqual(backend.helloCount, 1)
         XCTAssertEqual(backend.calls.filter { $0 == "item" }.count, 3)
+        XCTAssertEqual(backend.calls.first, "hello", "no call before the hello reply")
+    }
+
+    func testHelloIsSentAsSoonAsTheConnectionArrives() async throws {
+        let backend = MockBackend()
+        let (connection, _, _, bell) = await makeConnectedBackend(backend)
+
+        XCTAssertEqual(backend.calls, ["hello"], "before any request")
+        let connected = await connection.isConnected
+        XCTAssertTrue(connected)
+        XCTAssertEqual(bell.rings, 0)
     }
 
     func testEveryNewConnectionSaysHelloAgain() async throws {
@@ -75,14 +92,23 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertEqual(backend.calls, ["hello", "item", "hello", "item"])
     }
 
-    func testRefusedHelloFailsWithServerUnreachableAndDropsTheConnection() async throws {
+    func testRefusedHelloFailsWaitingCallsWithServerUnreachableAndDropsTheConnection() async throws {
         let backend = MockBackend()
         backend.hello = { _, _, reply in reply(false, "2.0", nil) }
-        let (connection, link, channel, _) = await makeConnectedBackend(backend)
+        let bell = Bell()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+        async let pending = fetchItemError(connection)
+        _ = await waitUntil { bell.rings >= 1 }
+        let channel = MockChannel(backend: backend)
+        let link = BackendLink(channel: channel)
 
-        let error = await fetchItemError(connection)
+        let start = Date()
+        await connection.attach(link)
+        let error = await pending
 
         assertServerUnreachable(error)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "at once, not at the timeout")
         XCTAssertEqual(backend.calls, ["hello"], "the call itself never reaches the backend")
         XCTAssertTrue(channel.isInvalidated)
         XCTAssertTrue(link.isFailed)
@@ -90,15 +116,111 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertFalse(connected)
     }
 
-    func testHelloErrorFailsWithServerUnreachableAndDropsTheConnection() async throws {
+    func testHelloErrorReplyFailsWaitingCallsWithServerUnreachableAndDropsTheConnection() async throws {
         let backend = MockBackend()
         backend.hello = { _, _, reply in reply(false, nil, MockBackend.error(.unsupported, "wrong domain")) }
-        let (connection, _, channel, _) = await makeConnectedBackend(backend)
+        let bell = Bell()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+        async let pending = fetchItemError(connection)
+        _ = await waitUntil { bell.rings >= 1 }
+        let channel = MockChannel(backend: backend)
 
-        let error = await fetchItemError(connection)
+        let start = Date()
+        await connection.attach(BackendLink(channel: channel))
 
-        assertServerUnreachable(error)
+        assertServerUnreachable(await pending)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
         XCTAssertTrue(channel.isInvalidated)
+    }
+
+    // MARK: A new connection only counts once greeted
+
+    func testANewConnectionDoesNotDisturbTheCurrentOneBeforeItsHelloReply() async throws {
+        let oldBackend = MockBackend()
+        let itemReply = HeldReply<([AnyHashable: Any]?, Error?)>()
+        oldBackend.item = { _, reply in itemReply.hold { reply($0.0, $0.1) } }
+        let (connection, oldLink, oldChannel, _) = await makeConnectedBackend(oldBackend)
+        async let inFlight = fetchItem(connection, "old")
+        _ = await waitUntil { itemReply.isHeld }
+
+        // whoever connects next never answers hello
+        let newBackend = MockBackend()
+        let helloReply = HeldReply<(Bool, String?, Error?)>()
+        newBackend.hello = { _, _, reply in helloReply.hold { reply($0.0, $0.1, $0.2) } }
+        await connection.attach(BackendLink(channel: MockChannel(backend: newBackend)))
+        _ = await waitUntil { helloReply.isHeld }
+
+        XCTAssertFalse(oldChannel.isInvalidated)
+        XCTAssertFalse(oldLink.isFailed)
+        itemReply.release((MockBackend.file("old"), nil))
+        let item = try await inFlight
+        XCTAssertEqual(item[OCFPItemIdKey] as? String, "old", "the call in flight completes on the current connection")
+        oldBackend.item = { identifier, reply in reply(MockBackend.file(identifier), nil) }
+        _ = try await fetchItem(connection, "next")
+        XCTAssertEqual(oldBackend.calls, ["hello", "item", "item"], "new calls still go to the current connection")
+        XCTAssertEqual(newBackend.calls, ["hello"])
+    }
+
+    func testANewConnectionLostBeforeItsHelloReplyIsDiscardedSilently() async throws {
+        let oldBackend = MockBackend()
+        let (connection, oldLink, oldChannel, bell) = await makeConnectedBackend(oldBackend)
+
+        let newBackend = MockBackend()
+        let helloReply = HeldReply<(Bool, String?, Error?)>()
+        newBackend.hello = { _, _, reply in helloReply.hold { reply($0.0, $0.1, $0.2) } }
+        let newChannel = MockChannel(backend: newBackend)
+        let newLink = BackendLink(channel: newChannel)
+        await connection.attach(newLink)
+        _ = await waitUntil { helloReply.isHeld }
+        // what ServiceSource does on invalidation
+        newLink.fail(BackendConnection.unreachable("test"))
+        await connection.detach(newLink)
+        // a late reply changes nothing
+        helloReply.release((true, "1.0", nil))
+
+        XCTAssertTrue(newChannel.isInvalidated)
+        XCTAssertFalse(oldChannel.isInvalidated)
+        XCTAssertFalse(oldLink.isFailed)
+        let item = try await fetchItem(connection, "x")
+        XCTAssertEqual(item[OCFPItemIdKey] as? String, "x")
+        XCTAssertEqual(oldBackend.calls, ["hello", "item"])
+        XCTAssertEqual(bell.rings, 0)
+    }
+
+    func testAHelloReplyFailingThePeerCheckDiscardsTheNewConnection() async throws {
+        let oldBackend = MockBackend()
+        let (connection, _, oldChannel, _) = await makeConnectedBackend(oldBackend)
+
+        let newBackend = MockBackend()
+        let helloReply = HeldReply<(Bool, String?, Error?)>()
+        newBackend.hello = { _, _, reply in helloReply.hold { reply($0.0, $0.1, $0.2) } }
+        let newChannel = MockChannel(backend: newBackend)
+        await connection.attach(BackendLink(channel: newChannel))
+        _ = await waitUntil { helloReply.isHeld }
+        // NSXPCConnection rejects a reply from a peer failing the code signing requirement through the error handler
+        newChannel.failProxies(with: NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionCodeSigningRequirementFailure))
+
+        let discarded = await waitUntil { newChannel.isInvalidated }
+        XCTAssertTrue(discarded)
+        XCTAssertFalse(oldChannel.isInvalidated)
+        _ = try await fetchItem(connection)
+        XCTAssertEqual(oldBackend.calls, ["hello", "item"])
+    }
+
+    func testAFailedLinkNotYetDetachedCountsAsNoConnection() async throws {
+        let backend = MockBackend()
+        let (connection, link, _, bell) = await makeConnectedBackend(backend, timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)))
+        // the invalidation handler ran, detach() has not arrived yet
+        link.fail(BackendConnection.unreachable("test"))
+
+        async let item = fetchItem(connection, "y")
+        let rang = await waitUntil { bell.rings >= 1 }
+        XCTAssertTrue(rang, "waits and rings instead of failing at once")
+        await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+
+        let result = try await item
+        XCTAssertEqual(result[OCFPItemIdKey] as? String, "y")
     }
 
     // MARK: Waiting for the app
@@ -179,6 +301,68 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertEqual(one[OCFPItemIdKey] as? String, "1")
         XCTAssertEqual(two[OCFPItemIdKey] as? String, "2")
         XCTAssertEqual(backend.helloCount, 1)
+    }
+
+    func testCancellingAWaitingCallEndsItAtOnceAndStopsTheBell() async throws {
+        let bell = Bell()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+        let call = Task { try await self.fetchItemId(connection) }
+        _ = await waitUntil { bell.rings >= 1 }
+
+        let start = Date()
+        call.cancel()
+        let result = await call.result
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
+        switch result {
+        case .success:
+            XCTFail("a cancelled wait does not succeed")
+        case .failure(let error):
+            assertError(error, NSCocoaErrorDomain, CocoaError.Code.userCancelled.rawValue)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let rings = bell.rings
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(bell.rings, rings, "nobody waits: the bell stops")
+    }
+
+    func testCancellingOneWaitingCallKeepsTheOthersWaiting() async throws {
+        let bell = Bell()
+        let backend = MockBackend()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+        let cancelled = Task { try await self.fetchItemId(connection, "cancelled") }
+        let kept = Task { try await self.fetchItemId(connection, "kept") }
+        _ = await waitUntil { bell.rings >= 1 }
+
+        cancelled.cancel()
+        _ = await cancelled.result
+        let rings = bell.rings
+        let stillRinging = await waitUntil { bell.rings > rings + 1 }
+        XCTAssertTrue(stillRinging)
+        await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+
+        let item = try await kept.value
+        XCTAssertEqual(item, "kept")
+        XCTAssertEqual(backend.calls, ["hello", "item"])
+    }
+
+    func testAnAlreadyCancelledTaskDoesNotWait() async throws {
+        let bell = Bell()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+        let call = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await self.fetchItemId(connection)
+        }
+        let start = Date()
+        if case .failure(let error) = await call.result {
+            assertError(error, NSCocoaErrorDomain, CocoaError.Code.userCancelled.rawValue)
+        } else {
+            XCTFail("a cancelled task does not succeed")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
     }
 
     func testConnectedCallsDoNotRing() async throws {
@@ -268,8 +452,9 @@ final class BackendConnectionTests: XCTestCase {
 
         let newChannel = MockChannel(backend: backend)
         await connection.attach(BackendLink(channel: newChannel))
+        let replaced = await waitUntil { oldChannel.isInvalidated }
 
-        XCTAssertTrue(oldChannel.isInvalidated)
+        XCTAssertTrue(replaced, "once the new connection is greeted")
         XCTAssertTrue(oldLink.isFailed)
         XCTAssertFalse(newChannel.isInvalidated)
         _ = try await fetchItem(connection)
@@ -278,8 +463,9 @@ final class BackendConnectionTests: XCTestCase {
 
     func testDetachingAnOldLinkKeepsTheCurrentOne() async throws {
         let backend = MockBackend()
-        let (connection, oldLink, _, _) = await makeConnectedBackend(backend)
+        let (connection, oldLink, oldChannel, _) = await makeConnectedBackend(backend)
         await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+        _ = await waitUntil { oldChannel.isInvalidated }
 
         await connection.detach(oldLink)
 
@@ -329,12 +515,15 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertEqual(backend.cancelledTransfers, [])
         XCTAssertEqual(bell.rings, 0, "does not wait for a connection")
 
-        let link = BackendLink(channel: MockChannel(backend: backend))
-        await connection.attach(link)
+        let helloReply = HeldReply<(Bool, String?, Error?)>()
+        backend.hello = { _, _, reply in helloReply.hold { reply($0.0, $0.1, $0.2) } }
+        await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+        _ = await waitUntil { helloReply.isHeld }
         await connection.sendIfConnected { $0.cancelTransfer("t2") }
-        XCTAssertEqual(backend.cancelledTransfers, [], "not before hello")
+        XCTAssertEqual(backend.cancelledTransfers, [], "not before the hello reply")
 
-        _ = try await fetchItem(connection)
+        helloReply.release((true, "1.0", nil))
+        _ = await waitUntil { await connection.isConnected }
         await connection.sendIfConnected { $0.cancelTransfer("t3") }
         XCTAssertEqual(backend.cancelledTransfers, ["t3"])
     }

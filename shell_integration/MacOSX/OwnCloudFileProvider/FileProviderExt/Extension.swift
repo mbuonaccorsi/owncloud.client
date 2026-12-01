@@ -44,7 +44,8 @@ struct ExtensionConfiguration {
 /// A forwarder: every request goes to the client app's backend over the
 /// connection the app dials in on (ServiceSource, BackendConnection). Read
 /// path only: creating, modifying and deleting fail locally until the write
-/// path forwards them.
+/// path forwards them, except a modification of only the fields the backend
+/// discards anyway, which succeeds with the item unchanged.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     let backend: BackendConnection
@@ -94,26 +95,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func item(for identifier: NSFileProviderItemIdentifier,
               request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
-        Task { [backend] in
+        Task {
             do {
-                let dictionary: [AnyHashable: Any] = try await backend.withBackend { proxy, finish in
-                    proxy.item(forIdentifier: identifier.rawValue) { item, error in
-                        if let error {
-                            finish(.failure(error))
-                        } else {
-                            finish(.success(item ?? [:]))
-                        }
-                    }
-                }
-                guard let item = Item(dictionary: dictionary) else {
-                    throw ErrorMapping.fileProviderError(code: .cannotSynchronize)
-                }
-                completionHandler(item, nil)
+                completionHandler(try await fetchItem(identifier), nil)
             } catch {
                 completionHandler(nil, ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
             }
         }
         return Progress()
+    }
+
+    /// The app's current item; errors unmapped.
+    private func fetchItem(_ identifier: NSFileProviderItemIdentifier) async throws -> Item {
+        let dictionary: [AnyHashable: Any] = try await backend.withBackend { proxy, finish in
+            proxy.item(forIdentifier: identifier.rawValue) { item, error in
+                if let error {
+                    finish(.failure(error))
+                } else {
+                    finish(.success(item ?? [:]))
+                }
+            }
+        }
+        guard let item = Item(dictionary: dictionary) else {
+            throw ErrorMapping.fileProviderError(code: .cannotSynchronize)
+        }
+        return item
     }
 
     func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier,
@@ -142,6 +148,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         ErrorMapping.fileProviderError(code: .notPermitted)
     }
 
+    /// Fields the backend accepts and discards (backendservice.h): local metadata the server doesn't keep.
+    /// The system changes them on read-only items too.
+    static let discardedFields: NSFileProviderItemFields = [
+        .lastUsedDate, .tagData, .favoriteRank, .creationDate, .fileSystemFlags, .extendedAttributes, .typeAndCreator,
+    ]
+
     func createItem(basedOn itemTemplate: NSFileProviderItem,
                     fields: NSFileProviderItemFields,
                     contents url: URL?,
@@ -159,7 +171,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     options: NSFileProviderModifyItemOptions = [],
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        completionHandler(nil, [], false, Self.writeRefused)
+        guard Self.discardedFields.isSuperset(of: changedFields) else {
+            completionHandler(nil, [], false, Self.writeRefused)
+            return Progress()
+        }
+        // only discarded fields: done, the item stays as the app has it
+        let identifier = item.itemIdentifier
+        Task {
+            do {
+                completionHandler(try await fetchItem(identifier), [], false, nil)
+            } catch {
+                completionHandler(nil, [], false, ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
+            }
+        }
         return Progress()
     }
 

@@ -184,14 +184,18 @@ let fastTiming = BackendConnection.Timing(waitTimeout: .milliseconds(500), bellI
 
 let testDomainIdentifier = "1F2E3D4C-0000-4000-8000-00000000ABCD"
 
-/// A connected BackendConnection over a mock channel.
-func makeConnectedBackend(_ backend: MockBackend = MockBackend(), timing: BackendConnection.Timing = fastTiming)
+/// A BackendConnection over a mock channel; greeted: waits until the backend answered hello.
+func makeConnectedBackend(_ backend: MockBackend = MockBackend(), timing: BackendConnection.Timing = fastTiming, greeted: Bool = true)
     async -> (connection: BackendConnection, link: BackendLink, channel: MockChannel, bell: Bell) {
     let bell = Bell()
     let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: timing, ring: bell.ring)
     let channel = MockChannel(backend: backend)
     let link = BackendLink(channel: channel)
     await connection.attach(link)
+    if greeted {
+        let connected = await waitUntil { await connection.isConnected }
+        XCTAssertTrue(connected, "the mock backend answered hello")
+    }
     return (connection, link, channel, bell)
 }
 

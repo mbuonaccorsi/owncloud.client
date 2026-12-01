@@ -130,7 +130,7 @@ final class ExtensionTests: XCTestCase {
         let done = expectation(description: "completed")
         ext.materializedItemsDidChange { done.fulfill() }
         await fulfillment(of: [done], timeout: 1)
-        XCTAssertEqual(backend.calls, [])
+        XCTAssertEqual(backend.calls, ["hello"], "nothing beyond the greeting")
     }
 
     // MARK: Writing is refused locally
@@ -150,20 +150,80 @@ final class ExtensionTests: XCTestCase {
             assertError(error, NSCocoaErrorDomain, noPermission)
             created.fulfill()
         }
-        let modified = expectation(description: "modify")
-        _ = ext.modifyItem(template, baseVersion: version, changedFields: [.filename], contents: nil, request: NSFileProviderRequest()) { item, _, _, error in
-            XCTAssertNil(item)
-            assertError(error, NSCocoaErrorDomain, noPermission)
-            modified.fulfill()
+        var modifications: [XCTestExpectation] = []
+        // anything beyond the discarded fields, alone or mixed with them
+        for fields: NSFileProviderItemFields in [.contents, .filename, .parentItemIdentifier, .contentModificationDate, [.lastUsedDate, .filename],
+                                                 [.tagData, .contents]] {
+            let modified = expectation(description: "modify \(fields.rawValue)")
+            modifications.append(modified)
+            _ = ext.modifyItem(template, baseVersion: version, changedFields: fields, contents: nil, request: NSFileProviderRequest()) { item, _, _, error in
+                XCTAssertNil(item)
+                assertError(error, NSCocoaErrorDomain, noPermission)
+                modified.fulfill()
+            }
         }
         let deleted = expectation(description: "delete")
         _ = ext.deleteItem(identifier: template.itemIdentifier, baseVersion: version, request: NSFileProviderRequest()) { error in
             assertError(error, NSCocoaErrorDomain, noPermission)
             deleted.fulfill()
         }
-        await fulfillment(of: [created, modified, deleted], timeout: 1)
+        await fulfillment(of: [created, deleted] + modifications, timeout: 1)
 
-        XCTAssertEqual(backend.calls, [])
+        XCTAssertEqual(backend.calls, ["hello"], "nothing beyond the greeting")
+    }
+
+    // MARK: Metadata-only modifications succeed locally
+
+    func testModifyingOnlyDiscardedFieldsSucceedsWithTheAppsItem() async throws {
+        let backend = MockBackend()
+        let ext = try await makeExtension(backend)
+        // the system's view: a local change of the last-used date and the tags
+        let local = try XCTUnwrap(Item(dictionary: MockBackend.file("doc", name: "Local.txt")))
+        let version = NSFileProviderItemVersion(contentVersion: Data("c-doc".utf8), metadataVersion: Data("m-doc".utf8))
+
+        let discarded: [NSFileProviderItemFields] = [.lastUsedDate, .tagData, .favoriteRank, .creationDate, .fileSystemFlags, .extendedAttributes,
+                                                    .typeAndCreator, FileProviderExtension.discardedFields]
+        for fields in discarded {
+            let modified = expectation(description: "modify \(fields.rawValue)")
+            var result: (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?)?
+            _ = ext.modifyItem(local, baseVersion: version, changedFields: fields, contents: nil, request: NSFileProviderRequest()) {
+                result = ($0, $1, $2, $3)
+                modified.fulfill()
+            }
+            await fulfillment(of: [modified], timeout: 2)
+
+            XCTAssertNil(result?.3, "fields \(fields.rawValue)")
+            XCTAssertEqual(result?.0?.itemIdentifier.rawValue, "doc")
+            XCTAssertEqual(result?.0?.filename, "doc.txt", "the item as the app has it")
+            XCTAssertEqual(result?.1, [], "no fields remain")
+            XCTAssertEqual(result?.2, false, "nothing to fetch")
+        }
+        XCTAssertEqual(backend.calls, ["hello"] + Array(repeating: "item", count: discarded.count), "only reads")
+    }
+
+    func testModifyingOnlyDiscardedFieldsReportsTheItemError() async throws {
+        let backend = MockBackend()
+        backend.item = { _, reply in reply(nil, MockBackend.error(.noSuchItem)) }
+        let ext = try await makeExtension(backend)
+        let local = try XCTUnwrap(Item(dictionary: MockBackend.file("gone")))
+
+        let modified = expectation(description: "modify")
+        var failure: Error?
+        _ = ext.modifyItem(local, baseVersion: NSFileProviderItemVersion(contentVersion: Data(), metadataVersion: Data()),
+                           changedFields: [.lastUsedDate], contents: nil, request: NSFileProviderRequest()) { item, _, _, error in
+            XCTAssertNil(item)
+            failure = error
+            modified.fulfill()
+        }
+        await fulfillment(of: [modified], timeout: 2)
+
+        assertError(failure, NSFileProviderErrorDomain, NSFileProviderError.Code.noSuchItem.rawValue)
+    }
+
+    func testDiscardedFieldsAreExactlyTheMetadataTheBackendDiscards() {
+        XCTAssertEqual(FileProviderExtension.discardedFields,
+                       [.lastUsedDate, .tagData, .favoriteRank, .creationDate, .fileSystemFlags, .extendedAttributes, .typeAndCreator])
+        XCTAssertTrue(FileProviderExtension.discardedFields.isDisjoint(with: [.contents, .filename, .parentItemIdentifier, .contentModificationDate]))
     }
 }
 

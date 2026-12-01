@@ -209,13 +209,24 @@ final class TransfersTests: XCTestCase {
         let result = DownloadResult(self)
         let progress = transfers.download(NSFileProviderItemIdentifier("x"), version: nil, completionHandler: result.complete)
         _ = await waitUntil { bell.rings >= 1 }
+        let start = Date()
         progress.cancel()
-        await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+        // no connection ever arrives: the wait ends by itself, long before the 5 s timeout
         await fulfillment(of: [result.done], timeout: 2)
 
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "completes promptly")
         assertError(result.error, NSCocoaErrorDomain, CocoaError.Code.userCancelled.rawValue)
-        XCTAssertFalse(backend.calls.contains("fetchContents"))
         XCTAssertEqual(contents(of: directory), [])
+        XCTAssertTrue(transfers.activeTransferIds.isEmpty)
+        try await Task.sleep(for: .milliseconds(100))
+        let rings = bell.rings
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(bell.rings, rings, "the bell stops: nobody else waits")
+
+        // a connection arriving later never sees the transfer
+        await connection.attach(BackendLink(channel: MockChannel(backend: backend)))
+        _ = await waitUntil { await connection.isConnected }
+        XCTAssertEqual(backend.calls, ["hello"])
     }
 
     func testLosingTheConnectionMidDownloadFailsWithServerUnreachable() async throws {

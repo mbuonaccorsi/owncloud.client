@@ -12,12 +12,17 @@ import FileProvider
 /// serverUnreachable.
 enum ErrorMapping {
     /// The error the system gets for an error from the backend or the connection.
+    ///
     /// itemIdentifier names the item of the request, for noSuchItem.
-    static func fileProviderError(_ error: Error, itemIdentifier: NSFileProviderItemIdentifier? = nil) -> Error {
+    /// modifyFailsOnConflict: the request is a modifyItem with the failOnConflict option
+    /// (NSFileProviderModifyItemOptions), the only case where the SDK expects
+    /// localVersionConflictingWithServer; otherwise a version conflict is cannotSynchronize.
+    static func fileProviderError(_ error: Error, itemIdentifier: NSFileProviderItemIdentifier? = nil, modifyFailsOnConflict: Bool = false) -> Error {
         let nsError = error as NSError
         switch nsError.domain {
         case OCFPErrorDomain:
-            return fileProviderError(code: OCFPErrorCode(rawValue: nsError.code), from: nsError, itemIdentifier: itemIdentifier)
+            return fileProviderError(code: OCFPErrorCode(rawValue: nsError.code), from: nsError, itemIdentifier: itemIdentifier,
+                                     modifyFailsOnConflict: modifyFailsOnConflict)
         case NSFileProviderErrorDomain:
             return nsError
         case NSCocoaErrorDomain where isConnectionFailure(nsError.code):
@@ -30,11 +35,13 @@ enum ErrorMapping {
     }
 
     /// The error for a code of OCFPErrorDomain, without a message or item; for errors the extension raises itself.
-    static func fileProviderError(code: OCFPErrorCode) -> Error {
-        fileProviderError(code: code, from: NSError(domain: OCFPErrorDomain, code: code.rawValue), itemIdentifier: nil)
+    static func fileProviderError(code: OCFPErrorCode, modifyFailsOnConflict: Bool = false) -> Error {
+        fileProviderError(code: code, from: NSError(domain: OCFPErrorDomain, code: code.rawValue), itemIdentifier: nil,
+                          modifyFailsOnConflict: modifyFailsOnConflict)
     }
 
-    private static func fileProviderError(code: OCFPErrorCode?, from error: NSError, itemIdentifier: NSFileProviderItemIdentifier?) -> Error {
+    private static func fileProviderError(code: OCFPErrorCode?, from error: NSError, itemIdentifier: NSFileProviderItemIdentifier?,
+                                          modifyFailsOnConflict: Bool) -> Error {
         var userInfo: [String: Any] = [NSUnderlyingErrorKey: error]
         if let message = error.userInfo[NSLocalizedDescriptionKey] {
             userInfo[NSLocalizedDescriptionKey] = message
@@ -83,7 +90,7 @@ enum ErrorMapping {
             }
             return provider(.deletionRejected)
         case .versionConflict:
-            if #available(macOS 26.0, *) {
+            if modifyFailsOnConflict, #available(macOS 26.0, *) {
                 return provider(.localVersionConflictingWithServer)
             }
             return provider(.cannotSynchronize)
