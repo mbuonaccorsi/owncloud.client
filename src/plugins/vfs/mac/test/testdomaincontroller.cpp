@@ -49,6 +49,17 @@ int makeDescriptor()
     return fds[0];
 }
 
+/// What the system knows of the domain, shared by every host a test creates (a retired controller's host and its successor's).
+struct DomainModel
+{
+    bool exists = false;
+    int addInFlight = 0;
+    int removeInFlight = 0;
+    int maxRemoveInFlight = 0;
+    /// addDomain() while a removal ran, or removeDomain() while an addDomain() ran
+    int overlaps = 0;
+};
+
 /// A host whose completions run at once, or, when deferred, only on release.
 class FakeHost : public FileProviderHost
 {
@@ -60,6 +71,8 @@ public:
         QString rootPathError;
         QString removeError;
         QString preservedPath;
+        /// when set, the host tracks the domain's existence and the operations in flight
+        std::shared_ptr<DomainModel> model;
     };
 
     FakeHost(const QString &domainId, const Config &config, QObject *parent)
@@ -72,12 +85,32 @@ public:
     void addDomain(const QString &displayName, std::function<void(const QString &error)> completion) override
     {
         calls.append(QStringLiteral("addDomain(%1)").arg(displayName));
-        complete([this, completion] { completion(config.addDomainError); });
+        if (const auto &m = config.model) {
+            ++m->addInFlight;
+            m->overlaps += m->removeInFlight > 0;
+        }
+        complete([this, completion] {
+            if (const auto &m = config.model) {
+                --m->addInFlight;
+                m->exists = m->exists || config.addDomainError.isEmpty();
+            }
+            completion(config.addDomainError);
+        });
     }
     void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) override
     {
         calls.append(QStringLiteral("removeDomain(%1)").arg(QString::fromUtf8(QMetaEnum::fromType<RemovalMode>().valueToKey(static_cast<int>(mode)))));
-        complete([this, completion] { completion(config.removeError, config.preservedPath); });
+        if (const auto &m = config.model) {
+            m->maxRemoveInFlight = std::max(m->maxRemoveInFlight, ++m->removeInFlight);
+            m->overlaps += m->addInFlight > 0;
+        }
+        complete([this, completion] {
+            if (const auto &m = config.model) {
+                --m->removeInFlight;
+                m->exists = m->exists && !config.removeError.isEmpty();
+            }
+            completion(config.removeError, config.preservedPath);
+        });
     }
     void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override
     {
@@ -165,6 +198,8 @@ public:
         bool storeRoot = true;
         QString rootPerms = QStringLiteral("CK");
         Error actionError;
+        /// performAction() completes only on finishActions()
+        bool deferAction = false;
     };
 
     FakeSpaceService(const SpaceRow &row, ItemStore *store, const Config &config, QObject *parent)
@@ -272,7 +307,18 @@ public:
     void performAction(const QString &actionId, const QStringList &itemIds, ErrorCompletion completion) override
     {
         calls.append(QStringLiteral("action(%1: %2)").arg(actionId, itemIds.join(QLatin1Char(','))));
+        if (config.deferAction) {
+            pendingActions.append(completion);
+            return;
+        }
         completion(config.actionError);
+    }
+    void finishActions()
+    {
+        const auto completions = std::exchange(pendingActions, {});
+        for (const auto &completion : completions) {
+            completion(config.actionError);
+        }
     }
 
     SpaceRow row;
@@ -283,6 +329,7 @@ public:
     QList<Vfs::HostState> hostStates;
     std::function<void(const Error &, const Item &)> pendingStart;
     Item pendingRoot;
+    QList<ErrorCompletion> pendingActions;
 };
 
 struct AttachResult
@@ -1793,6 +1840,596 @@ private Q_SLOTS:
         _host->connectBackend(controller);
         controller->materializedItemsChanged({}, true, [] { });
         QVERIFY(store->materializedDescendants(rootA).isEmpty());
+    }
+
+    // Randomised sequences
+
+    void testLifecycleSequences_data()
+    {
+        QTest::addColumn<quint32>("seed");
+        QTest::addColumn<bool>("detaches");
+        for (quint32 seed = 1; seed <= 60; ++seed) {
+            QTest::newRow(qPrintable(QStringLiteral("seed %1").arg(seed))) << seed << true;
+        }
+        // without detaches, an attach only fails by a removal: the domain must go with the last Space, exactly
+        for (quint32 seed = 101; seed <= 160; ++seed) {
+            QTest::newRow(qPrintable(QStringLiteral("seed %1, no detach").arg(seed))) << seed << false;
+        }
+    }
+
+    /** Attach, detach, removeSpace of three Spaces and the release of the host's deferred completions in random order.
+     *
+     * Once everything is released: every completion fired exactly once, one removeDomain at a time and never
+     * next to an addDomain, a retired controller's host is not called again, and the domain exists with
+     * items.db iff a Space row (or attached Space) remains.
+     */
+    void testLifecycleSequences()
+    {
+        QFETCH(quint32, seed);
+        QFETCH(bool, detaches);
+        runSequence(seed, false, detaches);
+    }
+
+    /// The same, with the application quitting at a random point.
+    void testLifecycleSequencesWithQuit()
+    {
+        for (quint32 seed = 1000; seed < 1030; ++seed) {
+            runSequence(seed, true, true);
+            if (QTest::currentTestFailed()) {
+                qWarning() << "failed with seed" << seed;
+                return;
+            }
+            cleanup();
+            init();
+        }
+    }
+
+    void testWorkingSetPageBoundaries()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        const auto fill = [&](int from, int to) {
+            ItemStore::Transaction transaction(*store);
+            for (int i = from; i < to; ++i) {
+                const QString id = QStringLiteral("item-%1").arg(i, 4, 10, QLatin1Char('0'));
+                QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-a"), rootA, id)) > 0);
+            }
+            QVERIFY(transaction.commit());
+        };
+        Error error;
+        QByteArray next;
+
+        // exactly one full page (the Space root and the items): no next page
+        fill(0, DomainController::pageSize - 1);
+        QCOMPARE(store->workingSet({}, -1).size(), DomainController::pageSize);
+        auto page = listContainer(controller, workingSetId(), {}, &error, &next);
+        QVERIFY(!error);
+        QCOMPARE(page.size(), DomainController::pageSize);
+        QVERIFY(next.isEmpty());
+
+        // one more: a second page of one
+        fill(DomainController::pageSize - 1, DomainController::pageSize);
+        page = listContainer(controller, workingSetId(), {}, &error, &next);
+        QCOMPARE(page.size(), DomainController::pageSize);
+        QVERIFY(!next.isEmpty());
+        page = listContainer(controller, workingSetId(), next, &error, &next);
+        QVERIFY(!error);
+        QCOMPARE(page.size(), 1);
+        QVERIFY(next.isEmpty());
+
+        // three pages: a change after the first page keeps the token's startSeq, and only the last page signals
+        fill(DomainController::pageSize, 2 * DomainController::pageSize);
+        const int signalsBefore = _host->workingSetSignals();
+        const qint64 seqAtStart = store->currentSeq();
+        auto first = listContainer(controller, workingSetId(), {}, &error, &next);
+        QCOMPARE(first.size(), DomainController::pageSize);
+        QByteArray storeUuid;
+        qint64 startSeq = -1;
+        QString lastId;
+        QVERIFY(decodePageToken(next, &storeUuid, &startSeq, &lastId));
+        QCOMPARE(startSeq, seqAtStart);
+
+        QVERIFY(store->upsert(storedItem(QStringLiteral("zz-late"), QStringLiteral("space-a"), rootA, QStringLiteral("late"))) > 0);
+        QVERIFY(store->currentSeq() > seqAtStart);
+
+        auto second = listContainer(controller, workingSetId(), next, &error, &next);
+        QVERIFY(!error);
+        QCOMPARE(second.size(), DomainController::pageSize);
+        QVERIFY(!next.isEmpty());
+        QVERIFY(decodePageToken(next, &storeUuid, &startSeq, &lastId));
+        // the start of the enumeration, not the current seq
+        QCOMPARE(startSeq, seqAtStart);
+        QCOMPARE(_host->workingSetSignals(), signalsBefore);
+
+        auto third = listContainer(controller, workingSetId(), next, &error, &next);
+        QVERIFY(!error);
+        QVERIFY(next.isEmpty());
+        QVERIFY(!third.isEmpty());
+        QCOMPARE(third.last().id, QStringLiteral("zz-late"));
+        QCOMPARE(_host->workingSetSignals(), signalsBefore + 1);
+
+        // a change before the first page is part of it: nothing to signal
+        QVERIFY(store->upsert(storedItem(QStringLiteral("zz-later"), QStringLiteral("space-a"), rootA, QStringLiteral("later"))) > 0);
+        listContainer(controller, workingSetId(), {}, &error, &next);
+        while (!next.isEmpty()) {
+            listContainer(controller, workingSetId(), next, &error, &next);
+            QVERIFY(!error);
+        }
+        QCOMPARE(_host->workingSetSignals(), signalsBefore + 1);
+    }
+
+    void testWorkingSetOfAnotherStoreIsExpired()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        ItemStore *store = controller->store();
+        for (int i = 0; i < DomainController::pageSize + 5; ++i) {
+            const QString id = QStringLiteral("item-%1").arg(i, 4, 10, QLatin1Char('0'));
+            QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-b"), FakeSpaceService::rootId(QStringLiteral("space-b")), id)) > 0);
+        }
+        Error error;
+        QByteArray next;
+        listContainer(controller, workingSetId(), {}, &error, &next);
+        QVERIFY(!next.isEmpty());
+        const QByteArray token = next;
+        const QByteArray oldAnchor = store->currentAnchor();
+
+        // both Spaces go: the store, the controller and the token are gone; the new store is another one
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        controller->removeSpace(QStringLiteral("space-b"), {});
+        processDeferredDeletes();
+        controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QByteArray oldStoreUuid;
+        qint64 oldStartSeq = 0;
+        QString oldLastId;
+        QVERIFY(decodePageToken(token, &oldStoreUuid, &oldStartSeq, &oldLastId));
+        QVERIFY(controller->store()->storeUuid().toUtf8() != oldStoreUuid);
+
+        listContainer(controller, workingSetId(), token, &error, &next);
+        QCOMPARE(error.code, ErrorCode::PageExpired);
+        QVERIFY(next.isEmpty());
+        bool called = false;
+        controller->enumerateChanges(workingSetId(), oldAnchor, 100, [&](const Error &e, const QList<Item> &, const QStringList &, const QByteArray &, bool) {
+            called = true;
+            QCOMPARE(e.code, ErrorCode::SyncAnchorExpired);
+        });
+        QVERIFY(called);
+    }
+
+    void testExpiredAnchors()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        const auto changes = [&](const QByteArray &from, qint64 limit, QList<Item> *updated = nullptr, bool *more = nullptr) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            int calls = 0;
+            controller->enumerateChanges(workingSetId(), from, limit,
+                [&](const Error &e, const QList<Item> &u, const QStringList &, const QByteArray &, bool m) {
+                    ++calls;
+                    result = e;
+                    if (updated) {
+                        *updated = u;
+                    }
+                    if (more) {
+                        *more = m;
+                    }
+                });
+            [&] { QCOMPARE(calls, 1); }();
+            return result;
+        };
+
+        const QByteArray anchor = store->currentAnchor();
+        QVERIFY(!changes(anchor, 10));
+        // a tombstone, then the store forgets deletions up to it
+        QVERIFY(store->upsert(storedItem(QStringLiteral("old"), QStringLiteral("space-a"), rootA, QStringLiteral("old"))) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("old")) > 0);
+        QVERIFY(!changes(anchor, 10));
+        QVERIFY(store->pruneTombstones(store->currentSeq() + 1) >= 0);
+        QCOMPARE(changes(anchor, 10).code, ErrorCode::SyncAnchorExpired);
+        // an anchor of now is fine
+        QVERIFY(!changes(store->currentAnchor(), 10));
+
+        // malformed, empty, from the future, from another store
+        QCOMPARE(changes({}, 10).code, ErrorCode::SyncAnchorExpired);
+        QCOMPARE(changes(QByteArrayLiteral("garbage"), 10).code, ErrorCode::SyncAnchorExpired);
+        QCOMPARE(changes(store->storeUuid().toUtf8() + "|" + QByteArray::number(store->currentSeq() + 1000), 10).code, ErrorCode::SyncAnchorExpired);
+        QCOMPARE(changes(QByteArrayLiteral("another-store|0"), 10).code, ErrorCode::SyncAnchorExpired);
+
+        // no limit: one page worth of changes
+        const QByteArray from = store->currentAnchor();
+        {
+            ItemStore::Transaction transaction(*store);
+            for (int i = 0; i < DomainController::pageSize + 3; ++i) {
+                const QString id = QStringLiteral("n-%1").arg(i, 4, 10, QLatin1Char('0'));
+                QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-a"), rootA, id)) > 0);
+            }
+            QVERIFY(transaction.commit());
+        }
+        QList<Item> updated;
+        bool more = false;
+        QVERIFY(!changes(from, 0, &updated, &more));
+        QCOMPARE(updated.size(), DomainController::pageSize);
+        QVERIFY(more);
+        QVERIFY(!changes(from, -5, &updated, &more));
+        QCOMPARE(updated.size(), DomainController::pageSize);
+        QVERIFY(!changes(from, 1000, &updated, &more));
+        QCOMPARE(updated.size(), DomainController::pageSize + 3);
+        QVERIFY(!more);
+    }
+
+    void testEnumerationBeforeTheStoreIsOpen()
+    {
+        auto accountState = createDummyAccount();
+        DomainController *controller = DomainController::forAccount(accountState->account());
+        QCOMPARE(controller->store()->currentSeq(), qint64(-1));
+
+        int calls = 0;
+        const auto unreachable = [&](const Error &e) {
+            ++calls;
+            QCOMPARE(e.code, ErrorCode::ServerUnreachable);
+        };
+        controller->enumerateItems(workingSetId(), {}, [&](const Error &e, const QList<Item> &, const QByteArray &) { unreachable(e); });
+        controller->enumerateItems(rootContainerId(), {}, [&](const Error &e, const QList<Item> &, const QByteArray &) { unreachable(e); });
+        controller->enumerateChanges(workingSetId(), {}, 10, [&](const Error &e, const QList<Item> &, const QStringList &, const QByteArray &, bool) {
+            unreachable(e);
+        });
+        controller->currentSyncAnchor(workingSetId(), [&](const Error &e, const QByteArray &) { unreachable(e); });
+        QCOMPARE(calls, 4);
+    }
+
+    void testHelloChecksTheDomainFirst()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        const QString domainId = account->uuid().toString(QUuid::WithoutBraces);
+
+        Error error;
+        bool ok = true;
+        int calls = 0;
+        const auto hello = [&](qint64 version, const QString &domain) {
+            controller->hello(version, domain, [&](const Error &e, bool o, const QString &) {
+                ++calls;
+                error = e;
+                ok = o;
+            });
+        };
+        // the braced uuid and the other account's id are other domains
+        hello(DomainController::protocolVersion, account->uuid().toString());
+        QCOMPARE(error.code, ErrorCode::NotPermitted);
+        QVERIFY(!ok);
+        hello(DomainController::protocolVersion, QString());
+        QCOMPARE(error.code, ErrorCode::NotPermitted);
+        // a wrong domain and a wrong version: the domain answer, and the extension is left running
+        hello(DomainController::protocolVersion + 1, QStringLiteral("another-domain"));
+        QCOMPARE(error.code, ErrorCode::NotPermitted);
+        QVERIFY(!ok);
+        QCOMPARE(_host->calls.filter(QStringLiteral("requestExtensionTermination")).size(), 0);
+        QCOMPARE(calls, 3);
+        // and the right one still works
+        hello(DomainController::protocolVersion, domainId);
+        QVERIFY(!error);
+        QVERIFY(ok);
+    }
+
+    void testPerformActionWithAFailingSpace()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        _serviceConfigs[QStringLiteral("space-a")].deferAction = true;
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("C"))->ok());
+        ItemStore *store = controller->store();
+        for (const auto &[id, spaceId] : {std::pair{QStringLiteral("a1"), QStringLiteral("space-a")}, std::pair{QStringLiteral("b1"), QStringLiteral("space-b")},
+                 std::pair{QStringLiteral("c1"), QStringLiteral("space-c")}}) {
+            QVERIFY(store->upsert(storedItem(id, spaceId, FakeSpaceService::rootId(spaceId), id)) > 0);
+        }
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        FakeSpaceService *c = service(QStringLiteral("space-c"));
+        a->calls.clear();
+        b->calls.clear();
+        c->calls.clear();
+
+        // b fails at once, a is still working: nothing is answered before every Space has
+        b->config.actionError = {ErrorCode::NotPermitted, QStringLiteral("b"), {}};
+        int calls = 0;
+        Error result;
+        controller->performAction(QStringLiteral("pin"), {QStringLiteral("a1"), QStringLiteral("b1"), QStringLiteral("c1")}, [&](const Error &e) {
+            ++calls;
+            result = e;
+        });
+        // the failing Space does not keep the others from being called
+        QCOMPARE(a->calls.size(), 1);
+        QCOMPARE(b->calls.size(), 1);
+        QCOMPARE(c->calls.size(), 1);
+        QCOMPARE(calls, 0);
+
+        // a succeeds later: the answer is b's error, once
+        a->finishActions();
+        QCOMPARE(calls, 1);
+        QCOMPARE(result.code, ErrorCode::NotPermitted);
+        a->finishActions();
+        QCOMPARE(calls, 1);
+
+        // the first Space to fail, in the order they appear, wins whichever answers first
+        a->config.actionError = {ErrorCode::DeletionRejected, QStringLiteral("a"), {}};
+        calls = 0;
+        controller->performAction(QStringLiteral("pin"), {QStringLiteral("a1"), QStringLiteral("b1")}, [&](const Error &e) {
+            ++calls;
+            result = e;
+        });
+        a->finishActions();
+        QCOMPARE(calls, 1);
+        QCOMPARE(result.code, ErrorCode::DeletionRejected);
+
+        // an item of a Space that is stored but not attached: ServerUnreachable, and no Space is called
+        controller->detachSpace(QStringLiteral("space-c"));
+        a->calls.clear();
+        b->calls.clear();
+        calls = 0;
+        controller->performAction(QStringLiteral("pin"), {QStringLiteral("a1"), QStringLiteral("c1")}, [&](const Error &e) {
+            ++calls;
+            result = e;
+        });
+        QCOMPARE(calls, 1);
+        QCOMPARE(result.code, ErrorCode::ServerUnreachable);
+        QVERIFY(a->calls.isEmpty());
+        QVERIFY(b->calls.isEmpty());
+    }
+
+private:
+    struct AttachOp
+    {
+        QString spaceId;
+        int issued = 0;
+        int calls = 0;
+        QString error;
+        bool successAfterCancel = false;
+    };
+
+    void runSequence(quint32 seed, bool quit, bool detaches)
+    {
+        QRandomGenerator rng(seed);
+        const QString context = QStringLiteral("seed %1").arg(seed);
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        const QStringList spaces = {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")};
+        for (const auto &spaceId : spaces) {
+            _serviceConfigs[spaceId].deferStart = rng.bounded(2) == 1;
+        }
+        auto model = std::make_shared<DomainModel>();
+        QList<QPointer<FakeHost>> hosts;
+        DomainController::setHostFactory([&](const QString &domainId, QObject *parent) -> FileProviderHost * {
+            FakeHost::Config config;
+            config.deferred = true;
+            config.model = model;
+            auto *host = new FakeHost(domainId, config, parent);
+            hosts.append(host);
+            return host;
+        });
+
+        QList<std::shared_ptr<AttachOp>> attaches;
+        QList<std::shared_ptr<int>> removals;
+        QHash<QString, int> lastCancel; // detach or removal of the Space
+        QHash<QString, int> lastRemoval;
+        int step = 0;
+        bool orphanAllowed = false;
+        QHash<qsizetype, QStringList> callsAtQuit;
+        QHash<qsizetype, int> retiredCalls; // by the host's index in hosts: addresses are reused
+        QString problem;
+        const auto fail = [&](const QString &what) {
+            if (problem.isEmpty()) {
+                problem = what;
+            }
+        };
+
+        const auto quitAt = quit ? 3 + static_cast<int>(rng.bounded(25)) : -1;
+        const int steps = 30;
+        bool quitDone = false;
+        for (; step < steps; ++step) {
+            if (step == quitAt) {
+                for (qsizetype index = 0; index < hosts.size(); ++index) {
+                    if (hosts.at(index)) {
+                        callsAtQuit.insert(index, hosts.at(index)->calls);
+                    }
+                }
+                QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+                quitDone = true;
+                break;
+            }
+            const int dice = rng.bounded(100);
+            const QString spaceId = spaces.at(rng.bounded(spaces.size()));
+            DomainController *controller = DomainController::forAccount(account);
+            if (dice < 30) {
+                auto op = std::make_shared<AttachOp>();
+                op->spaceId = spaceId;
+                op->issued = step;
+                attaches.append(op);
+                controller->attachSpace(setupParams(account, spaceId, spaceId), [&, op](const QString &error, const QString &) {
+                    ++op->calls;
+                    op->error = error;
+                    if (error.isEmpty() && lastCancel.value(op->spaceId, -1) >= op->issued) {
+                        op->successAfterCancel = true;
+                    }
+                    if (!error.isEmpty() && lastRemoval.value(op->spaceId, -1) < op->issued) {
+                        orphanAllowed = true;
+                    }
+                });
+            } else if (dice < 45 && detaches) {
+                lastCancel[spaceId] = step;
+                controller->detachSpace(spaceId);
+            } else if (dice < 58) {
+                lastCancel[spaceId] = step;
+                lastRemoval[spaceId] = step;
+                orphanAllowed = false;
+                auto calls = std::make_shared<int>(0);
+                removals.append(calls);
+                controller->removeSpace(spaceId, [calls] { ++*calls; });
+            } else if (dice < 90) {
+                releaseRandom(hosts, rng);
+            } else if (dice < 97) {
+                finishRandomStart(rng);
+            } else {
+                processDeferredDeletes();
+            }
+
+            // a retired controller's host is not called again
+            for (qsizetype index = 0; index < hosts.size(); ++index) {
+                const auto &host = hosts.at(index);
+                if (!host) {
+                    continue;
+                }
+                const auto *owner = static_cast<DomainController *>(host->parent());
+                if (retiredCalls.contains(index)) {
+                    if (host->calls.size() != retiredCalls.value(index)) {
+                        fail(QStringLiteral("host called after its controller retired: ") + host->calls.mid(retiredCalls.value(index)).join(QStringLiteral("; ")) + QStringLiteral(" (step %1)").arg(step));
+                    }
+                } else if (DomainController::forAccount(account) != owner) {
+                    retiredCalls.insert(index, host->calls.size());
+                    if (!quit && !host->pending.isEmpty()) {
+                        fail(QStringLiteral("completions left behind by a retired controller"));
+                    }
+                }
+            }
+        }
+
+        // release everything left, in random order
+        for (int guard = 0; guard < 1000; ++guard) {
+            const bool released = releaseRandom(hosts, rng);
+            const bool started = finishRandomStart(rng);
+            if (!released && !started) {
+                break;
+            }
+        }
+        QVERIFY2(model->addInFlight == 0 && model->removeInFlight == 0, qPrintable(context));
+        QVERIFY2(model->maxRemoveInFlight <= 1, qPrintable(context + QStringLiteral(": two domain removals in flight")));
+        QVERIFY2(model->overlaps == 0, qPrintable(context + QStringLiteral(": addDomain next to removeDomain")));
+        QVERIFY2(problem.isEmpty(), qPrintable(context + QStringLiteral(": ") + problem));
+
+        // every completion fired exactly once, and no attach outlived a detach or removal
+        for (const auto &op : std::as_const(attaches)) {
+            QVERIFY2(op->calls == 1, qPrintable(QStringLiteral("%1: attach of %2 at %3 completed %4 times").arg(context, op->spaceId).arg(op->issued).arg(op->calls)));
+            QVERIFY2(!op->successAfterCancel, qPrintable(QStringLiteral("%1: attach of %2 at %3 succeeded after a detach").arg(context, op->spaceId).arg(op->issued)));
+        }
+        for (const auto &calls : std::as_const(removals)) {
+            QVERIFY2(*calls == 1, qPrintable(QStringLiteral("%1: removeSpace completed %2 times").arg(context).arg(*calls)));
+        }
+
+        const QString db = itemsDbPath(account);
+        const auto filesExist = [&] {
+            QStringList present;
+            for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+                if (QFileInfo::exists(db + suffix)) {
+                    present.append(QStringLiteral("items.db") + suffix);
+                }
+            }
+            return present;
+        };
+
+        if (quitDone) {
+            // after the quit, the host is only disconnected: nothing is set up or removed
+            for (qsizetype index = 0; index < hosts.size(); ++index) {
+                const auto &host = hosts.at(index);
+                if (!host) {
+                    continue;
+                }
+                const QStringList added = host->calls.mid(callsAtQuit.value(index).size());
+                for (const auto &call : added) {
+                    QVERIFY2(call == QStringLiteral("connectBackend(nullptr)") || call.startsWith(QLatin1String("disconnectDomain(")), qPrintable(context + QStringLiteral(": ") + call));
+                }
+            }
+            // the domain survives a quit with its store, unless its removal was already on its way
+            QVERIFY2(model->exists == QFileInfo::exists(db) || (!model->exists && filesExist().isEmpty()), qPrintable(context + QStringLiteral(": ") + filesExist().join(QLatin1Char(' '))));
+            return;
+        }
+
+        // a Space has a row if an attach of it succeeded, and may have one if one was tried: since its last removal
+        QStringList succeeded;
+        QStringList tried;
+        for (const auto &op : std::as_const(attaches)) {
+            if (lastRemoval.value(op->spaceId, -1) >= op->issued) {
+                continue;
+            }
+            tried.append(op->spaceId);
+            if (op->error.isEmpty()) {
+                succeeded.append(op->spaceId);
+            }
+        }
+        DomainController *controller = DomainController::forAccount(account);
+        QStringList stored;
+        for (const auto &row : controller->store()->spaces()) {
+            stored.append(row.spaceId);
+        }
+        for (const auto &spaceId : std::as_const(succeeded)) {
+            QVERIFY2(stored.contains(spaceId), qPrintable(context + QStringLiteral(": the row of ") + spaceId + QStringLiteral(" is gone")));
+        }
+        for (const auto &spaceId : std::as_const(stored)) {
+            QVERIFY2(tried.contains(spaceId), qPrintable(context + QStringLiteral(": the row of ") + spaceId + QStringLiteral(" was not removed")));
+        }
+        if (!stored.isEmpty()) {
+            QVERIFY2(model->exists, qPrintable(context + QStringLiteral(": the domain is gone while Spaces remain")));
+            QVERIFY2(QFileInfo::exists(db), qPrintable(context + QStringLiteral(": items.db is gone while Spaces remain")));
+        } else if (!orphanAllowed) {
+            QVERIFY2(!model->exists, qPrintable(context + QStringLiteral(": the domain remains with no Space")));
+            QVERIFY2(filesExist().isEmpty(), qPrintable(context + QStringLiteral(": ") + filesExist().join(QLatin1Char(' '))));
+        }
+        if (!model->exists) {
+            QVERIFY2(filesExist().isEmpty(), qPrintable(context + QStringLiteral(": ") + filesExist().join(QLatin1Char(' '))));
+        } else {
+            QVERIFY2(QFileInfo::exists(db), qPrintable(context + QStringLiteral(": the domain exists without items.db")));
+        }
+        processDeferredDeletes();
+    }
+
+    /// Releases a random deferred host completion; false when there is none.
+    bool releaseRandom(const QList<QPointer<FakeHost>> &hosts, QRandomGenerator &rng)
+    {
+        QList<FakeHost *> candidates;
+        for (const auto &host : hosts) {
+            if (host && !host->pending.isEmpty()) {
+                candidates.append(host);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        FakeHost *host = candidates.at(rng.bounded(candidates.size()));
+        const int index = rng.bounded(host->pending.size());
+        const auto completion = host->pending.takeAt(index);
+        completion();
+        return true;
+    }
+
+    /// Completes a random deferred start(); false when there is none.
+    bool finishRandomStart(QRandomGenerator &rng)
+    {
+        QList<FakeSpaceService *> candidates;
+        for (const auto &spaceService : std::as_const(_services)) {
+            if (spaceService && spaceService->pendingStart) {
+                candidates.append(spaceService);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        candidates.at(rng.bounded(candidates.size()))->finishStart();
+        return true;
     }
 };
 
