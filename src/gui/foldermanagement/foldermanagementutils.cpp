@@ -16,6 +16,8 @@
 
 #include "common/asserts.h"
 #include "common/filesystembase.h"
+#include "common/utility.h"
+#include "configfile.h"
 #include "theme.h"
 
 #include <QDir>
@@ -128,6 +130,37 @@ QString FolderManagementUtils::validateFolderPath(const QString &path)
         qCWarning(lcFolderManagementUtils) << error;
     }
     return error;
+}
+
+QString FolderManagementUtils::fileProviderStubPath(const QUuid &accountUuid, const QByteArray &folderId)
+{
+    return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/')
+        + QString::fromUtf8(folderId) + QLatin1Char('/');
+}
+
+bool FolderManagementUtils::isFileProviderStubPath(const QString &path, const QUuid &accountUuid, const QByteArray &folderId)
+{
+    // the id must name one directory below the account's directory, never the account's directory or anything above
+    const QString folderName = QString::fromUtf8(folderId);
+    if (folderName.isEmpty() || folderName == QLatin1String(".") || folderName == QLatin1String("..") || folderName.contains(QLatin1Char('/'))
+        || folderName.contains(QLatin1Char('\\'))) {
+        return false;
+    }
+
+    const QString stub = QDir::cleanPath(fileProviderStubPath(accountUuid, folderId));
+    if (QDir::cleanPath(path).compare(stub, Utility::fsCaseSensitivity()) != 0) {
+        return false;
+    }
+
+    // creating or deleting through a symlink would reach somewhere else
+    const QString area = QDir::cleanPath(ConfigFile::configPath() + QStringLiteral("fileprovider"));
+    for (QString component = stub; component.size() >= area.size(); component = QFileInfo(component).path()) {
+        if (QFileInfo(component).isSymLink()) {
+            qCWarning(lcFolderManagementUtils) << "Not using File Provider stub" << stub << "because" << component << "is a symlink";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // OCC

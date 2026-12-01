@@ -65,6 +65,12 @@ owncloud_add_test(FileSystem)
 
 owncloud_add_test(FolderMan)
 
+if(BUILD_FILE_PROVIDER)
+    # loads the mac vfs plugin; the test points OWNCLOUD_FILEPROVIDER_TEST_ROOT at a temp dir so the skeleton starts
+    owncloud_add_test(FolderManFileProvider)
+    add_dependencies(FolderManFileProviderTest vfs_macfileprovider)
+endif()
+
 owncloud_add_test(OAuth ../src/gui/creds/oauth.cpp ../src/gui/networkadapters/userinfoadapter.cpp ../src/gui/creds/oauthhtmlpage.cpp)
 
 configure_file(test_journal.db "${PROJECT_BINARY_DIR}/bin/test_journal.db" COPYONLY)

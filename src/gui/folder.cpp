@@ -28,6 +28,7 @@
 #include "configfile.h"
 #include "filesystem.h"
 #include "folderman.h"
+#include "foldermanagement/foldermanagementutils.h"
 #include "folderwatcher.h"
 #include "libsync/graphapi/spacesmanager.h"
 #include "localdiscoverytracker.h"
@@ -215,7 +216,7 @@ QString Folder::displayName() const
 
 QString Folder::shortGuiLocalPath() const
 {
-    QString p = _definition.localPath();
+    QString p = _vfs->usesSyncEngine() ? _definition.localPath() : userVisiblePath();
     QString home = QDir::homePath();
     if (!home.endsWith(QLatin1Char('/'))) {
         home.append(QLatin1Char('/'));
@@ -229,6 +230,14 @@ QString Folder::shortGuiLocalPath() const
     return QDir::toNativeSeparators(p);
 }
 
+QString Folder::userVisiblePath() const
+{
+    if (_vfs->usesSyncEngine()) {
+        return path();
+    }
+    // the definition's local path is the private stub, the files are where the plugin presents them
+    return _vfs->filesystemRoot();
+}
 
 QString Folder::cleanPath() const
 {
@@ -275,6 +284,9 @@ bool Folder::canSync() const
 {
     if (!_engine || !_accountState || !_accountState->account() || !_folderWatcher)
         return false;
+    // the plugin does its own server I/O and the engine never runs (implied by the missing folder watcher, made explicit here)
+    if (!_vfs->usesSyncEngine())
+        return false;
     return isAvailable() && !syncPaused() && _accountState->readyForSync() && isReady() && _accountState->account()->hasCapabilities();
 }
 
@@ -295,7 +307,9 @@ void Folder::setSyncPaused(bool paused)
     _definition.setPaused(paused);
 
     Q_EMIT syncPausedChanged(this, paused);
-    if (!paused) {
+    if (!_vfs->usesSyncEngine()) {
+        updateEngineLessSyncState();
+    } else if (!paused) {
         setSyncState(SyncResult::NotYetStarted);
     } else {
         setSyncState(SyncResult::Paused);
@@ -309,6 +323,11 @@ void Folder::setAvailable(bool available)
         return;
 
     _available = available;
+    if (!_vfs->usesSyncEngine()) {
+        updateEngineLessSyncState();
+        emit canSyncChanged();
+        return;
+    }
     _syncResult.reset();
     if (!_available) {
         _syncResult.setStatus(SyncResult::Status::Unavailable);
@@ -319,6 +338,34 @@ void Folder::setAvailable(bool available)
 
     emit syncStateChange();
     emit canSyncChanged();
+}
+
+void Folder::updateEngineLessSyncState()
+{
+    Q_ASSERT(!_vfs->usesSyncEngine());
+    // only a restart recovers from a vfs that failed to start
+    if (hasSetupError()) {
+        return;
+    }
+
+    // nothing ever syncs here: the state follows the folder's own conditions
+    SyncResult::Status status = SyncResult::NotYetStarted;
+    if (syncPaused()) {
+        status = SyncResult::Paused;
+    } else if (!_available) {
+        status = SyncResult::Unavailable;
+    } else if (_vfsIsReady) {
+        status = SyncResult::Success;
+    }
+
+    if (status != _syncResult.status()) {
+        _syncResult.reset();
+        _syncResult.setStatus(status);
+        if (status == SyncResult::Unavailable) {
+            _syncResult.appendErrorString(tr("The folder has been disabled or removed from the server"));
+        }
+        Q_EMIT syncStateChange();
+    }
 }
 
 bool Folder::isConnected()
@@ -462,10 +509,21 @@ void Folder::startVfs()
     vfsParams.providerName = Theme::instance()->appName();
     vfsParams.providerVersion = Version::version();
     vfsParams.multipleAccountsRegistered = AccountManager::instance()->accounts().size() > 1;
+    vfsParams.folderId = _definition.id();
+    vfsParams.spaceId = _definition.spaceId();
+    vfsParams.folderDisplayName = displayName();
 
     connect(_engine, &SyncEngine::fileStatusChanged, _vfs, &Vfs::onFileStatusChanged);
 
     connect(_vfs, &Vfs::started, this, [this] {
+        if (!_vfs->usesSyncEngine()) {
+            // The plugin does its own server I/O: the journal and engine stay idle, so there are no temporaries to mark,
+            // no folder watcher and nothing to schedule.
+            _vfsIsReady = true;
+            updateEngineLessSyncState();
+            return;
+        }
+
         // Immediately mark the sqlite temporaries as excluded. They get recreated
         // on db-open and need to get marked again every time.
         QString stateDbFile = _journal->databaseFilePath();
@@ -639,6 +697,11 @@ void Folder::setVirtualFilesEnabled(bool enabled)
     if (newMode == _definition.virtualFilesMode()) {
         return;
     }
+    if (newMode == Vfs::MacFileProvider || _definition.virtualFilesMode() == Vfs::MacFileProvider) {
+        qCWarning(lcFolder) << "Refusing to switch folder" << displayName() << "from" << _definition.virtualFilesMode() << "to" << newMode
+                            << ": a File Provider folder can only be removed and added again";
+        return;
+    }
     if (isSyncRunning()) {
         connect(this, &Folder::syncFinished, this, [this, newMode] { changeVfsMode(newMode); }, Qt::SingleShotConnection);
         slotTerminateSync(tr("Switching VFS mode on folder '%1'").arg(displayName()));
@@ -656,6 +719,12 @@ void Folder::setVirtualFilesEnabled(bool enabled)
 void Folder::changeVfsMode(Vfs::Mode newMode)
 {
     if (newMode == _definition.virtualFilesMode()) {
+        return;
+    }
+    // the folder's local path, journal and engine can't be carried over to or from a File Provider domain
+    if (newMode == Vfs::MacFileProvider || _definition.virtualFilesMode() == Vfs::MacFileProvider) {
+        qCWarning(lcFolder) << "Refusing to change vfs mode for Folder" << _definition.localPath() << "from" << _definition.virtualFilesMode() << "to"
+                            << newMode;
         return;
     }
     // if we can't create the new mode, just ditch.
@@ -800,6 +869,17 @@ void Folder::wipeForRemoval()
 
     _vfs->stop();
     _vfs->unregisterFolder();
+
+    // A File Provider folder's local path is the private stub holding the journal: remove it too. Only the exact stub of
+    // this folder, never through a symlink, whatever the settings say.
+    if (!_vfs->usesSyncEngine() && _accountState && _accountState->account()
+        && FolderManagementUtils::isFileProviderStubPath(_definition.localPath(), _accountState->account()->uuid(), _definition.id())) {
+        if (QDir(_definition.localPath()).removeRecursively()) {
+            qCInfo(lcFolder) << "wipe: Removed File Provider stub directory" << _definition.localPath();
+        } else {
+            qCWarning(lcFolder) << "Failed to remove File Provider stub directory" << _definition.localPath();
+        }
+    }
 
     // don't kill vfs pointer, as it is a child of the Folder we should let it be auto-deleted by normal qobject destruction sequence.
 }

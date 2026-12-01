@@ -224,13 +224,26 @@ public:
 
     /**
      * short local path to display on the GUI  (native separators)
+     *
+     * Based on userVisiblePath() for folders whose vfs doesn't use the sync engine, so empty until their vfs has started.
      */
     QString shortGuiLocalPath() const;
 
     /**
      * canonical local folder path, always ends with /
+     *
+     * For a folder whose vfs doesn't use the sync engine (macOS File Provider) this is a private stub directory holding the
+     * idle journal: never show it to the user, use userVisiblePath() instead.
      */
     QString path() const { return _definition.canonicalPath(); }
+
+    /**
+     * The directory the user sees and works in, always ends with / when set.
+     *
+     * path() for folders using the sync engine. Otherwise the vfs plugin's Vfs::filesystemRoot(), which is empty until
+     * the vfs has started: callers disable actions like "show in file manager" while it is empty.
+     */
+    QString userVisiblePath() const;
 
     /**
      * cleaned canonical folder path, like path() but never ends with a /
@@ -534,6 +547,13 @@ private:
     void startVfs();
 
     void changeVfsMode(Vfs::Mode newMode);
+
+    /** Sets the sync state of a folder whose vfs doesn't use the sync engine.
+     *
+     * Such a folder never syncs, so its state is derived from its conditions alone: Paused if paused, Unavailable if its
+     * space is gone, Success once the vfs has started, NotYetStarted before. A setup error is kept.
+     */
+    void updateEngineLessSyncState();
 
     QPointer<AccountState> _accountState;
     FolderDefinition _definition;

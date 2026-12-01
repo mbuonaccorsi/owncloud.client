@@ -189,6 +189,7 @@ void FolderMan::shutdown()
     }
     _folders.clear();
     _unsyncedSpaces.clear();
+    _keptFileProviderSpaces.clear();
     Q_ASSERT(_folders.isEmpty());
 }
 
@@ -264,7 +265,27 @@ bool FolderMan::addFoldersFromConfigByAccount(QSettings &settings, AccountState 
             return false;
         }
 
+        const bool isFileProviderFolder = folderDefinition.virtualFilesMode() == Vfs::MacFileProvider;
+        if (isFileProviderFolder) {
+            // the local path is a private stub that may have been cleaned away: re-create it (only the folder's exact stub)
+            if (FolderManagementUtils::isFileProviderStubPath(folderDefinition.localPath(), account->account()->uuid(), folderDefinition.id())
+                && FolderManagementUtils::prepareFolder(folderDefinition.localPath())) {
+                // canonicalise again, now that the directory exists
+                folderDefinition.setLocalPath(folderDefinition.localPath());
+            }
+        }
+
         Folder *folder = addFolder(account, folderDefinition);
+        if (!folder && isFileProviderFolder) {
+            // The user's files live in the File Provider domain, not in the local path, so a failure here (eg the plugin is
+            // missing from this build) doesn't mean the folder is dead: keep its settings for the next launch.
+            qCWarning(lcFolderMan) << "Unable to rebuild File Provider folder associated with space display name:" << folderDefinition.displayName()
+                                   << ". The folder definition is kept in the configuration.";
+            // its space must not get a second folder meanwhile, see hasKeptFileProviderDefinition()
+            _keptFileProviderSpaces[account->account()->uuid()].insert(folderDefinition.spaceId());
+            settings.endGroup(); // folder alias
+            continue;
+        }
         if (!folder) {
             // basically something went wrong when trying to recreate the Folder. Most egregious situation is the user deleted the
             // local folder manually instead of removing it via the gui, so it's still in the config, but can't possibly work.
@@ -343,25 +364,43 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         QSettings settings = ConfigFile::makeQSettings();
         settings.beginGroup("Accounts");
 
+        // File Provider folders get their local (stub) path in addFolderFromScratch and have no sync root
+        const QUuid accountId = accountState->account()->uuid();
+        const bool fileProviderAvailable = VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider;
+        const bool useFileProvider = (useVfs && fileProviderAvailable) || accountUsesFileProvider(accountId);
+
         // prepare the root - reality check this as I think the user can change this from default? Yes they can but not for auto-loaded
         // folders eg on account creation, which is what is happening here.
         const QString localDir(accountState->account()->defaultSyncRoot());
-        if (!FolderManagementUtils::prepareFolder(localDir)) {
-            return;
+        if (!useFileProvider) {
+            if (!FolderManagementUtils::prepareFolder(localDir)) {
+                return;
+            }
+
+            Utility::setupFavLink(localDir);
         }
 
-        Utility::setupFavLink(localDir);
-
         for (auto *space : std::as_const(spaces)) {
+            if (hasKeptFileProviderDefinition(accountId, space->id())) {
+                qCInfo(lcFolderMan) << "Not adding a folder for space" << space->displayName() << ": it has a File Provider folder that could not be loaded";
+                continue;
+            }
+            if (useFileProvider && !fileProviderAvailable) {
+                qCWarning(lcFolderMan) << "Not adding a folder for space" << space->displayName()
+                                       << ": the account uses the File Provider, which is not available";
+                continue;
+            }
             FolderDefinition folderDef(space->webDavUrl(), space->id(), space->displayName());
 
             folderDef.setPriority(space->sortPriority());
 
-            QString localPath = findGoodPathForNewSyncFolder(localDir, folderDef.displayName(), NewFolderType::SpacesFolder, space->accountId());
-            folderDef.setLocalPath(localPath);
+            if (!useFileProvider) {
+                QString localPath = findGoodPathForNewSyncFolder(localDir, folderDef.displayName(), NewFolderType::SpacesFolder, space->accountId());
+                folderDef.setLocalPath(localPath);
+            }
             folderDef.setTargetPath({});
 
-            Folder *folder = addFolderFromScratch(accountState, std::move(folderDef), useVfs);
+            Folder *folder = addFolderFromScratch(accountState, std::move(folderDef), useVfs || useFileProvider);
             if (folder) {
                 saveFolder(folder, settings);
                 // oof - todo #50
@@ -443,6 +482,9 @@ void FolderMan::onSpacesAdded(const QUuid &accountId, QList<GraphApi::Space *> s
         else if (_folders.contains(accountId) && _folders[accountId].contains(space->id())) {
             newUnsyncedSpaces.remove(space);
             _folders[accountId][space->id()]->setAvailable(true);
+        } else if (hasKeptFileProviderDefinition(accountId, space->id())) {
+            // neither offered nor added: the space already has a folder, it just couldn't be loaded
+            newUnsyncedSpaces.remove(space);
         }
     }
 
@@ -460,11 +502,18 @@ void FolderMan::onSpacesAdded(const QUuid &accountId, QList<GraphApi::Space *> s
         // if anything we should consider running the loading routines in a worker thread to avoid *blocking* the main
         // event loop.
         //  QTimer::singleShot(0, this, [this, account, unsycnedSpaces]() {
+        // an account whose folders use the File Provider gets File Provider folders for its new spaces, too
+        const bool useFileProvider = accountUsesFileProvider(accountId);
         for (GraphApi::Space *newSpace : newUnsyncedSpaces) {
+            if (useFileProvider && VfsPluginManager::instance().preferredVfsModeForNewFolders() != Vfs::MacFileProvider) {
+                qCWarning(lcFolderMan) << "Not adding a sync connection for newly discovered space" << newSpace->displayName()
+                                       << ": the account uses the File Provider, which is not available. It is offered as unsynced instead";
+                // as with the default theme: listed and counted, so the user can add it once the plugin is back
+                // (spaces with a kept File Provider definition were taken out of newUnsyncedSpaces above)
+                _unsyncedSpaces[accountId].insert(newSpace->id(), newSpace);
+                continue;
+            }
             qCInfo(lcFolderMan) << "Adding sync connection for newly discovered space" << newSpace->displayName();
-
-            const QString localDir(accountState->account()->defaultSyncRoot());
-            const QString folderName = findGoodPathForNewSyncFolder(localDir, newSpace->displayName(), NewFolderType::SpacesFolder, accountId);
 
             // I'm recycling the routine used in the folder wizard to add a new space from gui for now. No I don't
             // like it but I am out of steam trying to collate all these barely different methods of creating a folder
@@ -472,9 +521,16 @@ void FolderMan::onSpacesAdded(const QUuid &accountId, QList<GraphApi::Space *> s
             SyncConnectionDescription fwr;
             fwr.davUrl = newSpace->webDavUrl();
             fwr.spaceId = newSpace->id();
-            fwr.localPath = folderName;
+            if (useFileProvider) {
+                // the local (stub) path is chosen in addFolderFromScratch
+                fwr.useVirtualFiles = true;
+            } else {
+                const QString localDir(accountState->account()->defaultSyncRoot());
+                const QString folderName = findGoodPathForNewSyncFolder(localDir, newSpace->displayName(), NewFolderType::SpacesFolder, accountId);
+                fwr.localPath = folderName;
+                fwr.useVirtualFiles = Utility::isWindows() ? VfsPluginManager::instance().isVfsPluginAvailable(Vfs::WindowsCfApi) : false;
+            }
             fwr.displayName = newSpace->displayName();
-            fwr.useVirtualFiles = Utility::isWindows() ? VfsPluginManager::instance().isVfsPluginAvailable(Vfs::WindowsCfApi) : false;
             fwr.sortPriority = newSpace->sortPriority();
 
             addFolderFromGui(accountState, fwr);
@@ -646,6 +702,10 @@ void FolderMan::setSyncEnabled(bool enabled)
 
 void FolderMan::slotRemoveFoldersForAccount(AccountState *accountState)
 {
+    if (accountState && accountState->account()) {
+        // their settings are removed with the account
+        _keptFileProviderSpaces.remove(accountState->account()->uuid());
+    }
     if (!accountState || !accountState->account() || !_folders.contains(accountState->account()->uuid())) {
         return;
     }
@@ -778,7 +838,7 @@ Folder *FolderMan::addFolder(AccountState *accountState, const FolderDefinition 
     auto folder = builder.buildFolder(accountState, _ignoreHiddenFiles, _moveToTrash, this);
 
     if (!folder) {
-        qCWarning(lcFolderMan) << "Unable to create Folder for " << folder->path() << " with spaceId " << folderDefinition.spaceId();
+        qCWarning(lcFolderMan) << "Unable to create Folder for " << folderDefinition.localPath() << " with spaceId " << folderDefinition.spaceId();
         return nullptr;
     }
 
@@ -803,22 +863,29 @@ void FolderMan::connectFolder(Folder *folder)
 {
     // See matching disconnects in disconnectFolder().
     if (folder && !folder->hasSetupError()) {
-        connect(folder, &Folder::syncStateChange, _socketApi.get(), [folder, this] { _socketApi->slotUpdateFolderView(folder); });
+        // the shell integration of a folder whose vfs doesn't use the sync engine is the plugin's: no socket api for it
+        const bool usesSocketApi = folder->vfs().usesSyncEngine();
+        if (usesSocketApi) {
+            connect(folder, &Folder::syncStateChange, _socketApi.get(), [folder, this] { _socketApi->slotUpdateFolderView(folder); });
+        }
         connect(folder, &Folder::syncStarted, this, &FolderMan::slotFolderSyncStarted);
         connect(folder, &Folder::syncFinished, this, &FolderMan::slotFolderSyncFinished);
         connect(folder, &Folder::syncStateChange, this, [folder, this] { Q_EMIT folderSyncStateChange(folder); });
         connect(folder, &Folder::syncPausedChanged, this, &FolderMan::slotFolderSyncPauseChanged);
-        connect(folder, &Folder::canSyncChanged, this, &FolderMan::slotFolderCanSyncChanged);
+        if (usesSocketApi) {
+            connect(folder, &Folder::canSyncChanged, this, &FolderMan::slotFolderCanSyncChanged);
+        }
         // format wants to move the pointer "*" one space away from the type which = clazy not normalized sig warning
         // clang-format off
         connect(folder, SIGNAL(syncPausedChanged(Folder*,bool)), this, SLOT(saveFolder(Folder*)));
         connect(folder, SIGNAL(vfsModeChanged(Folder*,Vfs::Mode)), this, SLOT(saveFolder(Folder*)));
         // clang-format on
 
-        connect(
-            folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
+        if (usesSocketApi) {
+            connect(folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
 
-        registerFolderWithSocketApi(folder);
+            registerFolderWithSocketApi(folder);
+        }
     }
 }
 
@@ -833,13 +900,19 @@ void FolderMan::disconnectAutoSave(Folder *folder)
 void FolderMan::disconnectFolder(Folder *folder)
 {
     if (folder && !folder->hasSetupError()) {
-        _socketApi->slotUnregisterPath(folder);
+        // nothing was registered or connected to the socket api for a folder whose vfs doesn't use the sync engine, see connectFolder()
+        const bool usesSocketApi = folder->vfs().usesSyncEngine();
+        if (usesSocketApi) {
+            _socketApi->slotUnregisterPath(folder);
 
-        disconnect(folder, nullptr, _socketApi.get(), nullptr);
+            disconnect(folder, nullptr, _socketApi.get(), nullptr);
+        }
         disconnect(folder, nullptr, this, nullptr);
         disconnect(folder->syncEngine(), nullptr, folder, nullptr);
-        disconnect(
-            folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
+        if (usesSocketApi) {
+            disconnect(
+                folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
+        }
         disconnect(folder, nullptr, folder->syncEngine(), nullptr);
     }
 }
@@ -1213,9 +1286,41 @@ bool FolderMan::isSpaceSynced(GraphApi::Space *space) const
     return (space && folder(space->accountId(), space->id()) != nullptr);
 }
 
+bool FolderMan::accountUsesFileProvider(const QUuid &accountId) const
+{
+    if (!_keptFileProviderSpaces.value(accountId).isEmpty()) {
+        return true;
+    }
+    const auto accountFolders = _folders.value(accountId);
+    return std::any_of(accountFolders.cbegin(), accountFolders.cend(),
+        [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; });
+}
+
+bool FolderMan::hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const
+{
+    return _keptFileProviderSpaces.value(accountId).contains(spaceId);
+}
+
 Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefinition &&folderDefinition, bool useVfs)
 {
-    if (!FolderManagementUtils::prepareFolder(folderDefinition.localPath())) {
+    // the mode is decided first: it decides the local path
+    if (useVfs) {
+        folderDefinition.setVirtualFilesMode(VfsPluginManager::instance().preferredVfsModeForNewFolders());
+    }
+
+    if (folderDefinition.virtualFilesMode() == Vfs::MacFileProvider) {
+        if (!accountState || !accountState->account()) {
+            return nullptr;
+        }
+        // the files live in the File Provider domain, the local path is a private stub holding the idle journal
+        const QString stubPath = FolderManagementUtils::fileProviderStubPath(accountState->account()->uuid(), folderDefinition.id());
+        if (!FolderManagementUtils::isFileProviderStubPath(stubPath, accountState->account()->uuid(), folderDefinition.id())
+            || !FolderManagementUtils::prepareFolder(stubPath)) {
+            return nullptr;
+        }
+        // set once the directory exists, so the canonical path is resolved
+        folderDefinition.setLocalPath(stubPath);
+    } else if (!FolderManagementUtils::prepareFolder(folderDefinition.localPath())) {
         return nullptr;
     }
 
@@ -1227,14 +1332,11 @@ Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefini
         return nullptr;
     }
 
-    if (useVfs) {
-        folderDefinition.setVirtualFilesMode(VfsPluginManager::instance().bestAvailableVfsMode());
-    }
-
     auto newFolder = addFolder(accountState, folderDefinition);
 
     if (newFolder) {
-        if (newFolder->vfs().mode() != Vfs::WindowsCfApi) {
+        // no favorite link to the stub of a folder whose vfs doesn't use the sync engine
+        if (newFolder->vfs().mode() != Vfs::WindowsCfApi && newFolder->vfs().usesSyncEngine()) {
             Utility::setupFavLink(folderDefinition.localPath());
         }
         qCDebug(lcFolderMan) << "Local sync folder" << folderDefinition.localPath() << "successfully created";
@@ -1272,8 +1374,11 @@ void FolderMan::addFolderFromGui(AccountState *accountState, const SyncConnectio
             emit unsyncedSpaceCountChanged(accountId, _unsyncedSpaces[accountId].count(), accountState->account()->spacesManager()->spacesCount());
         }
 
-        f->updateSelectiveSyncExclusions(description.selectiveSyncBlackList);
-        _scheduler->enqueueFolder(f, SyncScheduler::Priority::High);
+        // a folder whose vfs doesn't use the sync engine never syncs: no selective sync list in its idle journal, nothing to schedule
+        if (f->vfs().usesSyncEngine()) {
+            f->updateSelectiveSyncExclusions(description.selectiveSyncBlackList);
+            _scheduler->enqueueFolder(f, SyncScheduler::Priority::High);
+        }
     }
     setSyncEnabled(true);
 }

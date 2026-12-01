@@ -16,6 +16,7 @@
 
 #include <QCoreApplication>
 #include <QString>
+#include <QUuid>
 
 namespace OCC {
 /**
@@ -62,5 +63,22 @@ public:
      *  if it passes, the return value will be empty.
      **/
     static QString validateFolderPath(const QString &path);
+
+    /**
+     * The local path of a macOS File Provider folder: a private stub directory holding the folder's idle journal,
+     * <ConfigFile::configPath()>fileprovider/<account uuid without braces>/<folderId>/
+     *
+     * Same formula as FileProvider::accountDataDir(uuid) + folderId + "/" in src/plugins/vfs/mac/fptypes.h, which the gui can't include.
+     * The files the user sees are elsewhere, see Folder::userVisiblePath().
+     */
+    static QString fileProviderStubPath(const QUuid &accountUuid, const QByteArray &folderId);
+
+    /**
+     * Whether path is exactly fileProviderStubPath(accountUuid, folderId) and may be created or deleted as such.
+     *
+     * False for a folder id that isn't a single path component, and when the stub or any directory between it and
+     * <ConfigFile::configPath()>fileprovider/ (included) is a symlink.
+     */
+    static bool isFileProviderStubPath(const QString &path, const QUuid &accountUuid, const QByteArray &folderId);
 };
 }

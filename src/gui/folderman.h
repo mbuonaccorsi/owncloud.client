@@ -464,6 +464,13 @@ private:
     /** Queues all folders for syncing. */
     void scheduleAllFolders();
 
+    /// Whether any folder of the account uses the macOS File Provider, loaded or kept: new folders of that account do, too
+    bool accountUsesFileProvider(const QUuid &accountId) const;
+
+    /// Whether the space has a File Provider folder definition that is kept in the settings but could not be loaded.
+    /// Such a space must not get another folder, nor be offered as unsynced.
+    bool hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const;
+
     // finds all folder configuration files
     // and create the folders
     QString getBackupName(QString fullPathName) const;
@@ -515,6 +522,10 @@ private:
     // inner hash contains the unsynced spaces hashed by spaceid
     // uuid is the account id, qstring is the space id, space is self explanatory
     QHash<QUuid, QHash<QString, GraphApi::Space *>> _unsyncedSpaces;
+
+    // File Provider folder definitions kept in the settings although addFolder failed (eg the plugin is missing):
+    // account id -> space ids. Cleared with the account's folders and on shutdown.
+    QHash<QUuid, QSet<QString>> _keptFileProviderSpaces;
 
     // as far as I can tell these are paused folders, not to be confused with folders whose space is disabled. We add and remove folders to this
     // set when they are paused/resumed but aside from that we don't really do anything with it.
