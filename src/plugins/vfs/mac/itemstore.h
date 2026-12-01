@@ -61,7 +61,15 @@ struct SpaceRow
     QString spaceId;
     QString rootItemId;
     QUrl davUrl;
-    /// The top-level name shown in Finder, unique within the domain
+    /** The top-level name shown in Finder, unique within the domain.
+     *
+     * The Space root row has name == folderName and parentId == rootContainerId(),
+     * both set by SpaceService::start() from this row; the server's name for the
+     * root is never stored. Scanner and listing code update only the root row's
+     * etag, perms and children_etag, building the upsert from the existing row,
+     * not from the RemoteItem. DomainController owns folderName uniqueness and
+     * writes this row before constructing the SpaceService.
+     */
     QString folderName;
     /// The Space root's etag at the end of the last complete scan; empty = never scanned
     QString lastRootEtag;

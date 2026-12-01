@@ -44,6 +44,31 @@ class FileProviderHost;
  * - createItem: by the template's parentId;
  * - performAction: ids grouped by Space, one call per Space, the first error wins;
  * - cancelTransfer: to every SpaceService (unknown ids are a silent no-op).
+ *
+ * Writability. Every toItem() call (itemconversion.h) for an item of Space S
+ * passes S->writable(). DomainController looks up the owning Space per item for
+ * working-set and change replies. Nobody passes a literal. A Space with no
+ * attached service (rows not yet tombstoned): pass false. W4-A overrides
+ * writable() to return true.
+ *
+ * The Space root row. It has name == SpaceRow::folderName and parentId ==
+ * rootContainerId(); both are set by start() from the SpaceRow the service was
+ * constructed with. The server's name for the root is never stored. The scanner
+ * and listing code treat the root's self entry as "update etag, perms and
+ * children_etag only": they build the upsert from the existing row, not from the
+ * RemoteItem. DomainController owns folderName uniqueness and writes the SpaceRow
+ * before constructing the service.
+ *
+ * After writes (W4-A). After every successful content upload or MKCOL, the
+ * SpaceBackend runs a depth-0 RemoteListingJob on the item and upserts the
+ * server's row; the reply item is toItem() of that row (the same contentVersion
+ * a later scan computes). If the PROPFIND etag differs from the etag the PUT
+ * returned (a concurrent remote change), it replies with the server's row and
+ * shouldFetchContent = true. If the PROPFIND fails, it replies with an item built
+ * from the PUT headers, with an empty checksum. The upload primitive
+ * (TransferManager::upload, W3-E) sends OC-Checksum with the account's preferred
+ * upload checksum type, for integrity only; its completion stays
+ * (Error, etag, fileId, httpStatus).
  */
 class SpaceService : public QObject, public BackendService
 {
@@ -73,6 +98,9 @@ public:
     virtual void setHostState(Vfs::HostState state) = 0;
 
     virtual QString spaceId() const = 0;
+
+    /// Whether this Space serves writes; passed to every toItem() for its items (see above).
+    virtual bool writable() const { return false; }
 
     // Never routed (DomainController answers them, see above); final: SpaceBackend must not override these.
 

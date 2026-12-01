@@ -258,6 +258,8 @@ private Q_SLOTS:
         };
         QScopedPointer<SpaceService> created(factory(nullptr, SpaceRow{}, nullptr, &host, nullptr));
         QCOMPARE(created->spaceId(), QStringLiteral("space"));
+        // read-only until W4-A
+        QVERIFY(!created->writable());
     }
 };
 
