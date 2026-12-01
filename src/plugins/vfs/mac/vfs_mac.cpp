@@ -3,13 +3,15 @@
 
 #include "vfs_mac.h"
 
+#include "domaincontroller.h"
+
 #include "account.h"
 #include "syncfileitem.h"
 
-#include <QDir>
 #include <QLoggingCategory>
 
 using namespace OCC;
+using namespace OCC::FileProvider;
 
 Q_LOGGING_CATEGORY(lcVfsMac, "plugins.vfs.mac", QtInfoMsg)
 
@@ -38,11 +40,34 @@ QString VfsMac::filesystemRoot() const
 void VfsMac::setHostState(HostState state)
 {
     _hostState = state;
+    if (_controller && !_spaceId.isEmpty()) {
+        _controller->setHostState(_spaceId, state);
+    }
 }
 
-void VfsMac::stop() { }
+void VfsMac::stop()
+{
+    ++_startGeneration;
+    if (_controller) {
+        disconnect(_controller, nullptr, this, nullptr);
+        _controller->detachSpace(_spaceId);
+    }
+}
 
-void VfsMac::unregisterFolder() { }
+void VfsMac::unregisterFolder()
+{
+    ++_startGeneration;
+    if (_controller) {
+        disconnect(_controller, nullptr, this, nullptr);
+    }
+    // the account's current controller: the one this started with may have shut down (its Space row must go all the same)
+    DomainController *controller = _account ? DomainController::forAccount(_account) : _controller.data();
+    if (controller && !_spaceId.isEmpty()) {
+        controller->removeSpace(_spaceId, {});
+    }
+    _controller = nullptr;
+    _account = nullptr;
+}
 
 bool VfsMac::socketApiPinStateActionsShown() const
 {
@@ -86,22 +111,46 @@ Vfs::AvailabilityResult VfsMac::availability(const QString &)
 
 void VfsMac::startImpl(const VfsSetupParams &params)
 {
-    // Unit tests run without the File Provider: a plain directory stands in for the domain.
-    const QString testRoot = qEnvironmentVariable("OWNCLOUD_FILEPROVIDER_TEST_ROOT");
-    if (!testRoot.isEmpty() && params.account) {
-        const QString accountUuid = params.account->uuid().toString(QUuid::WithoutBraces);
-        const QString root = QDir::cleanPath(QDir(testRoot).filePath(accountUuid + QLatin1Char('/') + params.folderDisplayName));
-        if (!QDir().mkpath(root)) {
-            Q_EMIT error(tr("Could not create the directory %1").arg(root));
-            return;
-        }
-        _filesystemRoot = root + QLatin1Char('/');
-        qCInfo(lcVfsMac) << "Test root for" << params.spaceId << "at" << _filesystemRoot;
-        Q_EMIT started();
+    auto *controller = DomainController::forAccount(params.account);
+    if (!controller) {
+        Q_EMIT error(tr("The folder has no account"));
         return;
     }
+    // start() may run again: one connection only
+    if (_controller) {
+        disconnect(_controller, nullptr, this, nullptr);
+    }
+    _controller = controller;
+    _account = params.account;
+    _spaceId = params.spaceId;
 
-    Q_EMIT error(tr("File Provider backend not available in this build"));
+    connect(controller, &DomainController::spaceStateChanged, this, [this](const QString &spaceId, Vfs::BackendState state, const QString &message) {
+        if (spaceId != _spaceId) {
+            return;
+        }
+        qCDebug(lcVfsMac) << "Space" << spaceId << "backend state" << state << message;
+        Q_EMIT backendStateChanged(state);
+    });
+    // the state pushed before start() reaches the Space's backend when it is created
+    if (_hostState != HostState::Online) {
+        controller->setHostState(_spaceId, _hostState);
+    }
+
+    const quint64 generation = ++_startGeneration;
+    QPointer<VfsMac> guard(this);
+    controller->attachSpace(params, [this, guard, generation](const QString &errorMessage, const QString &filesystemRoot) {
+        if (!guard || generation != _startGeneration) {
+            return;
+        }
+        if (!errorMessage.isEmpty()) {
+            qCWarning(lcVfsMac) << "Could not start Space" << _spaceId << ":" << errorMessage;
+            Q_EMIT error(errorMessage);
+            return;
+        }
+        _filesystemRoot = filesystemRoot;
+        qCInfo(lcVfsMac) << "Space" << _spaceId << "at" << _filesystemRoot;
+        Q_EMIT started();
+    });
 }
 
 Result<Vfs::ConvertToPlaceholderResult, QString> VfsMac::updateMetadata(const SyncFileItem &, const QString &, const QString &)

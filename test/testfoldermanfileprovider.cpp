@@ -260,15 +260,24 @@ private Q_SLOTS:
         Folder *folder = addFileProviderFolder(accountState.get(), spaceId, QStringLiteral("Personal"));
         QVERIFY(folder);
         QTRY_VERIFY(folder->isReady());
+        // another Space of the account: its data must survive the first removal
+        const QString otherSpaceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        Folder *other = addFileProviderFolder(accountState.get(), otherSpaceId, QStringLiteral("Project"));
+        QVERIFY(other);
+        QTRY_VERIFY(other->isReady());
 
         const QByteArray folderId = folder->id();
         const QString stub = folder->definition().localPath();
         const QString journal = folder->definition().absoluteJournalPath();
-        const QString userVisiblePath = folder->userVisiblePath();
+        const QString otherStub = other->definition().localPath();
+        const QString otherJournal = other->definition().absoluteJournalPath();
+        // the loopback host's domain directory (the plugin's business, like the files the user sees)
+        const QString domainRoot = QDir(_testRoot.path()).filePath(account->uuid().toString(QUuid::WithoutBraces));
         QVERIFY(QFileInfo::exists(journal));
+        QVERIFY(QFileInfo(domainRoot).isDir());
         // the plugin's store next to the stubs
         const QString itemsDb = accountDataDir(account->uuid()) + QStringLiteral("items.db");
-        QVERIFY(writeFile(itemsDb));
+        QVERIFY(QFileInfo::exists(itemsDb));
 
         folderMan->removeFolderFromGui(folder);
 
@@ -276,11 +285,24 @@ private Q_SLOTS:
         QVERIFY(!QFileInfo::exists(journal));
         QVERIFY(!QFileInfo::exists(stub));
         QVERIFY(QFileInfo(accountDataDir(account->uuid())).isDir());
+        // the other folder's data, the store and the domain stay
+        QVERIFY(QFileInfo(otherStub).isDir());
+        QVERIFY(QFileInfo::exists(otherJournal));
         QVERIFY(QFileInfo::exists(itemsDb));
-        // the files the user sees are the plugin's business
-        QVERIFY(QFileInfo(userVisiblePath).isDir());
+        QVERIFY(QFileInfo(domainRoot).isDir());
         auto settings = ConfigFile::makeQSettings();
         QVERIFY(!settings.contains(folderSettingsKey(account, folderId, QStringLiteral("localPath"))));
+
+        // the account's last File Provider folder: the plugin removes its store and the domain
+        folderMan->removeFolderFromGui(other);
+        QVERIFY(!folderMan->folder(account->uuid(), otherSpaceId));
+        QVERIFY(!QFileInfo::exists(otherJournal));
+        QVERIFY(!QFileInfo::exists(otherStub));
+        for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            QVERIFY2(!QFileInfo::exists(itemsDb + suffix), qPrintable(itemsDb + suffix));
+        }
+        QVERIFY(!QFileInfo::exists(domainRoot));
+        QVERIFY(QFileInfo(accountDataDir(account->uuid())).isDir());
     }
 
     void testRemovalKeepsPathsOutsideTheStubArea()
@@ -308,8 +330,10 @@ private Q_SLOTS:
         FolderMan *folderMan = TestUtils::folderMan();
         const QString accountDir = accountDataDir(account->uuid());
         QVERIFY(QDir().mkpath(accountDir));
-        const QString itemsDb = accountDir + QStringLiteral("items.db");
-        QVERIFY(writeFile(itemsDb));
+        // a file next to the stubs that no folder removal may touch (not items.db: the plugin opens that, and deletes it
+        // with the account's last File Provider folder)
+        const QString sentinel = accountDir + QStringLiteral("sentinel");
+        QVERIFY(writeFile(sentinel));
 
         // inside the stub area, but the account's directory rather than a stub
         FolderDefinition definition = TestUtils::createDummyFolderDefinition(account, accountDir);
@@ -319,7 +343,7 @@ private Q_SLOTS:
         QTRY_VERIFY(folder->isReady());
         folderMan->removeFolderFromGui(folder);
         QVERIFY(QFileInfo(accountDir).isDir());
-        QVERIFY(QFileInfo::exists(itemsDb));
+        QVERIFY(QFileInfo::exists(sentinel));
 
         // a folder id that climbs out of the account's directory names no stub
         FolderDefinition climbing(QByteArrayLiteral(".."), account->davUrl(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Up"));
@@ -331,7 +355,7 @@ private Q_SLOTS:
         QTRY_VERIFY(folder->isReady());
         folderMan->removeFolderFromGui(folder);
         QVERIFY(QFileInfo(accountDir).isDir());
-        QVERIFY(QFileInfo::exists(itemsDb));
+        QVERIFY(QFileInfo::exists(sentinel));
     }
 
     void testSymlinkedStubIsNotFollowed()
