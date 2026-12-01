@@ -24,3 +24,13 @@ set_target_properties(owncloud-fpprobe PROPERTIES
 if(TARGET mac_sign_dev)
     add_dependencies(mac_sign_dev owncloud-fpprobe)
 endif()
+
+# unit test of the probe's backend: BackendService methods only, no host, no domain
+ecm_add_test(teststaticbackend.cpp probe/staticbackend.cpp probe/staticbackend.h
+    TEST_NAME "StaticBackendTest"
+    LINK_LIBRARIES Qt::Test
+)
+apply_common_target_settings(StaticBackendTest)
+target_include_directories(StaticBackendTest PRIVATE probe)
+target_compile_definitions(StaticBackendTest PRIVATE SOURCEDIR="${PROJECT_SOURCE_DIR}" QT_FORCE_ASSERTS)
+target_link_libraries(StaticBackendTest vfs_plugin_mac_static SQLite::SQLite3 Qt::Core)
