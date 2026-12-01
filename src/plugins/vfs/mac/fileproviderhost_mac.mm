@@ -160,7 +160,7 @@ struct MacFileProviderHost::Private
     NSXPCConnection *connection = nil;
     /// The extension answered the ping on connection: backendConnected() was emitted.
     bool established = false;
-    /// An attempt is in flight: obtaining a connection, or waiting for its ping reply.
+    /// An attempt is in flight: obtaining a connection, or waiting for its ping reply; ended by success, failure or the attempt's watchdog.
     bool dialing = false;
     /// Attempts of the current trigger so far; 0: no trigger active.
     int attempt = 0;
@@ -288,11 +288,6 @@ struct MacFileProviderHost::Private
                 Q_EMIT host->backendConnected();
             });
         }];
-        QTimer::singleShot(seam().pingTimeout, q, [q, generation] {
-            if (q->d->generation == generation && !q->d->established) {
-                q->connectionLost(generation, "without a ping reply");
-            }
-        });
     }
 };
 
@@ -302,6 +297,8 @@ MacFileProviderHost::MacFileProviderHost(const QString &domainId, QObject *paren
 {
     d->domainId = domainId;
     d->retryTimer.setSingleShot(true);
+    // a coarse timer may fire up to 5 % early
+    d->retryTimer.setTimerType(Qt::PreciseTimer);
     connect(&d->retryTimer, &QTimer::timeout, this, &MacFileProviderHost::attemptDial);
 }
 
@@ -610,6 +607,15 @@ void MacFileProviderHost::attemptDial()
     d->dialing = true;
     const quint64 generation = ++d->generation;
     QPointer<MacFileProviderHost> host(this);
+
+    // One watchdog per attempt, covering obtaining the connection and its ping reply: a system
+    // completion that never fires must not keep the attempt in flight (and coalesce every later trigger).
+    // A late completion of this attempt is then ignored by the generation check, and its connection invalidated.
+    QTimer::singleShot(seam().attemptTimeout, Qt::PreciseTimer, this, [this, generation] {
+        if (d->generation == generation && !d->established) {
+            attemptFailed(generation, QStringLiteral("timed out"));
+        }
+    });
 
     MacFileProviderHostSeam::ConnectionDone done = [host, generation](NSXPCConnection *connection, NSError *error, const char *route) {
         onMainThread([host, generation, connection, error, route] {

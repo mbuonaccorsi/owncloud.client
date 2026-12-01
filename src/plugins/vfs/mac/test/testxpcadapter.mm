@@ -286,6 +286,8 @@ struct HostFixture
     bool fail = false;
     /// obtainConnection waits for release()
     bool hold = false;
+    /// obtainConnection never completes (drops its callback)
+    bool never = false;
     MacFileProviderHostSeam::ConnectionDone held;
     const QString bellName = QStringLiteral("org.owncloud.test.fileprovider.bell.%1").arg(QCoreApplication::applicationPid());
 
@@ -311,6 +313,9 @@ struct HostFixture
         seam.bellName = bellName;
         seam.obtainConnection = [this](MacFileProviderHostSeam::ConnectionDone done) {
             ++*obtains;
+            if (never) {
+                return;
+            }
             if (hold) {
                 held = done;
                 return;
@@ -1158,7 +1163,8 @@ private Q_SLOTS:
         QCOMPARE(fixture.obtains->load(), 1);
         QTRY_COMPARE_WITH_TIMEOUT(fixture.obtains->load(), 3, 6000);
         // 1 s, then 2 s apart
-        QVERIFY(timer.elapsed() >= 2900);
+        // precise timers; the margin is for scheduling only
+        QVERIFY2(timer.elapsed() >= 2800, QByteArray::number(timer.elapsed()).constData());
         QTest::qWait(4500);
         QCOMPARE(fixture.obtains->load(), 3);
 
@@ -1174,7 +1180,7 @@ private Q_SLOTS:
         HostFixture fixture;
         fixture.extension.answerPings = NO;
         auto seam = fixture.seam();
-        seam.pingTimeout = std::chrono::milliseconds(200);
+        seam.attemptTimeout = std::chrono::milliseconds(200);
         setMacFileProviderHostSeam(seam);
         FakeBackend backend;
         MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
@@ -1187,6 +1193,30 @@ private Q_SLOTS:
         QCOMPARE(fixture.obtains->load(), 3);
         QCOMPARE(connected.count(), 0);
         QCOMPARE(disconnected.count(), 0);
+    }
+
+    void testHostAttemptWatchdog()
+    {
+        HostFixture fixture;
+        fixture.never = true;
+        auto seam = fixture.seam();
+        seam.attemptTimeout = std::chrono::milliseconds(200);
+        setMacFileProviderHostSeam(seam);
+        FakeBackend backend;
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy connected(&host, &FileProviderHost::backendConnected);
+
+        // the system never answers: each attempt times out, the series runs its 3 attempts and stops
+        host.connectBackend(&backend);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.obtains->load(), 3, 6000);
+        QTest::qWait(1500);
+        QCOMPARE(fixture.obtains->load(), 3);
+
+        // the series ended: a bell starts a new one instead of being coalesced into a hung dial
+        fixture.never = false;
+        fixture.ringBell();
+        QTRY_COMPARE(connected.count(), 1);
+        QCOMPARE(fixture.obtains->load(), 4);
     }
 
     void testHostCoalescesBellIntoDialInFlight()

@@ -21,7 +21,8 @@ namespace OCC::FileProvider {
  * The peer is pinned to OC_FP_TEAM_ID and the extension's bundle id (not
  * pinned, with a warning, when the team is empty: ad hoc builds). The first
  * message is a ping, which establishes the connection; backendConnected() is
- * emitted on its reply, and no reply within 10 s fails the attempt.
+ * emitted on its reply. An attempt that hasn't got its ping reply within 10 s
+ * of starting (obtaining the connection included) fails.
  *
  * Dialling follows FileProviderHost::connectBackend(): triggers are
  * connectBackend(), the bell (the Darwin notification OCFPBellName(OC_FP_APP_GROUP))
@@ -63,7 +64,7 @@ private:
     void attemptDial();
     /// The attempt of generation failed: drop its connection, retry after the backoff or stop.
     void attemptFailed(quint64 generation, const QString &why);
-    /// The connection of generation was interrupted, invalidated or got no ping reply.
+    /// The connection of generation was interrupted, invalidated or refused the ping.
     void connectionLost(quint64 generation, const char *how);
     /// Invalidates the connection, cancels the attempt in flight; emits backendDisconnected() last if it was established.
     void dropConnection();
@@ -89,7 +90,8 @@ struct MacFileProviderHostSeam
     std::function<void(ConnectionDone done)> obtainConnection;
     /// Replaces OCFPBellName(OC_FP_APP_GROUP); empty: that.
     QString bellName;
-    std::chrono::milliseconds pingTimeout = std::chrono::seconds(10);
+    /// The watchdog of one attempt: obtaining the connection plus its ping reply.
+    std::chrono::milliseconds attemptTimeout = std::chrono::seconds(10);
 };
 
 /// Main thread only; applies to dials and bell registrations made afterwards. Pass {} to restore the defaults.
