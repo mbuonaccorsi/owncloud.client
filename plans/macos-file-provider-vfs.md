@@ -2,6 +2,8 @@
 
 Status: plan only; no code has been changed. Repo paths are relative to the repository root (master at `a0eb60333`, 2026-12-01).
 
+**Current target: a private local build.** The first goal is a build that runs on the developer's own Mac. It has its own app ID so it can sit beside an installed official ownCloud client, it is signed with the developer's own paid Apple Developer team, and it is tested against a local oCIS server. Section 11 describes that setup. Upstream release questions (which ownCloud team ID signs releases, notarisation, the Craft pipeline) are deferred until the work is proposed upstream, if it ever is.
+
 How to read the evidence in this document:
 
 - **[repo]** means I read the cited lines myself in this session.
@@ -227,9 +229,9 @@ The socket-API pin menu stays off (`socketApiPinStateActionsShown()` returns fal
 | Entitlements, extension | `com.apple.security.app-sandbox`, `com.apple.security.application-groups` = the group. No `network.client`: the extension makes no network calls. Nextcloud's has it because theirs does [nc]. |
 | Entitlements, main app | New file. `com.apple.security.application-groups` = the group. The app stays unsandboxed. It has no entitlements file today [recon]. |
 | `Info.plist`, extension | `NSExtensionPointIdentifier = com.apple.fileprovider-nonui`, `NSExtensionPrincipalClass`, `NSExtensionFileProviderDocumentGroup` = the group, `NSExtensionFileProviderSupportsEnumeration = true` (all four as in Nextcloud's [nc]); actions and decorations in Phase 4. |
-| Team id | One team must sign both app and extension, and the prefix must equal it. The repo names two: `4AP2STM4H5` (`.craft.ini:59`) [repo] and `9B5WD74GWJ` (Xcode project and a code comment) [recon]. **Someone with release access must say which is live.** |
+| Team id | One team must sign both app and extension, and the prefix must equal it. The repo names two: `4AP2STM4H5` (`.craft.ini:59`) [repo] and `9B5WD74GWJ` (Xcode project and a code comment) [recon]. **Someone with release access must say which is live.** For the current local build the developer's own team is used (section 11.2); this question only matters for an upstream release. |
 | Release signing and notarisation | Outside this repo, in the `owncloud/craft` blueprint. Needed there: sign the new `.appex` with its entitlements, then the app with its new entitlements and hardened runtime, inside-out and without `--deep` on the outer bundle, then notarise. The Finder Sync `.appex` already needs entitlement-preserving signing, so a mechanism must exist; extend it. |
-| Local and CI signing | A CMake target `mac_sign_dev` that signs extension then app with the in-repo entitlements and `OC_CODESIGN_IDENTITY` (default `-`, ad hoc). Whether an ad-hoc signed extension can register a domain is the first question of Phase 0. |
+| Local and CI signing | A CMake target `mac_sign_dev` that signs extension then app with the in-repo entitlements and `OC_CODESIGN_IDENTITY` (default `-`, ad hoc). Whether an ad-hoc signed extension can register a domain is the first question of Phase 0. The current local build signs with the developer's own Apple Development identity instead (section 11.2). |
 | New dependencies | None. No Realm, no GRDB, no Swift packages. Linked system frameworks: FileProvider, Foundation, UniformTypeIdentifiers. |
 
 ---
@@ -489,7 +491,8 @@ Sizes are relative: S = 1, M = 3, L = 5, XL = 8. Total about 30 units, of which 
 
 Build, outside the plugin structure if quicker, the smallest thing that answers the open platform questions:
 
-- New Xcode project with an empty replicated extension; CMake target; `.appex` in the bundle; `mac_sign_dev`.
+- Set up the local dev identity and signing from section 11 first (`branding/OEM.cmake`, `SOCKETAPI_TEAM_IDENTIFIER_PREFIX`, an Apple Development certificate), so every Phase 0 result is from a build that can sit beside an installed ownCloud client.
+- New Xcode project with an empty replicated extension; CMake target; `.appex` in the bundle; `mac_sign_dev` with `OC_CODESIGN_IDENTITY` and `DEVELOPMENT_TEAM` passed through.
 - A debug-only code path in the app that adds one domain with a hard-coded root listing of two items, dials the service, and completes a `hello` round trip in both directions.
 - Questions to answer and write down: Can an ad-hoc signed build register a domain, or is an Apple Development identity required, and does a free personal team suffice? Does the unsandboxed app need the group entitlement? Does the service lookup work immediately after `add`? Does the bell (Darwin notification from the sandbox) arrive? Does `NSFileHandle` passing work in both directions, and can the app write to a handle opened in the extension's temp directory? Does `setCodeSigningRequirement` work with Developer ID? What does Finder show after `disconnect`? Can a GitHub macOS runner do any of this?
 
@@ -586,13 +589,13 @@ Extract the TUS sequence from `PropagateUploadFileTUS` (`src/libsync/propagateup
 |---|---|---|---|---|
 | 1 | Is "works only while the app is running" acceptable for the first release? | Product / maintainers | Before Phase 1 | Yes |
 | 2 | One domain per account (Spaces as folders) or one per Space? | Product / maintainers | Before Phase 1 | Per account |
-| 3 | Which Apple team id signs releases, `4AP2STM4H5` or `9B5WD74GWJ`? Can the Craft blueprint sign two entitlement sets and who changes it? | Release engineering | Phase 0 for the id, Phase 6 for the pipeline | - |
+| 3 | Which Apple team id signs releases, `4AP2STM4H5` or `9B5WD74GWJ`? Can the Craft blueprint sign two entitlement sets and who changes it? | Release engineering | Only if proposed upstream (Phase 6) | Local build: the developer's own team (section 11.2) |
 | 4 | Is Swift acceptable upstream, in a new Xcode project? | Upstream maintainers | Before Phase 0 code is proposed upstream | Swift; Objective-C is a drop-in fallback |
 | 5 | App Group id = `${SOCKETAPI_TEAM_IDENTIFIER_PREFIX}${APPLICATION_REV_DOMAIN}`, shared with Finder Sync? Rename the CMake variable to something neutral? | Maintainers | Phase 0 | Reuse the id; leave the variable name |
 | 6 | Domain display name (it becomes the CloudStorage directory name and is awkward to change later): server host, user@host, or the theme's app name only? | Product | Phase 2 | `<user display name> – <host>` |
 | 7 | Default for new macOS accounts: virtual files preselected or opt-in? | Product | Phase 6 | Opt-in for the first release |
 | 8 | What happens to the Finder Sync extension? It stays for classic folders; it is not used inside the domain | Maintainers | Phase 4 | Keep it unchanged |
-| 9 | Should local development require an Apple developer account if ad-hoc signing does not work? | Maintainers | After Phase 0 | Accept it; keep the option OFF by default in plain developer builds |
+| 9 | Should local development require an Apple developer account if ad-hoc signing does not work? | Maintainers | After Phase 0 | Accept it; keep the option OFF by default in plain developer builds. Answered for the current developer: a paid account is available |
 
 ---
 
@@ -635,7 +638,111 @@ Extract the TUS sequence from `PropagateUploadFileTUS` (`src/libsync/propagateup
 
 ---
 
-## 11. Sources
+## 11. Local development build with its own app ID
+
+Goal for now: a private build to test on this Mac, against a local oCIS server, signed with the developer's own paid Apple Developer team. It must not collide with an official ownCloud client installed on the same machine. Release signing for upstream (decision 3, Phase 6) is deferred.
+
+### 11.1 Give the build its own identity: a gitignored `branding/` theme
+
+This mechanism exists today [repo]:
+
+- If `branding/` exists at the repository root, `THEME.cmake:16-17` uses it as `OEM_THEME_DIR`. If it contains an `OEM.cmake`, `THEME.cmake:23-24` includes that instead of `OWNCLOUD.cmake`.
+- `/branding/` is in `.gitignore:1`, so the dev identity is never committed.
+- The identity variables are plain `set()` calls in `OWNCLOUD.cmake:1-13`, not cache variables, so passing `-D` on the command line does not override them. The theme directory is the supported way to change them.
+
+The identity variables and what each one controls [repo]:
+
+| Variable | Stock value | Dev value (example) | What it controls |
+|---|---|---|---|
+| `APPLICATION_REV_DOMAIN` | `com.owncloud.desktopclient` | `com.example.owncloud-dev`; use a reverse domain you control | App `CFBundleIdentifier` (`src/gui/MacOSXBundleInfo.plist:13-14`); `Theme::orgDomainName()` (`src/libsync/theme.cpp:53-55`), which names the Finder Sync Mach service (`src/gui/guiutility_mac.mm:53-59`) and the LaunchAgent plist (`src/common/utility_mac.mm:113`). In this plan it also derives the extension bundle ids and the App Group id (section 2.8) |
+| `APPLICATION_SHORTNAME` | `ownCloud` | `ownCloudDev` | `Theme::appName()` (`theme.cpp:48-50`): the QApplication name (`src/gui/main.cpp:371`), and through it the settings directory (`src/libsync/configfile.cpp:214`); the keychain service and key prefix (`src/libsync/creds/credentialmanager.cpp:26, 77`); the VFS `providerName` (`src/gui/folder.cpp:462`); and the branded icon root (`src/resources/iconresources.cpp:39`) |
+| `APPLICATION_NAME` | `ownCloud` | `ownCloud Dev` | The name shown in the UI (`theme.cpp:43-45`) |
+| `APPLICATION_EXECUTABLE` | `owncloud` | `owncloud-dev` | The binary and `.app` bundle name (`src/gui/CMakeLists.txt:145`) |
+
+`branding/OEM.cmake`:
+
+```cmake
+# Local development identity. Not committed: /branding/ is in .gitignore.
+include("${CMAKE_SOURCE_DIR}/OWNCLOUD.cmake")   # start from the stock values
+
+set(APPLICATION_NAME       "ownCloud Dev")
+set(APPLICATION_SHORTNAME  "ownCloudDev")
+set(APPLICATION_EXECUTABLE "owncloud-dev")
+set(APPLICATION_REV_DOMAIN "com.example.owncloud-dev")
+# APPLICATION_ICON_NAME stays "owncloud" (inherited), so the stock icons are found.
+```
+
+`branding/theme` is a symlink to the stock theme:
+
+```sh
+mkdir -p branding && ln -s ../src/resources/theme branding/theme
+```
+
+The symlink is needed because a non-default theme directory changes how icons are packaged:
+
+- The build generates the icon resource file from `${OEM_THEME_DIR}/theme`, with aliases under the new short name (`cmake/modules/OCBundleResources.cmake:34, 89`).
+- The app looks icons up under `:/client/<SHORTNAME>/theme` (`src/resources/iconresources.cpp:39`, `src/resources/resources.cpp:64`).
+
+[unverified: that the stock theme folder has every icon the generated theme requires. Check this on the first configure. If CMake stops with `Icon … not found`, copy the folder instead of linking it and add the missing file.]
+
+Keep the auto-updater off. `WITH_AUTO_UPDATER` already defaults to `OFF` (`CMakeLists.txt:95`), so a dev build never offers to replace itself with an official release.
+
+### 11.2 Signing with your own Apple Developer team
+
+- **Identity:** an "Apple Development: <name> (<TEAMID>)" certificate from the paid account, created in Xcode under Settings → Accounts → Manage Certificates. Running on your own Mac does not need a Developer ID certificate or notarisation.
+- **Team prefix:** pass `-DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=<TEAMID>.`, including the trailing dot (`CMakeLists.txt:136-138`). This variable exists today and already sets the Finder Sync App Group and Mach name. In this plan it also gives the File Provider App Group: `<TEAMID>.com.example.owncloud-dev` (section 2.8).
+- **Code-signing identity:** pass `-DOC_CODESIGN_IDENTITY="Apple Development: <name> (<TEAMID>)"` for the `mac_sign_dev` target, which Phase 0 adds.
+- **Development team for both Xcode projects:** pass `DEVELOPMENT_TEAM=<TEAMID>` to both `xcodebuild` calls. The Finder Sync project hard-codes `DevelopmentTeam = 9B5WD74GWJ` (`project.pbxproj:192, 196`) [recon], so override it on the command line rather than editing the project.
+- **Provisioning profiles, only if Phase 0 shows they are needed:** team-prefixed App Group ids on macOS need no registration on the developer site (section 2.8). If File Provider or the App Group needs a profile anyway:
+  1. Register both bundle ids (`com.example.owncloud-dev` and `com.example.owncloud-dev.FileProviderExt`) in the developer account.
+  2. Create macOS Development profiles for them.
+  3. Embed each as `Contents/embedded.provisionprofile` in its bundle before signing.
+- **Signing order:** inside-out, without `--deep` on the outer bundle: the `.appex` bundles first, then the loose plugins and frameworks, then the app.
+- **Ad-hoc signing stays the default** (`OC_CODESIGN_IDENTITY` = `-`) for anyone without a team. This setup does not depend on whether ad-hoc signing works; Phase 0 still records the answer.
+
+### 11.3 Configure, build, install
+
+Get dependencies through the repo's existing Conan setup (`conanfile.py`, as in `.github/workflows/conan-build.yml`), then add the options above. `BUILD_FILE_PROVIDER` and `mac_sign_dev` do not exist yet; Phase 0 adds them. An illustrative configure:
+
+```sh
+cmake -S . -B build-dev -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=<TEAMID>. \
+  -DBUILD_FILE_PROVIDER=ON \
+  -DOC_CODESIGN_IDENTITY="Apple Development: <name> (<TEAMID>)"
+cmake --build build-dev
+cmake --build build-dev --target mac_sign_dev
+# copy the signed owncloud-dev.app with ditto (keeps the signature) into /Applications
+```
+
+Run it from `/Applications`:
+
+- File Provider refuses an app that macOS has moved to a quarantined location (`providerTranslocated`, section 5).
+- Autostart is only set up for apps under `/Applications/` (`src/gui/application.cpp:162`).
+
+### 11.4 What stays separate from an installed ownCloud client
+
+- **A different bundle id gives separate File Provider state:** separate File Provider domains and `~/Library/CloudStorage/…` folders, a separate Finder Sync extension registration and a separate LaunchAgent.
+- **A different short name gives separate settings and keychain entries.** Accounts set up in the official client are not visible to the dev build, and vice versa. [unverified: the exact macOS settings path. Phase 0 records where the dev build writes its config.]
+- **Both clients can run at the same time.** Do not point a classic sync folder of each at the same local directory.
+
+### 11.5 Testing against the local oCIS server
+
+- **Sign-in:** add the account through the normal wizard with the local server URL. Sign-in uses oCIS's built-in identity provider and the client's localhost redirect listener (`src/gui/creds/oauth.cpp:88-121`) [recon].
+- **Self-signed certificate:** the app's existing approve-certificate flow handles it (`src/gui/accountmanager.cpp:184-187`) [recon]. The extension never connects to the server, so it needs no trust settings and no network entitlement (section 5).
+- **Change detection:** remote changes come from the 30 s Space poll. A change made in the oCIS web UI should appear in Finder within one poll interval plus the scan.
+- **Test data:** a personal space and at least one project space, so the per-account domain shows Spaces as top-level folders (2.5); a folder with several thousand entries, for the enumeration paging and GUI-thread load check in Phase 2 (risk 4); and file names with Unicode normalisation and case differences (risk 12).
+
+### 11.6 Effect on the rest of the plan
+
+- **Decision 3 (team id):** for this build it is the developer's own team. It stays open only for an upstream release.
+- **Decision 9 (developer account):** answered for this developer: a paid account is available.
+- **Phase 0:** runs with this identity and signing setup. Whether ad-hoc signed builds can register a domain is still recorded for other contributors, but it no longer blocks.
+- **Phase 6:** release signing, notarisation and the `owncloud/craft` changes are out of scope until the work is proposed upstream. Mode switching, branding and docs stay in.
+
+---
+
+## 12. Sources
 
 Apple (read in this session, through the documentation JSON endpoints):
 
