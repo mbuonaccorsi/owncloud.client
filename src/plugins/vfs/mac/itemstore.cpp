@@ -76,17 +76,6 @@ const QByteArray createSchemaSql[] = {
     "SELECT id FROM items WHERE id = ?1" CONDITION " UNION "                                        \
     "SELECT items.id FROM items JOIN subtree ON items.parent_id = subtree.id" CONDITION ") "
 
-/// Prepares sql. Unlike SqlQuery::prepare() without allow_failure, a failure is returned, not fatal.
-bool prepare(SqlQuery &query, const QByteArray &sql)
-{
-    // 0 is SQLITE_OK; sqlite3.h is not on the plugin's include path
-    if (query.prepare(sql, /*allow_failure=*/true) != 0) {
-        qCWarning(lcItemStore) << "Could not prepare" << sql << query.error();
-        return false;
-    }
-    return true;
-}
-
 StoredItem readItem(const SqlQuery &query)
 {
     StoredItem item;
@@ -120,37 +109,6 @@ SpaceRow readSpace(const SqlQuery &query)
     row.folderName = query.stringValue(3);
     row.lastRootEtag = query.stringValue(4);
     return row;
-}
-
-/// Appends every row of an executed SELECT of ITEM_COLUMNS to out; false on a database error.
-bool readItems(SqlQuery &query, QList<StoredItem> *out)
-{
-    while (true) {
-        const auto next = query.next();
-        if (!next.ok) {
-            return false;
-        }
-        if (!next.hasData) {
-            return true;
-        }
-        out->append(readItem(query));
-    }
-}
-
-/// Collects the first column of every row; nullopt on a database error.
-std::optional<QStringList> readStrings(SqlQuery &query)
-{
-    QStringList out;
-    while (true) {
-        const auto next = query.next();
-        if (!next.ok) {
-            return {};
-        }
-        if (!next.hasData) {
-            return out;
-        }
-        out.append(query.stringValue(0));
-    }
 }
 
 /// All server columns are equal: there is nothing to write.
@@ -210,7 +168,7 @@ public:
         }
         if (_store._inTransaction) {
             if (_store._transactionFailed) {
-                qCWarning(lcItemStore) << "Refusing a write: an earlier write of this transaction failed";
+                qCWarning(lcItemStore) << "Refusing a write: an earlier statement of this transaction failed";
                 return;
             }
             _ok = _joined = true;
@@ -277,7 +235,7 @@ bool ItemStore::Transaction::commit()
     }
     _active = false;
     if (_store._transactionFailed) {
-        qCWarning(lcItemStore) << "A write of this transaction failed, rolling back";
+        qCWarning(lcItemStore) << "A statement of this transaction failed, rolling back";
         _store.rollbackTransaction();
         return false;
     }
@@ -312,7 +270,7 @@ Result<void, QString> ItemStore::open(const QString &path)
             close();
             return error;
         }
-        const auto next = query.next();
+        const auto next = step(query);
         if (!next.ok) {
             const QString error = QStringLiteral("Could not read %1: %2").arg(path, query.error());
             close();
@@ -469,12 +427,85 @@ void ItemStore::rollbackTransaction()
     // SqlDatabase has no rollback. Fails harmlessly when SQLite already rolled back after an error.
     {
         SqlQuery query(_db);
-        if (!prepare(query, QByteArrayLiteral("ROLLBACK")) || !query.exec()) {
+        if (!prepare(query, QByteArrayLiteral("ROLLBACK")) || !run(query)) {
             qCWarning(lcItemStore) << "Could not roll back:" << query.error();
         }
     }
     // the sequence numbers taken in the transaction are given back
     reloadSeq();
+}
+
+bool ItemStore::prepare(SqlQuery &query, const QByteArray &sql)
+{
+    // 0 is SQLITE_OK; sqlite3.h is not on the plugin's include path.
+    // Unlike SqlQuery::prepare() without allow_failure, a failure is returned, not fatal.
+    if (query.prepare(sql, /*allow_failure=*/true) != 0) {
+        qCWarning(lcItemStore) << "Could not prepare" << sql << query.error();
+        statementFailed();
+        return false;
+    }
+    return true;
+}
+
+SqlQuery::NextResult ItemStore::step(SqlQuery &query)
+{
+    const auto next = query.next();
+    if (!next.ok) {
+        statementFailed();
+    }
+    return next;
+}
+
+bool ItemStore::run(SqlQuery &query)
+{
+    if (!query.exec()) {
+        statementFailed();
+        return false;
+    }
+    return true;
+}
+
+void ItemStore::statementFailed()
+{
+    /*
+     * SQLite may have rolled the whole transaction back (I/O, NOMEM, FULL): later
+     * statements would run in autocommit. Whether it did can't be asked without
+     * sqlite3.h (sqlite3_get_autocommit), so any failed statement, read or write,
+     * fails the caller's Transaction.
+     */
+    if (_inTransaction && !_transactionFailed) {
+        qCWarning(lcItemStore) << "A statement failed: the transaction fails";
+        _transactionFailed = true;
+    }
+}
+
+bool ItemStore::readItems(SqlQuery &query, QList<StoredItem> *out)
+{
+    while (true) {
+        const auto next = step(query);
+        if (!next.ok) {
+            return false;
+        }
+        if (!next.hasData) {
+            return true;
+        }
+        out->append(readItem(query));
+    }
+}
+
+std::optional<QStringList> ItemStore::readStrings(SqlQuery &query)
+{
+    QStringList out;
+    while (true) {
+        const auto next = step(query);
+        if (!next.ok) {
+            return {};
+        }
+        if (!next.hasData) {
+            return out;
+        }
+        out.append(query.stringValue(0));
+    }
 }
 
 bool ItemStore::setPragmas()
@@ -483,7 +514,7 @@ bool ItemStore::setPragmas()
     if (!prepare(journalMode, QByteArrayLiteral("PRAGMA journal_mode=WAL"))) {
         return false;
     }
-    const auto next = journalMode.next();
+    const auto next = step(journalMode);
     if (!next.ok) {
         return false;
     }
@@ -492,7 +523,7 @@ bool ItemStore::setPragmas()
     }
 
     SqlQuery synchronous(_db);
-    return prepare(synchronous, QByteArrayLiteral("PRAGMA synchronous=NORMAL")) && synchronous.next().ok;
+    return prepare(synchronous, QByteArrayLiteral("PRAGMA synchronous=NORMAL")) && step(synchronous).ok;
 }
 
 bool ItemStore::createSchema()
@@ -503,7 +534,7 @@ bool ItemStore::createSchema()
     }
     for (const auto &sql : createSchemaSql) {
         SqlQuery query(_db);
-        if (!prepare(query, sql) || !query.exec()) {
+        if (!prepare(query, sql) || !run(query)) {
             qCWarning(lcItemStore) << "Could not create the schema:" << query.error();
             return false;
         }
@@ -515,7 +546,7 @@ bool ItemStore::createSchema()
     }
     insert.bindValue(1, uuid);
     insert.bindValue(2, SchemaVersion);
-    if (!insert.exec() || !transaction.commit()) {
+    if (!run(insert) || !transaction.commit()) {
         return false;
     }
     _storeUuid = uuid;
@@ -531,7 +562,7 @@ ItemStore::MetaState ItemStore::loadMeta(qint64 *schemaVersion)
         // 1 is SQLITE_ERROR: the table doesn't have these columns. Anything else (busy, I/O) is no verdict on the file.
         return query.errorId() == 1 ? MetaState::Unreadable : MetaState::Error;
     }
-    const auto next = query.next();
+    const auto next = step(query);
     if (!next.ok) {
         return MetaState::Error;
     }
@@ -556,7 +587,7 @@ qint64 ItemStore::takeSeq()
     if (!prepare(select, QByteArrayLiteral("SELECT next_seq FROM meta"))) {
         return -1;
     }
-    const auto next = select.next();
+    const auto next = step(select);
     if (!next.ok || !next.hasData) {
         return -1;
     }
@@ -567,7 +598,7 @@ qint64 ItemStore::takeSeq()
         return -1;
     }
     update.bindValue(1, seq + 1);
-    if (!update.exec()) {
+    if (!run(update)) {
         return -1;
     }
     _lastSeq = seq;
@@ -584,7 +615,7 @@ void ItemStore::reloadSeq()
     if (!prepare(query, QByteArrayLiteral("SELECT next_seq - 1 FROM meta"))) {
         return;
     }
-    const auto next = query.next();
+    const auto next = step(query);
     if (next.ok && next.hasData) {
         _lastSeq = static_cast<qint64>(query.int64Value(0));
     }
@@ -601,7 +632,7 @@ bool ItemStore::loadItem(const QString &id, bool includeDeleted, std::optional<S
         return false;
     }
     query.bindValue(1, id);
-    const auto next = query.next();
+    const auto next = step(query);
     if (!next.ok) {
         return false;
     }
@@ -629,7 +660,7 @@ int ItemStore::tombstoneIds(const QStringList &ids)
         }
         query.bindValue(1, seq);
         query.bindValue(2, id);
-        if (!query.exec()) {
+        if (!run(query)) {
             return -1;
         }
         count += query.numRowsAffected();
@@ -691,7 +722,7 @@ std::optional<StoredItem> ItemStore::childByName(const QString &parentId, const 
     }
     query.bindValue(1, parentId);
     query.bindValue(2, name);
-    const auto next = query.next();
+    const auto next = step(query);
     if (!next.ok || !next.hasData) {
         return {};
     }
@@ -781,7 +812,7 @@ qint64 ItemStore::upsert(const StoredItem &item)
     if (wireVisible) {
         query.bindValue(12, seq);
     }
-    if (!query.exec() || !transaction.commit()) {
+    if (!run(query) || !transaction.commit()) {
         return -1;
     }
     return seq;
@@ -810,7 +841,7 @@ qint64 ItemStore::tombstone(const QString &id)
     }
     query.bindValue(1, seq);
     query.bindValue(2, id);
-    if (!query.exec() || !transaction.commit()) {
+    if (!run(query) || !transaction.commit()) {
         return -1;
     }
     return seq;
@@ -846,7 +877,7 @@ bool ItemStore::setChildrenEtag(const QString &id, const QString &etag)
     }
     query.bindValue(1, etag);
     query.bindValue(2, id);
-    if (!query.exec()) {
+    if (!run(query)) {
         return false;
     }
     const bool found = query.numRowsAffected() > 0;
@@ -860,7 +891,7 @@ bool ItemStore::setMaterialized(const QSet<QString> &ids)
         return false;
     }
     SqlQuery clear(_db);
-    if (!prepare(clear, QByteArrayLiteral("UPDATE items SET materialized = 0 WHERE materialized != 0")) || !clear.exec()) {
+    if (!prepare(clear, QByteArrayLiteral("UPDATE items SET materialized = 0 WHERE materialized != 0")) || !run(clear)) {
         return false;
     }
     SqlQuery set(_db);
@@ -871,7 +902,7 @@ bool ItemStore::setMaterialized(const QSet<QString> &ids)
         // ids the store doesn't know are ignored
         set.reset_and_clear_bindings();
         set.bindValue(1, id);
-        if (!set.exec()) {
+        if (!run(set)) {
             return false;
         }
     }
@@ -902,7 +933,7 @@ qint64 ItemStore::setPin(const QString &id, PinState pin)
     query.bindValue(1, pin);
     query.bindValue(2, seq);
     query.bindValue(3, id);
-    if (!query.exec() || !transaction.commit()) {
+    if (!run(query) || !transaction.commit()) {
         return -1;
     }
     return seq;
@@ -935,7 +966,7 @@ ChangeBatch ItemStore::changesSince(const QByteArray &anchor, int limit)
     if (!prepare(meta, QByteArrayLiteral("SELECT next_seq - 1, pruned_seq FROM meta"))) {
         return batch;
     }
-    const auto metaNext = meta.next();
+    const auto metaNext = step(meta);
     if (!metaNext.ok || !metaNext.hasData) {
         return batch;
     }
@@ -1061,7 +1092,7 @@ Vfs::AvailabilityResult ItemStore::subtreeAvailability(const QString &id)
     }
     pins.bindValue(1, id);
     while (true) {
-        const auto next = pins.next();
+        const auto next = step(pins);
         if (!next.ok) {
             return Vfs::AvailabilityError::DbError;
         }
@@ -1083,7 +1114,7 @@ Vfs::AvailabilityResult ItemStore::subtreeAvailability(const QString &id)
         return Vfs::AvailabilityError::DbError;
     }
     hydration.bindValue(1, id);
-    const auto next = hydration.next();
+    const auto next = step(hydration);
     if (!next.ok || !next.hasData) {
         return Vfs::AvailabilityError::DbError;
     }
@@ -1129,7 +1160,7 @@ bool ItemStore::upsertSpace(const SpaceRow &row)
     query.bindValue(3, QString::fromUtf8(row.davUrl.toEncoded()));
     query.bindValue(4, row.folderName);
     query.bindValue(5, row.lastRootEtag);
-    return query.exec() && transaction.commit();
+    return run(query) && transaction.commit();
 }
 
 /*
@@ -1156,7 +1187,7 @@ bool ItemStore::removeSpace(const QString &spaceId)
         return false;
     }
     remove.bindValue(1, spaceId);
-    return remove.exec() && transaction.commit();
+    return run(remove) && transaction.commit();
 }
 
 std::optional<SpaceRow> ItemStore::space(const QString &spaceId)
@@ -1169,7 +1200,7 @@ std::optional<SpaceRow> ItemStore::space(const QString &spaceId)
         return {};
     }
     query.bindValue(1, spaceId);
-    const auto next = query.next();
+    const auto next = step(query);
     if (!next.ok || !next.hasData) {
         return {};
     }
@@ -1187,7 +1218,7 @@ QList<SpaceRow> ItemStore::spaces()
         return out;
     }
     while (true) {
-        const auto next = query.next();
+        const auto next = step(query);
         if (!next.ok) {
             return {};
         }
@@ -1209,7 +1240,7 @@ int ItemStore::pruneTombstones(qint64 belowSeq)
         return -1;
     }
     select.bindValue(1, belowSeq);
-    const auto next = select.next();
+    const auto next = step(select);
     if (!next.ok || !next.hasData) {
         return -1;
     }
@@ -1225,11 +1256,11 @@ int ItemStore::pruneTombstones(qint64 belowSeq)
     }
     remove.bindValue(1, belowSeq);
     SqlQuery horizon(_db);
-    if (!remove.exec() || !prepare(horizon, QByteArrayLiteral("UPDATE meta SET pruned_seq = MAX(pruned_seq, ?1)"))) {
+    if (!run(remove) || !prepare(horizon, QByteArrayLiteral("UPDATE meta SET pruned_seq = MAX(pruned_seq, ?1)"))) {
         return -1;
     }
     horizon.bindValue(1, maxSeq);
-    if (!horizon.exec() || !transaction.commit()) {
+    if (!run(horizon) || !transaction.commit()) {
         return -1;
     }
     return count;

@@ -114,6 +114,13 @@ class TestItemStore : public QObject
         return next.hasData ? static_cast<qint64>(query.int64Value(0)) : 0;
     }
 
+    /// Executes a statement on the store's own connection, inside its transaction if one is open.
+    bool execOnStore(const QByteArray &sql)
+    {
+        SqlQuery query(_store->_db);
+        return query.prepare(sql, /*allow_failure=*/true) == 0 && query.exec();
+    }
+
     /// Upserts the tree, failing the test on error.
     void addTree()
     {
@@ -241,6 +248,14 @@ private Q_SLOTS:
         QVERIFY(!_store->item(QStringLiteral("a")));
     }
 
+    /*
+     * Only the "cannot create the directory" failure is tested. The other "error,
+     * delete nothing" path, MetaState::Error (the meta read fails with busy or I/O),
+     * is not reachable from a test: open() reads the file three times before it
+     * (SqlDatabase's quick_check, then sqlite_master), so a lock or I/O error fails
+     * one of those first, and a busy database is retried for minutes (5 s busy
+     * timeout, up to 20 tries per statement in SqlQuery) before it fails at all.
+     */
     void testFailedOpenDeletesNothing()
     {
         addTree();
@@ -973,6 +988,37 @@ private Q_SLOTS:
         checkNothingPersisted();
 
         // the store works again
+        QCOMPARE(_store->upsert(makeItem(QStringLiteral("after"), QStringLiteral("root"), QStringLiteral("after.txt"))), seqBefore + 1);
+    }
+
+    // W1-C review round 2: a failed read fails the caller's Transaction too
+    void testFailedReadInTransactionFailsIt()
+    {
+        addTree();
+        const qint64 seqBefore = _store->currentSeq();
+        {
+            ItemStore::Transaction transaction(*_store);
+            QVERIFY(_store->upsert(makeItem(QStringLiteral("first"), QStringLiteral("root"), QStringLiteral("first.txt"))) > 0);
+
+            // the read fails (no such table) and answers like an unknown id
+            QVERIFY(execOnStore("ALTER TABLE items RENAME TO items_hidden"));
+            QVERIFY(!_store->item(QStringLiteral("a")));
+            QVERIFY(execOnStore("ALTER TABLE items_hidden RENAME TO items"));
+
+            // reads work again, writes are refused, and nothing commits
+            QVERIFY(_store->item(QStringLiteral("a")));
+            QCOMPARE(_store->upsert(makeItem(QStringLiteral("after"), QStringLiteral("root"), QStringLiteral("after.txt"))), -1);
+            QVERIFY(!transaction.commit());
+        }
+        QVERIFY(!_store->item(QStringLiteral("first"), /*includeDeleted=*/true));
+        QVERIFY(!_store->item(QStringLiteral("after"), /*includeDeleted=*/true));
+        QVERIFY(_store->item(QStringLiteral("a")));
+        QCOMPARE(_store->currentSeq(), seqBefore);
+
+        // outside a Transaction a failed read changes nothing for later writes
+        QVERIFY(execOnStore("ALTER TABLE spaces RENAME TO spaces_hidden"));
+        QVERIFY(!_store->space(spaceA));
+        QVERIFY(execOnStore("ALTER TABLE spaces_hidden RENAME TO spaces"));
         QCOMPARE(_store->upsert(makeItem(QStringLiteral("after"), QStringLiteral("root"), QStringLiteral("after.txt"))), seqBefore + 1);
     }
 

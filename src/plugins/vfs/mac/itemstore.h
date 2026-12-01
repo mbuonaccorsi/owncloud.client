@@ -120,8 +120,8 @@ class ItemStore
 public:
     /** RAII transaction: commit() or the destructor issues ROLLBACK.
      *
-     * Not nestable; one at a time per store. After a failed write inside it
-     * (SQLite may already have rolled back) every further write is refused
+     * Not nestable; one at a time per store. After a failed statement inside it,
+     * read or write (SQLite may already have rolled back), every further write is refused
      * (-1 / false) until the Transaction ends, and commit() rolls back and
      * returns false: nothing of the transaction persists.
      */
@@ -246,6 +246,16 @@ private:
     bool beginTransaction();
     bool commitTransaction();
     void rollbackTransaction();
+
+    /// Statement wrappers: a failure fails the current Transaction (statementFailed()).
+    bool prepare(SqlQuery &query, const QByteArray &sql);
+    SqlQuery::NextResult step(SqlQuery &query);
+    bool run(SqlQuery &query);
+    void statementFailed();
+    /// Appends every row of an executed SELECT of the item columns to out; false on a database error.
+    bool readItems(SqlQuery &query, QList<StoredItem> *out);
+    /// The first column of every row; nullopt on a database error.
+    std::optional<QStringList> readStrings(SqlQuery &query);
 
     Result<void, QString> openDatabase(const QString &path);
     Result<void, QString> recreate(const QString &path);
