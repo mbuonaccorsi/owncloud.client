@@ -3,7 +3,11 @@
 
 #include "transfermanager.h"
 
+#include "remotelisting.h"
+
 #include "common/checksums.h"
+#include "creds/abstractcredentials.h"
+#include "jobqueue.h"
 
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
@@ -142,13 +146,13 @@ private Q_SLOTS:
         auto accountState = createDummyAccountWithFileSupport(root);
         auto account = accountState->account();
 
+        Outcome outcome;
         TransferManager manager;
         QList<std::tuple<QString, qint64, qint64>> progress;
         connect(&manager, &TransferManager::progress, this, [&](const QString &id, qint64 done, qint64 total) { progress.append({id, done, total}); });
 
         const auto [fd, path] = newDestination();
         QVERIFY(fd >= 0);
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("dir/f.txt"), fd, {}, QStringLiteral("t1"), recorder(outcome, fd));
         QCOMPARE(outcome.calls, 0);
         QTRY_COMPARE(outcome.calls, 1);
@@ -175,11 +179,11 @@ private Q_SLOTS:
                 {{"ETag", "\"server-etag\""}, {"Content-Length", QByteArray::number(body.size())}, {"Last-Modified", "Tue, 14 Nov 2023 22:13:20 GMT"}});
         });
 
+        Outcome outcome;
         TransferManager manager;
         QList<std::tuple<QString, qint64, qint64>> progress;
         connect(&manager, &TransferManager::progress, this, [&](const QString &id, qint64 done, qint64 total) { progress.append({id, done, total}); });
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t1"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
@@ -232,9 +236,9 @@ private Q_SLOTS:
             return new ScriptedReply(op, request, fakeAm(account), 200, body, {{"ETag", "\"e\""}, {headerName, headerValue}});
         });
 
+        Outcome outcome;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY(outcome.fdClosedAtCompletion);
@@ -259,9 +263,10 @@ private Q_SLOTS:
             return new ScriptedReply(op, request, fakeAm(account), 200, {}, {{"ETag", "\"e\""}, {"OC-Checksum", checksum}, {"Content-Length", "0"}});
         });
 
+        Outcome outcome;
+        Outcome outcome2;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
@@ -271,7 +276,6 @@ private Q_SLOTS:
         // and a wrong one for the empty body fails
         checksum = QByteArrayLiteral("SHA1:0000");
         const auto [fd2, path2] = newDestination();
-        Outcome outcome2;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd2, {}, QStringLiteral("t"), recorder(outcome2, fd2));
         QTRY_COMPARE(outcome2.calls, 1);
         QCOMPARE(outcome2.error.code, ErrorCode::CannotSynchronize);
@@ -297,9 +301,9 @@ private Q_SLOTS:
         fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
             return new ScriptedReply(op, request, fakeAm(account), 200, body, headers);
         });
+        Outcome outcome;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
@@ -325,9 +329,9 @@ private Q_SLOTS:
         auto accountState = createDummyAccountWithFileSupport(root);
         auto account = accountState->account();
         fakeAm(account)->errorPaths().insert(QStringLiteral("f"), status);
+        Outcome outcome;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("f"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QCOMPARE(outcome.error.code, expected);
@@ -340,9 +344,9 @@ private Q_SLOTS:
     {
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
+        Outcome outcome;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("A/missing"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QCOMPARE(outcome.error.code, ErrorCode::NoSuchItem);
@@ -359,9 +363,9 @@ private Q_SLOTS:
             reply->setError(QNetworkReply::HostNotFoundError, QStringLiteral("Host not found"));
             return reply;
         });
+        Outcome outcome;
         TransferManager manager;
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
@@ -373,11 +377,12 @@ private Q_SLOTS:
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
         const QString etag = QString::fromUtf8(fakeAm(account)->currentRemoteState().find(QStringLiteral("A/a1"))->etag);
+        Outcome outcome;
+        Outcome outcome2;
         TransferManager manager;
 
         // quoted or not, a matching etag downloads
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, QLatin1Char('"') + etag + QLatin1Char('"'), QStringLiteral("t"), recorder(outcome, fd));
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
@@ -385,7 +390,6 @@ private Q_SLOTS:
 
         // a different one fails before a byte is written
         const auto [fd2, path2] = newDestination();
-        Outcome outcome2;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd2, QStringLiteral("old-etag"), QStringLiteral("t"), recorder(outcome2, fd2));
         QTRY_COMPARE(outcome2.calls, 1);
         QCOMPARE(outcome2.error.code, ErrorCode::VersionConflict);
@@ -402,13 +406,13 @@ private Q_SLOTS:
             ++requests;
             return new FakeHangingReply(op, request, fakeAm(account));
         });
+        Outcome running;
+        Outcome queued;
         TransferManager manager;
         manager.setMaxConcurrent(1);
 
         const auto [fd1, path1] = newDestination();
         const auto [fd2, path2] = newDestination();
-        Outcome running;
-        Outcome queued;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd1, {}, QStringLiteral("running"), recorder(running, fd1));
         manager.download(account, account->davUrl(), QStringLiteral("A/a2"), fd2, {}, QStringLiteral("queued"), recorder(queued, fd2));
         QTRY_COMPARE(requests, 1);
@@ -445,11 +449,11 @@ private Q_SLOTS:
         fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
             return new FakeHangingReply(op, request, fakeAm(account));
         });
+        Outcome outcome;
         TransferManager manager;
         manager.setTimeout(1s);
         QCOMPARE(manager.timeout(), 1s);
         const auto [fd, path] = newDestination();
-        Outcome outcome;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
         QTest::qWait(300);
         QCOMPARE(outcome.calls, 0);
@@ -473,9 +477,9 @@ private Q_SLOTS:
         const QStringList files = {QStringLiteral("A/a1"), QStringLiteral("A/a2"), QStringLiteral("B/b1"), QStringLiteral("B/b2"), QStringLiteral("C/c1"),
             QStringLiteral("C/c2")};
 
+        std::array<Outcome, 6> outcomes;
         TransferManager manager;
         QCOMPARE(manager.maxConcurrent(), 4);
-        std::array<Outcome, 6> outcomes;
         std::array<int, 6> fds;
         for (int i = 0; i < 6; ++i) {
             fds[i] = newDestination().first;
@@ -513,10 +517,11 @@ private Q_SLOTS:
     {
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
+        Outcome invalid;
+        Outcome readOnly;
         TransferManager manager;
 
         // invalid: completes synchronously
-        Outcome invalid;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), -1, {}, QStringLiteral("t"), recorder(invalid, -1));
         QCOMPARE(invalid.calls, 1);
         QCOMPARE(invalid.error.code, ErrorCode::CannotSynchronize);
@@ -526,7 +531,6 @@ private Q_SLOTS:
         ::close(writeFd);
         const int readFd = ::open(QFile::encodeName(path).constData(), O_RDONLY);
         QVERIFY(readFd >= 0);
-        Outcome readOnly;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), readFd, {}, QStringLiteral("t"), recorder(readOnly, readFd));
         QTRY_COMPARE(readOnly.calls, 1);
         QCOMPARE(readOnly.error.code, ErrorCode::CannotSynchronize);
@@ -537,10 +541,10 @@ private Q_SLOTS:
     {
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
+        Outcome second;
         TransferManager manager;
         const auto [fd1, path1] = newDestination();
         const auto [fd2, path2] = newDestination();
-        Outcome second;
         int firstCalls = 0;
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd1, {}, QStringLiteral("1"),
             [&, fd2 = fd2](const Error &error, const QString &, qint64, qint64, const QByteArray &) {
@@ -562,12 +566,12 @@ private Q_SLOTS:
         fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
             return new FakeHangingReply(op, request, fakeAm(account));
         });
+        Outcome running;
+        Outcome queued;
         auto manager = std::make_unique<TransferManager>();
         manager->setMaxConcurrent(1);
         const auto [fd1, path1] = newDestination();
         const auto [fd2, path2] = newDestination();
-        Outcome running;
-        Outcome queued;
         manager->download(account, account->davUrl(), QStringLiteral("A/a1"), fd1, {}, QStringLiteral("1"), recorder(running, fd1));
         manager->download(account, account->davUrl(), QStringLiteral("A/a2"), fd2, {}, QStringLiteral("2"), recorder(queued, fd2));
         QTest::qWait(20);
@@ -579,6 +583,243 @@ private Q_SLOTS:
         QCOMPARE(queued.error.code, ErrorCode::Cancelled);
         QVERIFY(queued.fdClosedAtCompletion);
         QTest::qWait(20);
+    }
+
+    // review round 1, defect 1: a cancelled transfer whose GET is parked in the JobQueue for a
+    // credential refresh must neither be retried nor write anywhere once the refresh succeeds
+    void testEndWhileParkedForCredentials_data()
+    {
+        QTest::addColumn<bool>("useAbortAll");
+        QTest::newRow("cancel") << false;
+        QTest::newRow("abortAll") << true;
+    }
+
+    void testEndWhileParkedForCredentials()
+    {
+        QFETCH(bool, useAbortAll);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        int gets = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!request.url().path().endsWith(QLatin1String("/A/a1"))) {
+                return nullptr;
+            }
+            if (++gets == 1) {
+                // a credential refresh starts while this request is in flight
+                guard.block();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+
+        Outcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(outcome.calls, 0);
+
+        if (useAbortAll) {
+            manager.abortAll({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}});
+        } else {
+            manager.cancel(QStringLiteral("t"));
+        }
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, useAbortAll ? ErrorCode::ServerUnreachable : ErrorCode::Cancelled);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(manager.runningCount(), 0);
+
+        // the old descriptor number now belongs to another file
+        const QString victimPath = _dir.filePath(QStringLiteral("victim%1").arg(_fileCounter));
+        const int victim = ::open(QFile::encodeName(victimPath).constData(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        QVERIFY(victim >= 0);
+
+        // the refresh succeeds at once: the parked job is gone, nothing is retried
+        guard.unblock();
+        QTest::qWait(200);
+        ::close(victim);
+        QCOMPARE(gets, 1);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(contents(victimPath), QByteArray());
+        QCOMPARE(contents(path), QByteArray());
+    }
+
+    // review round 1, defect 3: a failed refresh drops the parked job without a signal
+    void testParkedAndCredentialsRejected()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        auto credentials = account->credentials();
+        bool reject = true;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (reject && request.url().path().endsWith(QLatin1String("/A/a1"))) {
+                // the account's own guard blocks the JobQueue
+                Q_EMIT credentials->authenticationStarted();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+
+        Outcome outcome;
+        Outcome next;
+        TransferManager manager;
+        manager.setMaxConcurrent(1);
+        const auto [fd, path] = newDestination();
+        const auto [fd2, path2] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        manager.download(account, account->davUrl(), QStringLiteral("B/b1"), fd2, {}, QStringLiteral("next"), recorder(next, fd2));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(manager.queuedCount(), 1);
+
+        // Account clears the JobQueue (aborting nothing: the reply finished), we end the download
+        reject = false;
+        Q_EMIT credentials->authenticationFailed();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        // the slot is free again
+        QTRY_COMPARE(next.calls, 1);
+        QVERIFY2(!next.error, qPrintable(next.error.message));
+        QCOMPARE(contents(path2).size(), 16);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testWatchdog_data()
+    {
+        QTest::addColumn<bool>("clearQueue");
+        QTest::addColumn<ErrorCode>("expected");
+        // the refresh never ends: still waiting for credentials
+        QTest::newRow("refresh hangs") << false << ErrorCode::NotAuthenticated;
+        // the parked job was dropped without anyone telling us
+        QTest::newRow("job dropped") << true << ErrorCode::ServerUnreachable;
+    }
+
+    void testWatchdog()
+    {
+        QFETCH(bool, clearQueue);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            guard.block();
+            return new FakeErrorReply(op, request, fakeAm(account), 401);
+        });
+
+        Outcome outcome;
+        TransferManager manager;
+        manager.setTimeout(1s);
+        QCOMPARE(watchdogInterval(1s), 2000ms);
+        const auto [fd, path] = newDestination();
+        QElapsedTimer timer;
+        timer.start();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        if (clearQueue) {
+            guard.clear();
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
+        QVERIFY(timer.elapsed() >= 1900);
+        QCOMPARE(outcome.error.code, expected);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(manager.runningCount(), 0);
+    }
+
+    // review round 1, defect 2: NoError is not success
+    void testRedirectIsNoSuccess_data()
+    {
+        QTest::addColumn<QList<std::pair<QByteArray, QByteArray>>>("headers");
+        QTest::addColumn<bool>("withTarget");
+        const std::pair<QByteArray, QByteArray> location = {"Location", "https://login.example.com/"};
+        QTest::newRow("Content-Length 0") << QList<std::pair<QByteArray, QByteArray>>{location, {"Content-Length", "0"}} << false;
+        QTest::newRow("no Content-Length") << QList<std::pair<QByteArray, QByteArray>>{location} << false;
+        QTest::newRow("with etag") << QList<std::pair<QByteArray, QByteArray>>{location, {"ETag", "\"e\""}, {"Content-Length", "0"}} << false;
+        QTest::newRow("redirect target") << QList<std::pair<QByteArray, QByteArray>>{location, {"Content-Length", "0"}} << true;
+    }
+
+    void testRedirectIsNoSuccess()
+    {
+        using Headers = QList<std::pair<QByteArray, QByteArray>>;
+        QFETCH(Headers, headers);
+        QFETCH(bool, withTarget);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new ScriptedReply(op, request, fakeAm(account), 302, {}, headers);
+            if (withTarget) {
+                reply->setAttribute(QNetworkRequest::RedirectionTargetAttribute, QUrl(QStringLiteral("https://login.example.com/")));
+            }
+            return reply;
+        });
+        Outcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY2(outcome.error.message.contains(QLatin1String("302")), qPrintable(outcome.error.message));
+        QCOMPARE(outcome.etag, QString());
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    // review round 1, defect 4: "a completion may destroy the manager"
+    void testCompletionDestroysManager_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("finished") << QStringLiteral("finished");
+        QTest::newRow("failed") << QStringLiteral("failed");
+        QTest::newRow("cancel") << QStringLiteral("cancel");
+    }
+
+    void testCompletionDestroysManager()
+    {
+        QFETCH(QString, how);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        if (how == QLatin1String("failed")) {
+            fakeAm(account)->errorPaths().insert(QStringLiteral("A/a1"), 500);
+        }
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            // the others hang
+            if (!request.url().path().endsWith(QLatin1String("/A/a1")) || how == QLatin1String("cancel")) {
+                return new FakeHangingReply(op, request, fakeAm(account));
+            }
+            return nullptr;
+        });
+
+        std::array<Outcome, 3> others;
+        QPointer<TransferManager> manager = new TransferManager;
+        manager->setMaxConcurrent(2);
+        const auto [fd, path] = newDestination();
+        std::array<int, 3> otherFds;
+        int calls = 0;
+        manager->download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("first"),
+            [&](const Error &, const QString &, qint64, qint64, const QByteArray &) {
+                ++calls;
+                delete manager.data();
+            });
+        // one more running, two queued
+        const QStringList files = {QStringLiteral("A/a2"), QStringLiteral("B/b1"), QStringLiteral("B/b2")};
+        for (int i = 0; i < 3; ++i) {
+            otherFds[i] = newDestination().first;
+            manager->download(account, account->davUrl(), files[i], otherFds[i], {}, files[i], recorder(others[i], otherFds[i]));
+        }
+        if (how == QLatin1String("cancel")) {
+            QTest::qWait(20);
+            manager->cancel(QStringLiteral("first"));
+        }
+        QTRY_VERIFY(!manager);
+        QCOMPARE(calls, 1);
+        for (const auto &other : others) {
+            QCOMPARE(other.calls, 1);
+            QCOMPARE(other.error.code, ErrorCode::Cancelled);
+            QVERIFY(other.fdClosedAtCompletion);
+        }
+        // the deferred deletions of the jobs run without touching the manager
+        QTest::qWait(50);
+        QCOMPARE(calls, 1);
     }
 
     void testFakeAmHonoursIfMatchWhenAsked()

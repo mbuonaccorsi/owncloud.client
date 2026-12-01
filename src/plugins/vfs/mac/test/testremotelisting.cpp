@@ -3,6 +3,9 @@
 
 #include "remotelisting.h"
 
+#include "creds/abstractcredentials.h"
+#include "jobqueue.h"
+
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
 
@@ -102,6 +105,14 @@ public:
 
 private:
     QByteArray _body;
+};
+
+/// Never finishes, and ignores abort().
+class DeafReply : public FakeHangingReply
+{
+public:
+    using FakeHangingReply::FakeHangingReply;
+    void abort() override { }
 };
 
 ScriptedReply *multistatus(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, const QByteArray &body,
@@ -386,6 +397,166 @@ private Q_SLOTS:
         QCOMPARE(outcome.calls, 0);
         QTRY_COMPARE(outcome.calls, 1);
         QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+    }
+
+    // review round 1, defect 1: an aborted listing parked for a credential refresh is not retried
+    void testAbortWhileParkedForCredentials()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        int propfinds = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (++propfinds == 1) {
+                guard.block();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+        Outcome outcome;
+        QPointer<RemoteListingJob> job = startListing(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(outcome.calls, 0);
+        job->abort();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::Cancelled);
+        guard.unblock();
+        QTest::qWait(100);
+        QCOMPARE(propfinds, 1);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY(!job);
+    }
+
+    // review round 1, defect 3
+    void testParkedAndCredentialsRejected()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        auto credentials = account->credentials();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            Q_EMIT credentials->authenticationStarted();
+            return new FakeErrorReply(op, request, fakeAm(account), 401);
+        });
+        Outcome outcome;
+        startListing(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        Q_EMIT credentials->authenticationFailed();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testWatchdog_data()
+    {
+        QTest::addColumn<bool>("parked");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("refresh hangs") << true << ErrorCode::NotAuthenticated;
+        QTest::newRow("no reply") << false << ErrorCode::ServerUnreachable;
+    }
+
+    void testWatchdog()
+    {
+        QFETCH(bool, parked);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (parked) {
+                guard.block();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            // never answers, not even to the FakeAM's own transfer timeout
+            return new DeafReply(op, request, fakeAm(account));
+        });
+        auto job = new RemoteListingJob(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        job->setTimeout(1s);
+        QCOMPARE(job->timeout(), 1s);
+        Outcome outcome;
+        connect(job, &RemoteListingJob::finished, this, [&outcome](const Error &error, const RemoteItem &, const QList<RemoteItem> &) {
+            ++outcome.calls;
+            outcome.error = error;
+        });
+        QElapsedTimer timer;
+        timer.start();
+        job->start();
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
+        QVERIFY(timer.elapsed() >= 1900);
+        QCOMPARE(outcome.error.code, expected);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    // review round 1, defect 2
+    void testRedirect_data()
+    {
+        QTest::addColumn<bool>("withTarget");
+        QTest::newRow("plain") << false;
+        QTest::newRow("redirect target") << true;
+    }
+
+    void testRedirect()
+    {
+        QFETCH(bool, withTarget);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new ScriptedReply(op, request, fakeAm(account), 302, {}, {{"Location", "https://login.example.com/"}, {"Content-Length", "0"}});
+            if (withTarget) {
+                reply->setAttribute(QNetworkRequest::RedirectionTargetAttribute, QUrl(QStringLiteral("https://login.example.com/")));
+            }
+            return reply;
+        });
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY2(outcome.error.message.contains(QLatin1String("302")), qPrintable(outcome.error.message));
+    }
+
+    // review round 1, defect 4: a finished() slot deletes the listing job's parent
+    void testFinishedSlotDeletesParent_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("success") << QStringLiteral("success");
+        QTest::newRow("error") << QStringLiteral("error");
+        QTest::newRow("abort") << QStringLiteral("abort");
+        QTest::newRow("delete self") << QStringLiteral("delete self");
+    }
+
+    void testFinishedSlotDeletesParent()
+    {
+        QFETCH(QString, how);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        if (how == QLatin1String("error")) {
+            fakeAm(account)->errorPaths().insert(QStringLiteral("A"), 500);
+        } else if (how == QLatin1String("abort")) {
+            fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+                return new FakeHangingReply(op, request, fakeAm(account));
+            });
+        }
+        QPointer<QObject> owner = new QObject;
+        QPointer<RemoteListingJob> job = new RemoteListingJob(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, owner);
+        int calls = 0;
+        connect(job, &RemoteListingJob::finished, this, [&](const Error &, const RemoteItem &, const QList<RemoteItem> &) {
+            ++calls;
+            if (how == QLatin1String("delete self")) {
+                delete job.data();
+            } else {
+                delete owner.data();
+            }
+        });
+        job->start();
+        if (how == QLatin1String("abort")) {
+            QTest::qWait(20);
+            job->abort();
+        }
+        QTRY_VERIFY(!job);
+        QCOMPARE(calls, 1);
+        QTest::qWait(50);
+        QCOMPARE(calls, 1);
+        delete owner.data();
     }
 
     void testErrorForFailedRequest()

@@ -7,6 +7,7 @@
 
 #include <QByteArray>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QUrl>
 
@@ -25,9 +26,17 @@ namespace OCC::FileProvider {
  *
  * Main thread only. At most maxConcurrent() transfers run at once (default 4); the rest wait in
  * FIFO order. Every completion is invoked exactly once, on the main thread, possibly synchronously
- * from download() or cancel().
+ * from download() or cancel(). A completion may start or cancel transfers and may destroy the manager.
  *
  * The callee owns the descriptor: it is closed on every path, before the completion runs.
+ *
+ * Network jobs are not children of the manager; an ended transfer's job is aborted and deleted, so a
+ * job parked in the account's JobQueue for a credential refresh is never retried for it.
+ * Credentials: AbstractCredentials::authenticationFailed ends every running download of that account
+ * with NotAuthenticated; a download that makes no progress for watchdogInterval(timeout())
+ * (remotelisting.h; time parked in the JobQueue included) ends with NotAuthenticated while the
+ * account waits for credentials, else ServerUnreachable. Owners should still call
+ * abortAll({ErrorCode::NotAuthenticated}) when the account is signed out, so that transfers end at once.
  */
 class TransferManager : public QObject
 {
@@ -39,6 +48,8 @@ public:
      * mtime: seconds since the epoch from Last-Modified, 0 when the server sent none;
      * checksum: the validated transmission checksum header ("SHA1:abc..."), empty when the
      * server sent none. All but error are empty on failure.
+     * The returned transmission checksum must not be written into the store's checksum column
+     * (contentVersion comes from the listing's oc:checksums).
      */
     using DownloadCompletion = std::function<void(const Error &error, const QString &etag, qint64 size, qint64 mtime, const QByteArray &checksum)>;
 
@@ -54,9 +65,11 @@ public:
      * expectedEtag: empty accepts whatever the server has (plan §4.4: a newer version is fine);
      * non-empty fails with VersionConflict when the server's etag differs, before a byte is written.
      * The body is validated like propagatedownload.cpp: OC-Checksum (best of), else Content-MD5;
-     * a mismatch, a short body or a local write failure → CannotSynchronize. HTTP and network errors
-     * map as errorForFailedRequest() (remotelisting.h): 404 → NoSuchItem, 401 → NotAuthenticated,
-     * unreachable or timed out → ServerUnreachable. cancel() → Cancelled.
+     * a mismatch, a short body, a 2xx without an etag or a local write failure → CannotSynchronize.
+     * Success needs a 2xx: the AccessManager doesn't follow redirects, and a 3xx (captive portal,
+     * login redirect) → ServerUnreachable. HTTP and network errors map as errorForFailedRequest()
+     * (remotelisting.h): 404 → NoSuchItem, 401 → NotAuthenticated, unreachable or timed out →
+     * ServerUnreachable. cancel() → Cancelled.
      *
      * The checksum is computed while the bytes are written, so a write-only descriptor works.
      */
@@ -76,6 +89,7 @@ public:
     /** The network timeout of each request (QNetworkRequest::transferTimeout: without progress for this long).
      *
      * Defaults to AbstractNetworkJob::httpTimeout. A timeout completes with ServerUnreachable.
+     * Also sets the watchdog of transfers started afterwards (see the class comment).
      */
     void setTimeout(std::chrono::seconds timeout);
     std::chrono::seconds timeout() const { return _timeout; }
@@ -90,6 +104,17 @@ Q_SIGNALS:
 private:
     struct Download;
 
+    /// Marks code running inside a network job's or the credentials' signal: jobs are then deleted later.
+    class JobCallbackScope
+    {
+    public:
+        explicit JobCallbackScope(TransferManager *manager);
+        ~JobCallbackScope();
+
+    private:
+        QPointer<TransferManager> _manager;
+    };
+
     Download *find(quint64 serial) const;
     void startQueued();
     void start(std::unique_ptr<Download> download);
@@ -102,6 +127,7 @@ private:
     int _maxConcurrent = DefaultMaxConcurrent;
     std::chrono::seconds _timeout;
     bool _shuttingDown = false;
+    int _jobCallbackDepth = 0;
 };
 
 }

@@ -14,7 +14,10 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 #include <QUrl>
+
+#include <chrono>
 
 namespace OCC {
 class Account;
@@ -34,7 +37,9 @@ struct RemoteItem
     QString name;
     /// getetag, normalised (no quotes, no -gzip suffix)
     QString etag;
-    /// The best of oc:checksums ("SHA1:abc..."), empty when the server has none.
+    /// The best of oc:checksums ("SHA1:abc..."), empty when the server has none. This is the checksum
+    /// to store (contentVersion); a download's transmission checksum must not be written into the
+    /// store's checksum column.
     QByteArray checksumHeader;
     /// oc:permissions; IsShared is added when oc:share-types is non-empty, as in discovery.
     RemotePermissions perms;
@@ -51,10 +56,22 @@ struct RemoteItem
  *
  * timedOut → ServerUnreachable; 401 → NotAuthenticated; 404, 410 → NoSuchItem; 403 → NotPermitted;
  * 412 → VersionConflict; 507 → InsufficientQuota; 502, 503, 504 → ServerUnreachable;
+ * 3xx (the AccessManager doesn't follow redirects: a captive portal or login page) → ServerUnreachable;
  * a connection-level failure without an HTTP status (refused, host not found, TLS, proxy...) →
  * ServerUnreachable; anything else → CannotSynchronize. Our own cancellation is the caller's to map.
  */
 Error errorForFailedRequest(QNetworkReply::NetworkError networkError, int httpStatus, bool timedOut, const QString &message);
+
+/// Whether the account waits for credentials: its JobQueue is blocked for a refresh, or its credentials aren't ready.
+bool credentialsPending(Account *account);
+
+/** How long a listing or transfer may go without finishing (listing) or progressing (transfer)
+ * before its own watchdog ends it, whatever its network job does: twice the network timeout.
+ *
+ * A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends, and
+ * nothing at all when JobQueue::clear() drops it; the watchdog covers that time too.
+ */
+std::chrono::milliseconds watchdogInterval(std::chrono::seconds networkTimeout);
 
 /** Lists one remote directory (or stats one item) with a PROPFIND.
  *
@@ -65,9 +82,15 @@ Error errorForFailedRequest(QNetworkReply::NetworkError networkError, int httpSt
  * /dav/spaces/<id>); they are made relative to davUrl's path.
  *
  * finished() is emitted exactly once, on the main thread, never synchronously from start(); the job
- * then deletes itself. A child entry without an oc:id is skipped with a warning; a self entry
- * without one fails the listing. abort() emits finished() with Cancelled right away. Destroying a
- * running job emits nothing.
+ * then deletes itself. A slot connected to finished() may delete the job or its parent.
+ * A child entry without an oc:id is skipped with a warning; a self entry without one fails the
+ * listing. A reply other than a parsable 207 fails: 3xx → ServerUnreachable (see
+ * errorForFailedRequest()), other 2xx → CannotSynchronize. abort() emits finished() with Cancelled
+ * right away. Destroying a running job emits nothing.
+ *
+ * Credentials: AbstractCredentials::authenticationFailed ends the listing with NotAuthenticated.
+ * A listing that hasn't finished after watchdogInterval(timeout()) ends with NotAuthenticated while
+ * the account waits for credentials, else ServerUnreachable.
  */
 class RemoteListingJob : public QObject
 {
@@ -79,6 +102,10 @@ public:
 
     void start();
     void abort();
+
+    /// The network timeout of the PROPFIND (and the base of the watchdog); before start(). Defaults to AbstractNetworkJob::httpTimeout.
+    void setTimeout(std::chrono::seconds timeout);
+    std::chrono::seconds timeout() const { return _timeout; }
 
     /// relPath as passed in, without leading and trailing slashes.
     QString relPath() const { return _relPath; }
@@ -100,7 +127,13 @@ private:
     const QUrl _davUrl;
     const QString _relPath;
     const PropfindJob::Depth _depth;
+    /// not a child: a finished() slot may destroy us while the job is inside its own signal
     QPointer<PropfindJob> _job;
+    QPointer<QTimer> _watchdog;
+    QMetaObject::Connection _authFailedConnection;
+    std::chrono::seconds _timeout;
+    /// > 0 inside a signal of the network job or of the credentials: jobs are then deleted later
+    int _jobCallbackDepth = 0;
 
     bool _haveSelf = false;
     RemoteItem _self;

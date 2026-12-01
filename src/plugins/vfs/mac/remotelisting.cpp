@@ -6,6 +6,8 @@
 #include "account.h"
 #include "common/checksums.h"
 #include "common/utility.h"
+#include "creds/abstractcredentials.h"
+#include "jobqueue.h"
 
 #include <QLoggingCategory>
 
@@ -106,6 +108,10 @@ Error errorForFailedRequest(QNetworkReply::NetworkError networkError, int httpSt
     default:
         break;
     }
+    if (httpStatus >= 300 && httpStatus < 400) {
+        // unsupported redirect: captive portal, login page, misconfigured proxy
+        return {ErrorCode::ServerUnreachable, message, {}};
+    }
     if (networkError == QNetworkReply::AuthenticationRequiredError) {
         return {ErrorCode::NotAuthenticated, message, {}};
     }
@@ -116,6 +122,50 @@ Error errorForFailedRequest(QNetworkReply::NetworkError networkError, int httpSt
     return {ErrorCode::CannotSynchronize, message, {}};
 }
 
+bool credentialsPending(Account *account)
+{
+    if (!account) {
+        return false;
+    }
+    if (account->jobQueue()->isBlocked()) {
+        return true;
+    }
+    const auto credentials = account->credentials();
+    return credentials && !credentials->ready();
+}
+
+std::chrono::milliseconds watchdogInterval(std::chrono::seconds networkTimeout)
+{
+    return 2 * networkTimeout;
+}
+
+}
+
+namespace {
+
+// marks code running inside a signal of the network job or the credentials
+class JobCallbackScope
+{
+public:
+    JobCallbackScope(QObject *owner, int &depth)
+        : _owner(owner)
+        , _depth(depth)
+    {
+        ++_depth;
+    }
+    ~JobCallbackScope()
+    {
+        // a finished() slot may have destroyed the owner
+        if (_owner) {
+            --_depth;
+        }
+    }
+
+private:
+    QPointer<QObject> _owner;
+    int &_depth;
+};
+
 }
 
 RemoteListingJob::RemoteListingJob(Account *account, const QUrl &davUrl, const QString &relPath, PropfindJob::Depth depth, QObject *parent)
@@ -124,16 +174,32 @@ RemoteListingJob::RemoteListingJob(Account *account, const QUrl &davUrl, const Q
     , _davUrl(davUrl)
     , _relPath(trimSlashes(relPath))
     , _depth(depth)
+    , _timeout(AbstractNetworkJob::httpTimeout)
 {
 }
 
 RemoteListingJob::~RemoteListingJob()
 {
+    // emits nothing: we disconnect first
+    disconnect(_authFailedConnection);
+    if (_watchdog) {
+        _watchdog->disconnect(this);
+        _watchdog->deleteLater();
+    }
     if (_job) {
-        // emits nothing: we disconnect first
         _job->disconnect(this);
         _job->abort();
+        if (_jobCallbackDepth > 0) {
+            _job->deleteLater();
+        } else {
+            delete _job.data();
+        }
     }
+}
+
+void RemoteListingJob::setTimeout(std::chrono::seconds timeout)
+{
+    _timeout = timeout;
 }
 
 QList<QByteArray> RemoteListingJob::properties()
@@ -164,16 +230,54 @@ void RemoteListingJob::start()
         return;
     }
 
-    _job = new PropfindJob(_account, _davUrl, _relPath, _depth, this);
+    _job = new PropfindJob(_account, _davUrl, _relPath, _depth);
+    _job->setTimeout(_timeout);
     _job->setProperties(properties());
-    connect(_job, &PropfindJob::directoryListingIterated, this, &RemoteListingJob::onEntry);
-    connect(_job, &PropfindJob::finishedWithoutError, this, &RemoteListingJob::onFinishedWithoutError);
-    connect(_job, &PropfindJob::finishedWithError, this, &RemoteListingJob::onFinishedWithError);
-    // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
-    // or when aborted while queued for credentials
-    connect(_job, &QObject::destroyed, this, [this] {
-        finish({ErrorCode::ServerUnreachable, tr("The listing was interrupted"), {}});
+    connect(_job, &PropfindJob::directoryListingIterated, this, [this](const QString &href, const QMap<QString, QString> &properties) {
+        const JobCallbackScope scope(this, _jobCallbackDepth);
+        onEntry(href, properties);
     });
+    connect(_job, &PropfindJob::finishedWithoutError, this, [this] {
+        const JobCallbackScope scope(this, _jobCallbackDepth);
+        onFinishedWithoutError();
+    });
+    connect(_job, &PropfindJob::finishedWithError, this, [this] {
+        const JobCallbackScope scope(this, _jobCallbackDepth);
+        onFinishedWithError();
+    });
+    // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
+    // or when aborted before it was ever sent (queued for credentials, then JobQueue::clear())
+    connect(_job, &QObject::destroyed, this, [this] {
+        const JobCallbackScope scope(this, _jobCallbackDepth);
+        if (credentialsPending(_account)) {
+            finish({ErrorCode::NotAuthenticated, tr("The listing is waiting for credentials"), {}});
+        } else {
+            finish({ErrorCode::ServerUnreachable, tr("The listing was interrupted"), {}});
+        }
+    });
+
+    // A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends,
+    // and nothing at all when JobQueue::clear() drops it: never rely on the job finishing.
+    if (auto credentials = _account->credentials()) {
+        _authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this] {
+            // may be emitted from inside a network job's slotFinished
+            const JobCallbackScope scope(this, _jobCallbackDepth);
+            finish({ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
+        });
+    }
+    _watchdog = new QTimer;
+    _watchdog->setSingleShot(true);
+    _watchdog->setInterval(watchdogInterval(_timeout));
+    connect(_watchdog, &QTimer::timeout, this, [this] {
+        qCWarning(lcFpListing) << "Listing" << _relPath << "didn't finish within" << _watchdog->interval() << "ms";
+        if (credentialsPending(_account)) {
+            finish({ErrorCode::NotAuthenticated, tr("The listing is waiting for credentials"), {}});
+        } else {
+            finish({ErrorCode::ServerUnreachable, tr("Connection timed out"), {}});
+        }
+    });
+    _watchdog->start();
+
     _job->start();
 }
 
@@ -245,10 +349,17 @@ void RemoteListingJob::onFinishedWithoutError()
 void RemoteListingJob::onFinishedWithError()
 {
     auto reply = _job->reply();
+    const int httpStatus = _job->httpStatusCode();
+    if (reply->error() == QNetworkReply::NoError && httpStatus >= 300 && httpStatus < 400) {
+        // the AccessManager doesn't follow redirects
+        finish(errorForFailedRequest(QNetworkReply::NoError, httpStatus, false,
+            tr("Unexpected reply %1 from the server (Location: %2)").arg(QString::number(httpStatus), QString::fromUtf8(reply->rawHeader("Location")))));
+        return;
+    }
     if (reply->error() == QNetworkReply::NoError) {
         // a 2xx that isn't a parsable 207 multistatus, as in DiscoverySingleDirectoryJob
-        QString msg = _job->errorString();
-        if (_job->httpStatusCode() != 207 || !reply->header(QNetworkRequest::ContentTypeHeader).toString().contains(QLatin1String("application/xml; charset=utf-8"))) {
+        QString msg;
+        if (httpStatus != 207 || !reply->header(QNetworkRequest::ContentTypeHeader).toString().contains(QLatin1String("application/xml; charset=utf-8"))) {
             msg = tr("Server error: PROPFIND reply is not XML formatted!");
         } else {
             msg = tr("Server error: the PROPFIND reply could not be parsed");
@@ -266,19 +377,40 @@ void RemoteListingJob::finish(const Error &error)
     }
     _done = true;
 
+    disconnect(_authFailedConnection);
+    if (_watchdog) {
+        // we may be inside its timeout()
+        _watchdog->disconnect(this);
+        _watchdog->stop();
+        _watchdog->deleteLater();
+        _watchdog.clear();
+    }
     if (_job) {
-        _job->disconnect(this);
-        if (error.code == ErrorCode::Cancelled) {
-            _job->abort();
-        }
+        QPointer<PropfindJob> job = _job;
         _job.clear();
+        job->disconnect(this);
+        // a running request ends now; a finished reply (e.g. a 401 parked in the JobQueue) ignores this
+        job->abort();
+        if (job) {
+            if (_jobCallbackDepth > 0) {
+                // inside the job's signal: deleting it there is a use after free
+                job->deleteLater();
+            } else {
+                // at once, so that a parked job is gone from the JobQueue before it can be retried
+                delete job.data();
+            }
+        }
     }
 
+    // a finished() slot may delete us or our parent
+    QPointer<RemoteListingJob> self(this);
     if (error) {
         qCInfo(lcFpListing) << "Listing" << _relPath << "failed:" << static_cast<int>(error.code) << error.message;
         Q_EMIT finished(error, {}, {});
     } else {
         Q_EMIT finished(error, _self, _children);
     }
-    deleteLater();
+    if (self) {
+        deleteLater();
+    }
 }

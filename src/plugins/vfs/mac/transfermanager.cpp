@@ -9,6 +9,7 @@
 #include "account.h"
 #include "common/checksums.h"
 #include "common/utility.h"
+#include "creds/abstractcredentials.h"
 #include "propagatedownload.h"
 #include "propagatorjobs.h"
 
@@ -16,6 +17,7 @@
 #include <QFile>
 #include <QLoggingCategory>
 #include <QPointer>
+#include <QTimer>
 
 #include <algorithm>
 #include <optional>
@@ -202,6 +204,9 @@ struct TransferManager::Download
     /// owns the descriptor; outlives the job (GETFileJob doesn't own its device)
     std::unique_ptr<ChecksummingFile> file;
     QPointer<GETFileJob> job;
+    /// no progress for this long (including time parked in the JobQueue) ends the download
+    QPointer<QTimer> watchdog;
+    QMetaObject::Connection authFailedConnection;
 };
 
 namespace {
@@ -338,7 +343,8 @@ void TransferManager::start(std::unique_ptr<Download> owned)
     }
 
     qCInfo(lcFpTransfers) << "Downloading" << download->transferId << download->relPath;
-    auto job = new GETFileJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0, this);
+    // not parented to us: a completion may destroy us while the job is inside its own signal
+    auto job = new GETFileJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0);
     job->setTimeout(_timeout);
     download->job = job;
     download->file->setExpectedHeaderSource([job = QPointer<GETFileJob>(job)] {
@@ -356,14 +362,52 @@ void TransferManager::start(std::unique_ptr<Download> owned)
     });
 
     // download stays valid while connected: complete() disconnects before destroying it
-    connect(job, &GETFileJob::finishedSignal, this, [this, download] { onDownloadFinished(download); });
-    connect(job, &GETFileJob::downloadProgress, this, [this, id = download->transferId](qint64 done, qint64 total) { Q_EMIT progress(id, done, total); });
-    // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
-    // or when aborted while queued for credentials
-    connect(job, &QObject::destroyed, this, [this, download] {
-        download->job.clear();
-        complete(download, {ErrorCode::ServerUnreachable, tr("The download was interrupted"), {}});
+    connect(job, &GETFileJob::finishedSignal, this, [this, download] {
+        const JobCallbackScope scope(this);
+        onDownloadFinished(download);
     });
+    connect(job, &GETFileJob::downloadProgress, this, [this, download](qint64 done, qint64 total) {
+        const JobCallbackScope scope(this);
+        if (download->watchdog) {
+            download->watchdog->start();
+        }
+        Q_EMIT progress(download->transferId, done, total);
+    });
+    // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
+    // or when aborted before it was ever sent (queued for credentials, then JobQueue::clear())
+    connect(job, &QObject::destroyed, this, [this, download] {
+        const JobCallbackScope scope(this);
+        download->job.clear();
+        if (credentialsPending(download->account)) {
+            complete(download, {ErrorCode::NotAuthenticated, tr("The download is waiting for credentials"), {}});
+        } else {
+            complete(download, {ErrorCode::ServerUnreachable, tr("The download was interrupted"), {}});
+        }
+    });
+
+    // A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends,
+    // and nothing at all when JobQueue::clear() drops it: never rely on the job finishing.
+    if (auto credentials = download->account->credentials()) {
+        download->authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this, download] {
+            // may be emitted from inside a network job's slotFinished
+            const JobCallbackScope scope(this);
+            complete(download, {ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
+        });
+    }
+    download->watchdog = new QTimer;
+    download->watchdog->setSingleShot(true);
+    download->watchdog->setInterval(watchdogInterval(_timeout));
+    connect(download->watchdog, &QTimer::timeout, this, [this, download] {
+        qCWarning(lcFpTransfers) << "Download" << download->transferId << download->relPath << "made no progress for"
+                                 << download->watchdog->interval() << "ms";
+        if (credentialsPending(download->account)) {
+            complete(download, {ErrorCode::NotAuthenticated, tr("The download is waiting for credentials"), {}});
+        } else {
+            complete(download, {ErrorCode::ServerUnreachable, tr("Connection timed out"), {}});
+        }
+    });
+    download->watchdog->start();
+
     job->start();
 }
 
@@ -371,9 +415,6 @@ void TransferManager::onDownloadFinished(Download *download)
 {
     GETFileJob *job = download->job;
     Q_ASSERT(job);
-    // the job is done: nothing more to abort
-    job->disconnect(this);
-    download->job.clear();
 
     QNetworkReply *reply = job->reply();
     const int httpStatus = job->httpStatusCode();
@@ -393,6 +434,20 @@ void TransferManager::onDownloadFinished(Download *download)
         }
         qCWarning(lcFpTransfers) << "Download" << download->transferId << download->relPath << "failed:" << httpStatus << error.message;
         complete(download, error);
+        return;
+    }
+
+    // NoError is not success: the AccessManager doesn't follow redirects, and GETFileJob writes
+    // nothing for a 3xx
+    if (httpStatus / 100 != 2) {
+        const Error error = errorForFailedRequest(QNetworkReply::NoError, httpStatus, false,
+            tr("Unexpected reply %1 from the server (Location: %2)").arg(QString::number(httpStatus), QString::fromUtf8(reply->rawHeader("Location"))));
+        qCWarning(lcFpTransfers) << "Download" << download->transferId << download->relPath << "failed:" << error.message;
+        complete(download, error);
+        return;
+    }
+    if (job->etag().isEmpty()) {
+        complete(download, {ErrorCode::CannotSynchronize, tr("No E-Tag received from server, check Proxy/Gateway"), {}});
         return;
     }
 
@@ -444,15 +499,37 @@ void TransferManager::complete(Download *download, const Error &error, const QSt
         return;
     }
 
-    if (auto job = owned->job.data()) {
-        // still running (cancel, abortAll): abort first, it may still write into the file
+    disconnect(owned->authFailedConnection);
+    if (owned->watchdog) {
+        // we may be inside its timeout()
+        owned->watchdog->disconnect(this);
+        owned->watchdog->stop();
+        owned->watchdog->deleteLater();
+    }
+
+    QPointer<GETFileJob> job = owned->job;
+    if (job) {
         job->disconnect(this);
-        owned->job.clear();
+        // a running request finishes synchronously (GETFileJob may still write its tail into the
+        // file); a reply that already finished, e.g. a 401 parked in the JobQueue, ignores this
         job->abort();
     }
     // closes the descriptor
     owned->file->close();
-    owned->file.reset();
+    if (job) {
+        // GETFileJob doesn't own its device: keep the (closed) file alive for as long as the job,
+        // which a JobQueue retry could still make write into it
+        owned->file.release()->setParent(job);
+        if (_jobCallbackDepth > 0) {
+            // inside a network job's signal: deleting a job there is a use after free
+            job->deleteLater();
+        } else {
+            // at once, so that a parked job is gone from the JobQueue before it can be retried
+            delete job.data();
+        }
+    } else {
+        owned->file.reset();
+    }
 
     auto completion = std::move(owned->completion);
     owned.reset();
@@ -462,5 +539,19 @@ void TransferManager::complete(Download *download, const Error &error, const QSt
     completion(error, etag, size, mtime, checksum);
     if (self) {
         startQueued();
+    }
+}
+
+TransferManager::JobCallbackScope::JobCallbackScope(TransferManager *manager)
+    : _manager(manager)
+{
+    ++manager->_jobCallbackDepth;
+}
+
+TransferManager::JobCallbackScope::~JobCallbackScope()
+{
+    // the callback may have destroyed the manager
+    if (_manager) {
+        --_manager->_jobCallbackDepth;
     }
 }
