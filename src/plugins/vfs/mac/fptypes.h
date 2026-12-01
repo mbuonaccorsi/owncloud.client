@@ -153,6 +153,43 @@ inline QString accountDataDir(const QUuid &accountUuid)
     return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/');
 }
 
+/** The page token of enumerateItems: "<storeUuid>|<startSeq>|<lastId>".
+ *
+ * startSeq is ItemStore::currentSeq() when the first page was served; lastId is
+ * the id of the last item of the previous page (keyset paging, ItemStore::children()
+ * and workingSet()). lastId is last, so it may contain any character.
+ */
+inline QByteArray encodePageToken(const QByteArray &storeUuid, qint64 startSeq, const QString &lastId)
+{
+    return storeUuid + '|' + QByteArray::number(startSeq) + '|' + lastId.toUtf8();
+}
+
+/** Splits a page token from encodePageToken().
+ *
+ * false when malformed; the caller replies ErrorCode::PageExpired then, and also
+ * when storeUuid is not the store's.
+ */
+inline bool decodePageToken(const QByteArray &token, QByteArray *storeUuid, qint64 *startSeq, QString *lastId)
+{
+    const auto first = token.indexOf('|');
+    if (first <= 0) {
+        return false;
+    }
+    const auto second = token.indexOf('|', first + 1);
+    if (second < 0) {
+        return false;
+    }
+    bool ok = false;
+    const qint64 seq = token.mid(first + 1, second - first - 1).toLongLong(&ok);
+    if (!ok || seq < 0) {
+        return false;
+    }
+    *storeUuid = token.left(first);
+    *startSeq = seq;
+    *lastId = QString::fromUtf8(token.mid(second + 1));
+    return true;
+}
+
 /// Mirrors NSFileProviderItemFields (raw NSUInteger on the wire).
 namespace ItemField {
     constexpr quint64 Contents = 1ull << 0;

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/ownsql.h"
 #include "common/pinstate.h"
 #include "common/result.h"
 #include "common/vfs.h"
@@ -15,6 +16,8 @@
 #include <QUrl>
 
 #include <optional>
+
+class TestItemStore;
 
 namespace OCC::FileProvider {
 
@@ -96,21 +99,31 @@ struct ChangeBatch
  * Main-thread only; not thread-safe (SQLite opened NOMUTEX).
  *
  * Sync anchors are "<store_uuid>|<change_seq>". Every wire-visible change
- * takes the next sequence number. Wire-visible are the server columns plus pin,
- * metaRev and deleted; childrenEtag and materialized are not, and neither is a
- * change of a directory's etag alone (a directory's etag is part of no item
- * version, see itemconversion.h).
+ * takes the next sequence number. Wire-visible are:
+ * - files: the server columns plus pin, metaRev and deleted;
+ * - directories: name, parentId, perms, shared, isDir, pin, metaRev and deleted.
+ *   A directory's etag, size and mtime are stored but never take a sequence
+ *   number (they change with everything below it; toItem() sends size 0 and the
+ *   stored mtime best-effort, see itemconversion.h).
+ * childrenEtag and materialized are never wire-visible.
  *
  * Write methods outside a Transaction run in their own implicit transaction.
  * Methods returning a sequence number return the new change_seq, 0 when nothing
  * wire-visible changed, and -1 on a database error.
+ *
+ * Paging is keyset paging on id: children() and workingSet() return the rows
+ * with id > afterId in id order, so a row deleted between two pages shifts
+ * nothing. See encodePageToken() in fptypes.h.
  */
 class ItemStore
 {
 public:
     /** RAII transaction: commit() or the destructor issues ROLLBACK.
      *
-     * Not nestable; one at a time per store.
+     * Not nestable; one at a time per store. After a failed statement inside it,
+     * read or write (SQLite may already have rolled back), every further write is refused
+     * (-1 / false) until the Transaction ends, and commit() rolls back and
+     * returns false: nothing of the transaction persists.
      */
     class Transaction
     {
@@ -118,7 +131,7 @@ public:
         explicit Transaction(ItemStore &store);
         ~Transaction();
 
-        /// Commits; false on a database error (the transaction is then rolled back).
+        /// Commits; false on a database error or an earlier failed write (the transaction is then rolled back).
         [[nodiscard]] bool commit();
 
         Q_DISABLE_COPY_MOVE(Transaction)
@@ -137,8 +150,13 @@ public:
 
     /** Opens or creates the store at path, creating or migrating the schema.
      *
-     * A file that fails the integrity check is deleted and recreated by
-     * SqlDatabase; the store is then fresh (isFresh()) with a new store uuid.
+     * The store is recreated fresh (isFresh(), new store uuid) when:
+     * - the file fails the integrity check (SqlDatabase deletes it);
+     * - its schema version is newer than this build supports, or its meta row
+     *   is unreadable: the file and its -wal and -shm are deleted.
+     * An older schema version is migrated in place. Any other failure (cannot
+     * create the directory, I/O error, locked database) returns the error and
+     * deletes nothing.
      */
     [[nodiscard]] Result<void, QString> open(const QString &path);
     void close();
@@ -146,16 +164,18 @@ public:
     /// The last open() created a new database (new store uuid; all old anchors are expired).
     bool isFresh() const;
     QString storeUuid() const;
+    /// The last change_seq taken (the one in currentAnchor()); -1 when not open.
+    qint64 currentSeq() const;
 
     // Reads
 
     std::optional<StoredItem> item(const QString &id, bool includeDeleted = false);
-    /// Non-deleted children ordered by name, for paging.
-    QList<StoredItem> children(const QString &parentId, int offset, int limit);
+    /// Non-deleted children with id > afterId, ordered by id; empty afterId = first page. limit < 0: all.
+    QList<StoredItem> children(const QString &parentId, const QString &afterId, int limit);
     /// The non-deleted child with exactly this name.
     std::optional<StoredItem> childByName(const QString &parentId, const QString &name);
-    /// All non-deleted items in a stable order, for paging.
-    QList<StoredItem> workingSet(int offset, int limit);
+    /// All non-deleted items with id > afterId, ordered by id; empty afterId = first page. limit < 0: all.
+    QList<StoredItem> workingSet(const QString &afterId, int limit);
 
     // Writes
 
@@ -164,13 +184,16 @@ public:
      * For an existing row the local columns are kept, except that deleted is
      * cleared; a new row gets the local column defaults. Takes a new change_seq
      * only when a wire-visible field changed (also: a tombstone revived). A
-     * directory whose etag alone changed is stored and returns 0.
+     * directory whose etag, size or mtime alone changed is stored and returns 0.
      * Returns the sequence number, see the class documentation.
      */
     qint64 upsert(const StoredItem &item);
     /// Marks one item deleted. Returns the sequence number (0: already deleted or unknown).
     qint64 tombstone(const QString &id);
-    /// Marks id and all its descendants deleted; returns the number of rows tombstoned, -1 on error.
+    /** Marks id and all its descendants deleted, one change_seq per row actually tombstoned.
+     *
+     * Walks through rows that are already tombstoned. Returns the number of rows tombstoned, -1 on error.
+     */
     int tombstoneSubtree(const QString &id);
     /// Records the etag the directory's children were listed at. Not wire-visible.
     bool setChildrenEtag(const QString &id, const QString &etag);
@@ -212,6 +235,53 @@ public:
 
     /// Deletes tombstones with change_seq < belowSeq; anchors before that answer expired. Returns the count, -1 on error.
     int pruneTombstones(qint64 belowSeq);
+
+private:
+    friend class ::TestItemStore;
+
+    /// Joins the caller's Transaction, or runs a write in its own.
+    class ImplicitTransaction;
+    enum class MetaState { Ok, Unreadable, Error };
+
+    bool beginTransaction();
+    bool commitTransaction();
+    void rollbackTransaction();
+
+    /// Statement wrappers: a failure fails the current Transaction (statementFailed()).
+    bool prepare(SqlQuery &query, const QByteArray &sql);
+    SqlQuery::NextResult step(SqlQuery &query);
+    bool run(SqlQuery &query);
+    void statementFailed();
+    /// Appends every row of an executed SELECT of the item columns to out; false on a database error.
+    bool readItems(SqlQuery &query, QList<StoredItem> *out);
+    /// The first column of every row; nullopt on a database error.
+    std::optional<QStringList> readStrings(SqlQuery &query);
+
+    Result<void, QString> openDatabase(const QString &path);
+    Result<void, QString> recreate(const QString &path);
+    bool setPragmas();
+    bool createSchema();
+    MetaState loadMeta(qint64 *schemaVersion);
+
+    /// The next change_seq, taken; -1 on error. Call inside a transaction.
+    qint64 takeSeq();
+    /// Re-reads the cached last change_seq from the database (after a rollback).
+    void reloadSeq();
+    /// false on a database error; out is nullopt for an unknown id.
+    bool loadItem(const QString &id, bool includeDeleted, std::optional<StoredItem> *out);
+    /// Tombstones the rows with these ids, one change_seq each; the count, -1 on error.
+    int tombstoneIds(const QStringList &ids);
+    /// The live ids of the subtree rooted at id (id included), walking through tombstones; nullopt on error.
+    std::optional<QStringList> liveSubtreeIds(const QString &id);
+
+    SqlDatabase _db;
+    QString _storeUuid;
+    bool _fresh = false;
+    bool _inTransaction = false;
+    /// A write failed inside the current Transaction.
+    bool _transactionFailed = false;
+    /// The last change_seq taken, cached for the const currentSeq().
+    qint64 _lastSeq = -1;
 };
 
 } // namespace OCC::FileProvider

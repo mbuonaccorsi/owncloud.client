@@ -18,6 +18,10 @@
  * - directories: contentVersion = "d"; metadataVersion = "d:" + metaRev
  *   (a directory's etag is part of no version).
  *
+ * Directories: size is always 0 and mtime is the stored one, best-effort.
+ * Directory size/mtime never trigger an update: ItemStore takes no change_seq
+ * for a directory's etag, size or mtime alone.
+ *
  * Capabilities (plan §2.3), from perms (RemotePermissions::fromServerString,
  * so an empty perms string grants nothing):
  * - every item: AllowsReading, plus AllowsContentEnumerating for directories

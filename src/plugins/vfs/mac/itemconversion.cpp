@@ -24,7 +24,8 @@ Item toItem(const StoredItem &item, bool writable)
     out.parentId = item.parentId;
     out.name = item.name;
     out.isDir = item.isDir;
-    out.size = item.size;
+    // a directory's size and mtime never trigger an update (ItemStore), so the size is not sent
+    out.size = item.isDir ? 0 : item.size;
     out.mtime = item.mtime;
     const auto version = versionOf(item);
     out.contentVersion = version.contentVersion;
