@@ -151,6 +151,13 @@ if(APPLE)
     if(NOT OC_CODESIGN_IDENTITY STREQUAL "-" AND OC_EFFECTIVE_DEVELOPMENT_TEAM STREQUAL "")
         message(WARNING "OC_CODESIGN_IDENTITY is '${OC_CODESIGN_IDENTITY}' but no development team is set: set OC_DEVELOPMENT_TEAM or SOCKETAPI_TEAM_IDENTIFIER_PREFIX")
     endif()
+    # the team the app and the File Provider extension require of each other's signature:
+    # none when signing ad hoc, whose signatures carry no team
+    if(OC_CODESIGN_IDENTITY STREQUAL "-")
+        set(OC_FP_PEER_TEAM "")
+    else()
+        set(OC_FP_PEER_TEAM "${OC_EFFECTIVE_DEVELOPMENT_TEAM}")
+    endif()
     if(BUILD_FILE_PROVIDER AND NOT "mac" IN_LIST VIRTUAL_FILE_SYSTEM_PLUGINS)
         # a normal variable shadowing the cache entry: switching the option off again leaves the cache untouched
         set(VIRTUAL_FILE_SYSTEM_PLUGINS ${VIRTUAL_FILE_SYSTEM_PLUGINS} mac)
