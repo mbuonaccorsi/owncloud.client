@@ -36,6 +36,6 @@
 	<key>OCFPAppBundleIdentifier</key>
 	<string>$(OC_APPLICATION_REV_DOMAIN)</string>
 	<key>OCFPTeamIdentifier</key>
-	<string>$(DEVELOPMENT_TEAM)</string>
+	<string>$(OC_FP_PEER_TEAM_ID)</string>
 </dict>
 </plist>

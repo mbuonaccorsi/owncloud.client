@@ -10,8 +10,14 @@
 # extensions and relinks the app, so sign again after building.
 # Release signing and notarisation are not done here.
 
-set(OC_MAC_DEV_SIGN_ENTITLEMENTS_DIR "${CMAKE_BINARY_DIR}/mac_sign_dev")
+include_guard(GLOBAL)
 
+# global, for oc_mac_dev_sign_appex calls from any directory
+set(OC_MAC_DEV_SIGN_ENTITLEMENTS_DIR "${CMAKE_BINARY_DIR}/mac_sign_dev" CACHE INTERNAL "")
+
+# written afresh on every configure: an extension no longer configured has no entitlements,
+# and sign_dev.sh refuses to sign it
+file(REMOVE_RECURSE "${OC_MAC_DEV_SIGN_ENTITLEMENTS_DIR}")
 configure_file("${PROJECT_SOURCE_DIR}/admin/osx/owncloud.entitlements.in" "${OC_MAC_DEV_SIGN_ENTITLEMENTS_DIR}/app.entitlements" @ONLY)
 
 add_custom_target(mac_sign_dev

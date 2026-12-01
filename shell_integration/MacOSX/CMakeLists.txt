@@ -38,6 +38,18 @@ oc_mac_dev_sign_appex(mac_overlayplugin FinderSyncExt "${CMAKE_SOURCE_DIR}/shell
 
 if(BUILD_FILE_PROVIDER)
     add_subdirectory(OwnCloudFileProvider)
+else()
+    # BUILD_FILE_PROVIDER switched off in an existing build dir: remove what earlier builds
+    # put into the bundle, so the app neither offers the mode nor gets the extension signed
+    set(_fp_plugin "${CMAKE_SHARED_MODULE_PREFIX}ownCloud_vfs_macfileprovider${CMAKE_SHARED_MODULE_SUFFIX}")
+    add_custom_target(mac_fileprovider_remove ALL
+        COMMAND ${CMAKE_COMMAND} -E rm -rf
+            "$<TARGET_BUNDLE_CONTENT_DIR:owncloud>/PlugIns/FileProviderExt.appex"
+            "$<TARGET_BUNDLE_CONTENT_DIR:owncloud>/PlugIns/${_fp_plugin}"
+            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_fp_plugin}"
+        VERBATIM)
+    add_dependencies(mac_fileprovider_remove owncloud)
+    add_dependencies(mac_sign_dev mac_fileprovider_remove)
 endif()
 
 endif()

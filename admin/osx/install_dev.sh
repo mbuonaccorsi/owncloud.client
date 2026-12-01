@@ -29,6 +29,7 @@ codesign --verify --strict --deep "$app" || die "$app is not validly signed; bui
 [ -d "$dest_dir" ] || die "no such directory: $dest_dir"
 dest="$dest_dir/$(basename "$app")"
 if [ -e "$dest" ]; then
+    [ "$(/bin/realpath "$dest")" != "$(/bin/realpath "$app")" ] || die "$app is already at $dest; install from the build directory"
     installed_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dest/Contents/Info.plist" 2>/dev/null || true)"
     [ "$installed_id" = "$bundle_id" ] || die "$dest exists and is not $bundle_id (it is '${installed_id}'); not replacing it"
     rm -rf "$dest"

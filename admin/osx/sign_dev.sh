@@ -26,17 +26,34 @@ entitlements_dir="$3"
 [ -f "$entitlements_dir/app.entitlements" ] || die "missing $entitlements_dir/app.entitlements"
 main_executable="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
 
+shopt -s nullglob
+
+# Checked before anything is signed:
+# - every extension has configured entitlements (one without is left over from an earlier
+#   configuration, e.g. BUILD_FILE_PROVIDER switched off);
+# - an extension built with a peer team (OCFPTeamIdentifier, empty when built for ad hoc
+#   signing) requires the app's signature to carry that team, and the app requires the
+#   extension's: the signing identity has to be the one the build was configured with.
+for appex in "$app"/Contents/PlugIns/*.appex; do
+    name="$(basename "$appex" .appex)"
+    [ -f "$entitlements_dir/$name.entitlements" ] || die "no entitlements for $name.appex in $entitlements_dir: it isn't part of this configuration"
+    peer_team="$(/usr/libexec/PlistBuddy -c 'Print :OCFPTeamIdentifier' "$appex/Contents/Info.plist" 2>/dev/null)" || continue
+    if [ "$identity" = "-" ] && [ -n "$peer_team" ]; then
+        die "$(basename "$appex") was built to require team $peer_team, but the identity is ad hoc; reconfigure with the same OC_CODESIGN_IDENTITY you sign with, then build again"
+    fi
+    if [ "$identity" != "-" ] && [ -z "$peer_team" ]; then
+        die "$(basename "$appex") was built for ad hoc signing (no peer team), but the identity is '$identity'; reconfigure with the same OC_CODESIGN_IDENTITY you sign with, then build again"
+    fi
+done
+
 sign() {
     echo "Signing $1"
     codesign --force --sign "$identity" --timestamp=none "${@:2}" "$1"
 }
 
-shopt -s nullglob
-
 # 1. App extensions. Re-signing drops their entitlements, so each gets its own back.
 for appex in "$app"/Contents/PlugIns/*.appex; do
     name="$(basename "$appex" .appex)"
-    [ -f "$entitlements_dir/$name.entitlements" ] || die "no entitlements for $name.appex in $entitlements_dir"
     sign "$appex" --entitlements "$entitlements_dir/$name.entitlements"
 done
 

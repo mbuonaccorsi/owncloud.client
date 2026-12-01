@@ -25,6 +25,7 @@ add_custom_target(mac_fileprovider ALL
         "MARKETING_VERSION=${MIRALL_VERSION_STRING}"
         "CURRENT_PROJECT_VERSION=${MIRALL_VERSION_FULL}"
         "DEVELOPMENT_TEAM=${OC_EFFECTIVE_DEVELOPMENT_TEAM}"
+        "OC_FP_PEER_TEAM_ID=${OC_FP_PEER_TEAM}"
         "CODE_SIGN_IDENTITY=-"
         "CODE_SIGN_ENTITLEMENTS=${CMAKE_CURRENT_BINARY_DIR}/FileProviderExt.entitlements"
     COMMENT "Building the File Provider extension"

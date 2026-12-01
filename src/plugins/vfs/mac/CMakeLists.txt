@@ -48,7 +48,7 @@ if(APPLE)
     target_compile_definitions(vfs_plugin_mac_static PUBLIC
         OC_FP_APP_GROUP="${SOCKETAPI_TEAM_IDENTIFIER_PREFIX}${APPLICATION_REV_DOMAIN}"
         OC_FP_EXTENSION_BUNDLE_ID="${APPLICATION_REV_DOMAIN}.FileProviderExt"
-        OC_FP_TEAM_ID="${OC_EFFECTIVE_DEVELOPMENT_TEAM}"
+        OC_FP_TEAM_ID="${OC_FP_PEER_TEAM}"
     )
 
     target_link_libraries(vfs_plugin_mac_static PUBLIC
