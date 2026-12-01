@@ -507,7 +507,10 @@ void FolderMan::onSpacesAdded(const QUuid &accountId, QList<GraphApi::Space *> s
         for (GraphApi::Space *newSpace : newUnsyncedSpaces) {
             if (useFileProvider && VfsPluginManager::instance().preferredVfsModeForNewFolders() != Vfs::MacFileProvider) {
                 qCWarning(lcFolderMan) << "Not adding a sync connection for newly discovered space" << newSpace->displayName()
-                                       << ": the account uses the File Provider, which is not available";
+                                       << ": the account uses the File Provider, which is not available. It is offered as unsynced instead";
+                // as with the default theme: listed and counted, so the user can add it once the plugin is back
+                // (spaces with a kept File Provider definition were taken out of newUnsyncedSpaces above)
+                _unsyncedSpaces[accountId].insert(newSpace->id(), newSpace);
                 continue;
             }
             qCInfo(lcFolderMan) << "Adding sync connection for newly discovered space" << newSpace->displayName();
