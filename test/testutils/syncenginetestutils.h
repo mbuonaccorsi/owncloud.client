@@ -505,6 +505,7 @@ private:
     QHash<QString, int> _errorPaths;
     // monitor requests and optionally provide custom replies
     Override _override;
+    bool _honourIfMatch = false;
 
 public:
     FakeAM(QObject *parent);
@@ -517,6 +518,14 @@ public:
     QHash<QString, int> &errorPaths() { return _errorPaths; }
 
     void setOverride(const Override &override) { _override = override; }
+
+    /**
+     * When enabled, a PUT with an If-Match header gets a 412 unless the target exists and its etag
+     * matches (quotes ignored; "*" matches any existing file). Off by default: existing tests send
+     * If-Match with etags the fake server doesn't track.
+     */
+    void setHonourIfMatch(bool honour) { _honourIfMatch = honour; }
+    bool honourIfMatch() const { return _honourIfMatch; }
 
 protected:
     QNetworkReply *createRequest(Operation op, const QNetworkRequest &request,

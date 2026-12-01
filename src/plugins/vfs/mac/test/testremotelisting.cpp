@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 ownCloud GmbH
+
+#include "remotelisting.h"
+
+#include "testutils/syncenginetestutils.h"
+#include "testutils/testutils.h"
+
+#include <QtTest>
+
+using namespace OCC;
+using namespace OCC::FileProvider;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Outcome
+{
+    int calls = 0;
+    Error error;
+    RemoteItem self;
+    QList<RemoteItem> children;
+};
+
+FakeAM *fakeAm(Account *account)
+{
+    return static_cast<FakeAM *>(account->accessManager());
+}
+
+RemoteListingJob *startListing(Account *account, const QUrl &davUrl, const QString &relPath, PropfindJob::Depth depth, Outcome &outcome)
+{
+    auto job = new RemoteListingJob(account, davUrl, relPath, depth);
+    QObject::connect(job, &RemoteListingJob::finished, [&outcome](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) {
+        ++outcome.calls;
+        outcome.error = error;
+        outcome.self = self;
+        outcome.children = children;
+    });
+    job->start();
+    return job;
+}
+
+/// Lists and waits for finished(); then gives a stray second emission a chance to show up.
+Outcome list(Account *account, const QUrl &davUrl, const QString &relPath, PropfindJob::Depth depth)
+{
+    Outcome outcome;
+    startListing(account, davUrl, relPath, depth, outcome);
+    if (!QTest::qWaitFor([&] { return outcome.calls > 0; }, 10s)) {
+        qWarning() << "listing of" << relPath << "never finished";
+    }
+    QTest::qWait(20);
+    return outcome;
+}
+
+const RemoteItem *childNamed(const Outcome &outcome, const QString &name)
+{
+    for (const auto &child : outcome.children) {
+        if (child.name == name) {
+            return &child;
+        }
+    }
+    return nullptr;
+}
+
+/// A reply with a fixed status, headers and body.
+class ScriptedReply : public FakeReply
+{
+public:
+    ScriptedReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, int status, const QByteArray &body,
+        const QList<std::pair<QByteArray, QByteArray>> &headers)
+        : FakeReply(parent)
+        , _body(body)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setOperation(op);
+        open(QIODevice::ReadOnly);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+        for (const auto &[name, value] : headers) {
+            setRawHeader(name, value);
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                Q_EMIT metaDataChanged();
+                if (bytesAvailable()) {
+                    Q_EMIT readyRead();
+                }
+                checkedFinished();
+            },
+            Qt::QueuedConnection);
+    }
+
+    qint64 readData(char *buf, qint64 max) override
+    {
+        max = std::min<qint64>(max, _body.size());
+        memcpy(buf, _body.constData(), max);
+        _body.remove(0, max);
+        return max;
+    }
+    qint64 bytesAvailable() const override { return _body.size() + QIODevice::bytesAvailable(); }
+
+private:
+    QByteArray _body;
+};
+
+ScriptedReply *multistatus(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, const QByteArray &body,
+    const QByteArray &contentType = QByteArrayLiteral("application/xml; charset=utf-8"))
+{
+    return new ScriptedReply(op, request, parent, 207, body, {{"Content-Type", contentType}});
+}
+
+QByteArray response(const QByteArray &href, const QByteArray &props)
+{
+    return "<d:response><d:href>" + href + "</d:href><d:propstat><d:prop>" + props
+        + "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+}
+
+QByteArray multistatusBody(const QByteArray &responses)
+{
+    return "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">" + responses
+        + "</d:multistatus>";
+}
+
+}
+
+class TestRemoteListing : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void testDepthOneParsesSelfAndChildren()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        auto &remote = fakeAm(account)->currentRemoteState();
+        remote.setModTime(QStringLiteral("A/a1"), QDateTime::fromSecsSinceEpoch(1700000000, QTimeZone::UTC));
+
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+
+        // the self entry is kept, with its id and etag
+        const FileInfo *dirA = remote.find(QStringLiteral("A"));
+        QCOMPARE(outcome.self.id, QString::fromUtf8(dirA->fileId));
+        QCOMPARE(outcome.self.etag, QString::fromUtf8(dirA->etag));
+        QCOMPARE(outcome.self.name, QStringLiteral("A"));
+        QVERIFY(outcome.self.isDir);
+        QCOMPARE(outcome.self.size, 0);
+
+        QCOMPARE(outcome.children.size(), 2);
+        const auto a1 = childNamed(outcome, QStringLiteral("a1"));
+        QVERIFY(a1);
+        const FileInfo *fileA1 = remote.find(QStringLiteral("A/a1"));
+        QCOMPARE(a1->id, QString::fromUtf8(fileA1->fileId));
+        QCOMPARE(a1->etag, QString::fromUtf8(fileA1->etag));
+        QVERIFY(!a1->isDir);
+        QCOMPARE(a1->size, 4);
+        QCOMPARE(a1->mtime, 1700000000);
+        QVERIFY(!a1->shared);
+        QCOMPARE(a1->perms, RemotePermissions::fromServerString(QStringLiteral("RDNVCKW")));
+        QVERIFY(childNamed(outcome, QStringLiteral("a2")));
+    }
+
+    void testRootAndSharedEntries()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+
+        const auto outcome = list(account, account->davUrl(), QString(), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        // the base URL itself: no name
+        QCOMPARE(outcome.self.name, QString());
+        QCOMPARE(outcome.self.id, QString::fromUtf8(fakeAm(account)->currentRemoteState().fileId));
+        QCOMPARE(outcome.children.size(), 4);
+        const auto s = childNamed(outcome, QStringLiteral("S"));
+        QVERIFY(s);
+        QVERIFY(s->isDir);
+        QVERIFY(s->shared);
+        QVERIFY(!childNamed(outcome, QStringLiteral("A"))->shared);
+    }
+
+    void testDepthZero()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        QByteArray depthHeader;
+        QByteArray body;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *device) -> QNetworkReply * {
+            depthHeader = request.rawHeader("Depth");
+            body = device ? device->peek(device->size()) : QByteArray();
+            return nullptr;
+        });
+
+        // leading and trailing slashes are tolerated
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("/B/b1/"), PropfindJob::Depth::Zero);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(depthHeader, QByteArrayLiteral("0"));
+        QCOMPARE(outcome.self.name, QStringLiteral("b1"));
+        QCOMPARE(outcome.self.id, QString::fromUtf8(fakeAm(account)->currentRemoteState().find(QStringLiteral("B/b1"))->fileId));
+        QCOMPARE(outcome.self.size, 16);
+        QVERIFY(outcome.children.isEmpty());
+
+        // the property set of discoveryphase.cpp
+        for (const auto &property : {"<d:resourcetype/>", "<d:getlastmodified/>", "<d:getcontentlength/>", "<d:getetag/>",
+                 "<id xmlns=\"http://owncloud.org/ns\"/>", "<permissions xmlns=\"http://owncloud.org/ns\"/>",
+                 "<checksums xmlns=\"http://owncloud.org/ns\"/>", "<share-types xmlns=\"http://owncloud.org/ns\"/>",
+                 "<downloadURL xmlns=\"http://owncloud.org/ns\"/>", "<dDC xmlns=\"http://owncloud.org/ns\"/>"}) {
+            QVERIFY2(body.contains(property), property);
+        }
+    }
+
+    void testSpaceHrefPrefixIsStripped()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        // a Space WebDAV URL: hrefs carry the full, percent-encoded server path
+        const QUrl spaceUrl(QStringLiteral("http://localhost/dav/spaces/storage%24space"));
+        QUrl requested;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            requested = request.url();
+            const QByteArray prefix = "/dav/spaces/storage%24space/Docs";
+            return multistatus(op, request, fakeAm(account),
+                multistatusBody(response(prefix + "/", "<d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"dir-etag\"</d:getetag><oc:id>dir-id</oc:id>")
+                    + response(prefix + "/with%20space.txt",
+                        "<d:resourcetype/><d:getetag>\"f-etag\"</d:getetag><oc:id>f-id</oc:id><d:getcontentlength>12</d:getcontentlength>"
+                        "<oc:checksums><oc:checksum>ADLER32:1 SHA1:abc MD5:def</oc:checksum></oc:checksums>"
+                        "<oc:permissions>RDNVW</oc:permissions><oc:share-types><oc:share-type>0</oc:share-type></oc:share-types>"
+                        "<d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>")
+                    + response(prefix + "/sub/", "<d:resourcetype><d:collection/></d:resourcetype><oc:id>sub-id</oc:id><d:getcontentlength>99</d:getcontentlength>")
+                    // without an oc:id: skipped
+                    + response(prefix + "/no-id", "<d:resourcetype/>")));
+        });
+
+        const auto outcome = list(account, spaceUrl, QStringLiteral("Docs"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(requested.path(), QStringLiteral("/dav/spaces/storage$space/Docs"));
+        QCOMPARE(outcome.self.name, QStringLiteral("Docs"));
+        QCOMPARE(outcome.self.id, QStringLiteral("dir-id"));
+        QCOMPARE(outcome.self.etag, QStringLiteral("dir-etag"));
+        QCOMPARE(outcome.children.size(), 2);
+
+        const auto file = childNamed(outcome, QStringLiteral("with space.txt"));
+        QVERIFY(file);
+        QCOMPARE(file->id, QStringLiteral("f-id"));
+        QCOMPARE(file->etag, QStringLiteral("f-etag"));
+        QCOMPARE(file->size, 12);
+        QCOMPARE(file->checksumHeader, QByteArrayLiteral("SHA1:abc"));
+        QCOMPARE(file->mtime, 1700000000);
+        QVERIFY(file->shared);
+        QVERIFY(file->perms.hasPermission(RemotePermissions::IsShared));
+        QVERIFY(file->perms.hasPermission(RemotePermissions::CanWrite));
+
+        const auto sub = childNamed(outcome, QStringLiteral("sub"));
+        QVERIFY(sub);
+        QVERIFY(sub->isDir);
+        QCOMPARE(sub->size, 0);
+    }
+
+    void testSpaceRootSelfEntry()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        const QUrl spaceUrl(QStringLiteral("http://localhost/dav/spaces/space-id/"));
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return multistatus(op, request, fakeAm(account),
+                multistatusBody(response("/dav/spaces/space-id/", "<d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"root-etag\"</d:getetag><oc:id>root-id</oc:id>")
+                    + response("/dav/spaces/space-id/a", "<d:resourcetype/><oc:id>a-id</oc:id>")));
+        });
+
+        const auto outcome = list(account, spaceUrl, QString(), PropfindJob::Depth::One);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.self.id, QStringLiteral("root-id"));
+        QCOMPARE(outcome.self.etag, QStringLiteral("root-etag"));
+        QCOMPARE(outcome.self.name, QString());
+        QCOMPARE(outcome.children.size(), 1);
+        QCOMPARE(outcome.children.first().name, QStringLiteral("a"));
+    }
+
+    void test404()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("missing"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::NoSuchItem);
+        QVERIFY(outcome.self.id.isEmpty());
+        QVERIFY(outcome.children.isEmpty());
+    }
+
+    void testHttpErrors_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("401") << 401 << ErrorCode::NotAuthenticated;
+        QTest::newRow("403") << 403 << ErrorCode::NotPermitted;
+        QTest::newRow("500") << 500 << ErrorCode::CannotSynchronize;
+        QTest::newRow("503") << 503 << ErrorCode::ServerUnreachable;
+    }
+
+    void testHttpErrors()
+    {
+        QFETCH(int, status);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->errorPaths().insert(QStringLiteral("A"), status);
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, expected);
+    }
+
+    void testServerUnreachable()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new FakeErrorReply(op, request, fakeAm(account), 0);
+            reply->setAttribute(QNetworkRequest::HttpStatusCodeAttribute, QVariant());
+            reply->setError(QNetworkReply::ConnectionRefusedError, QStringLiteral("Connection refused"));
+            return reply;
+        });
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+    }
+
+    void test207Errors_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::addColumn<QByteArray>("contentType");
+        const QByteArray xml = "application/xml; charset=utf-8";
+        QTest::newRow("wrong content type") << multistatusBody(response("/owncloud/remote.php/dav/files/admin/A", "<oc:id>x</oc:id>"))
+                                            << QByteArrayLiteral("text/html");
+        QTest::newRow("broken xml") << QByteArrayLiteral("<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>") << xml;
+        QTest::newRow("not a multistatus") << QByteArrayLiteral("<?xml version=\"1.0\"?><html/>") << xml;
+        QTest::newRow("no response") << multistatusBody({}) << xml;
+        QTest::newRow("self without id") << multistatusBody(response("/owncloud/remote.php/dav/files/admin/A", "<d:resourcetype/>")) << xml;
+        QTest::newRow("foreign href") << multistatusBody(response("/elsewhere/A", "<oc:id>x</oc:id>")) << xml;
+    }
+
+    void test207Errors()
+    {
+        QFETCH(QByteArray, body);
+        QFETCH(QByteArray, contentType);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return multistatus(op, request, fakeAm(account), body, contentType);
+        });
+        const auto outcome = list(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(!outcome.error.message.isEmpty());
+        QVERIFY(outcome.children.isEmpty());
+    }
+
+    void testAbort()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new FakeHangingReply(op, request, fakeAm(account));
+        });
+        Outcome outcome;
+        QPointer<RemoteListingJob> job = startListing(account, account->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
+        QTest::qWait(20);
+        QCOMPARE(outcome.calls, 0);
+        job->abort();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::Cancelled);
+        job->abort();
+        QTRY_VERIFY(!job);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testNeverSynchronous()
+    {
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        Outcome outcome;
+        // no account: still asynchronous
+        startListing(nullptr, accountState->account()->davUrl(), QStringLiteral("A"), PropfindJob::Depth::One, outcome);
+        QCOMPARE(outcome.calls, 0);
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+    }
+
+    void testErrorForFailedRequest()
+    {
+        const auto code = [](QNetworkReply::NetworkError error, int status, bool timedOut = false) {
+            return errorForFailedRequest(error, status, timedOut, QStringLiteral("msg")).code;
+        };
+        QCOMPARE(code(QNetworkReply::OperationCanceledError, 0, true), ErrorCode::ServerUnreachable);
+        QCOMPARE(code(QNetworkReply::AuthenticationRequiredError, 401), ErrorCode::NotAuthenticated);
+        QCOMPARE(code(QNetworkReply::AuthenticationRequiredError, 0), ErrorCode::NotAuthenticated);
+        QCOMPARE(code(QNetworkReply::ContentNotFoundError, 404), ErrorCode::NoSuchItem);
+        QCOMPARE(code(QNetworkReply::ContentGoneError, 410), ErrorCode::NoSuchItem);
+        QCOMPARE(code(QNetworkReply::ContentAccessDenied, 403), ErrorCode::NotPermitted);
+        QCOMPARE(code(QNetworkReply::UnknownContentError, 412), ErrorCode::VersionConflict);
+        QCOMPARE(code(QNetworkReply::UnknownServerError, 507), ErrorCode::InsufficientQuota);
+        QCOMPARE(code(QNetworkReply::ServiceUnavailableError, 503), ErrorCode::ServerUnreachable);
+        QCOMPARE(code(QNetworkReply::InternalServerError, 500), ErrorCode::CannotSynchronize);
+        QCOMPARE(code(QNetworkReply::HostNotFoundError, 0), ErrorCode::ServerUnreachable);
+        QCOMPARE(code(QNetworkReply::SslHandshakeFailedError, 0), ErrorCode::ServerUnreachable);
+        QCOMPARE(code(QNetworkReply::ProxyConnectionRefusedError, 0), ErrorCode::ServerUnreachable);
+        QCOMPARE(code(QNetworkReply::ProtocolFailure, 0), ErrorCode::CannotSynchronize);
+        QCOMPARE(errorForFailedRequest(QNetworkReply::ContentNotFoundError, 404, false, QStringLiteral("msg")).message, QStringLiteral("msg"));
+    }
+};
+
+QTEST_GUILESS_MAIN(TestRemoteListing)
+#include "testremotelisting.moc"
