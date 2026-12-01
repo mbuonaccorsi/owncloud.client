@@ -22,7 +22,7 @@ namespace OCC {
  * @brief The DeleteJob class
  * @ingroup libsync
  */
-class DeleteJob : public AbstractNetworkJob
+class OWNCLOUDSYNC_EXPORT DeleteJob : public AbstractNetworkJob
 {
     Q_OBJECT
 public:

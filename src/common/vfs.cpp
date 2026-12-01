@@ -50,6 +50,8 @@ Vfs::Mode Vfs::modeFromString(const QString &str)
         return Off;
     } else if (str == QLatin1String("wincfapi")) {
         return WindowsCfApi;
+    } else if (str == QLatin1String("macfileprovider")) {
+        return MacFileProvider;
     }
     return Off;
 }
@@ -62,6 +64,8 @@ QString Utility::enumToString(Vfs::Mode mode)
     switch (mode) {
     case Vfs::Mode::WindowsCfApi:
         return QStringLiteral("wincfapi");
+    case Vfs::Mode::MacFileProvider:
+        return QStringLiteral("macfileprovider");
     case Vfs::Mode::Off:
     default:
         return QStringLiteral("off");
@@ -96,6 +100,16 @@ void Vfs::start(const VfsSetupParams &params)
 {
     _setupParams = std::make_unique<VfsSetupParams>(params);
     startImpl(this->params());
+}
+
+QString Vfs::filesystemRoot() const
+{
+    return _setupParams ? _setupParams->filesystemPath : QString();
+}
+
+void Vfs::setHostState(HostState state)
+{
+    Q_UNUSED(state);
 }
 
 bool Vfs::setPinStateInDb(const QString &folderPath, PinState state)
@@ -142,6 +156,10 @@ void Vfs::wipeDehydratedVirtualFiles()
 {
     if (mode() == Vfs::Mode::Off) {
         // there are no placeholders
+        return;
+    }
+    if (!usesSyncEngine()) {
+        // the journal holds no placeholders, and the local files belong to the plugin
         return;
     }
     _setupParams->journal->getFilesBelowPath(QByteArray(), [&](const SyncJournalFileRecord &rec) {
@@ -231,6 +249,18 @@ Vfs::Mode OCC::VfsPluginManager::bestAvailableVfsMode() const
     // we should also take care to block loading the vfs plugin, below, if branding doesn't want to allow using vfs - be really consistent here.
     if (isVfsPluginAvailable(Vfs::WindowsCfApi)) {
         return Vfs::WindowsCfApi;
+    }
+
+    return Vfs::Off;
+}
+
+Vfs::Mode OCC::VfsPluginManager::preferredVfsModeForNewFolders() const
+{
+    if (isVfsPluginAvailable(Vfs::WindowsCfApi)) {
+        return Vfs::WindowsCfApi;
+    }
+    if (isVfsPluginAvailable(Vfs::MacFileProvider)) {
+        return Vfs::MacFileProvider;
     }
 
     return Vfs::Off;

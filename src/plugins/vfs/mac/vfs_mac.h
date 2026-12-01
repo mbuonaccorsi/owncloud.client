@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 ownCloud GmbH
+
+#pragma once
+
+#include "common/plugin.h"
+#include "common/vfs.h"
+
+#include <QObject>
+
+namespace OCC {
+
+/** Virtual files through Apple's File Provider.
+ *
+ * The folder's sync engine and journal stay idle (usesSyncEngine() is false):
+ * the Space is served to the File Provider extension of the account's domain,
+ * and the user works in filesystemRoot(), not in the folder's local path.
+ */
+class VfsMac : public Vfs
+{
+    Q_OBJECT
+
+public:
+    explicit VfsMac(QObject *parent = nullptr);
+    ~VfsMac() override;
+
+    Mode mode() const override;
+    bool usesSyncEngine() const override;
+    QString filesystemRoot() const override;
+    void setHostState(HostState state) override;
+
+    void stop() override;
+    void unregisterFolder() override;
+
+    bool socketApiPinStateActionsShown() const override;
+
+    Result<void, QString> createPlaceholder(const SyncFileItem &) override;
+
+    bool needsMetadataUpdate(const SyncFileItem &) override;
+    bool isDehydratedPlaceholder(const QString &) override;
+    bool statTypeVirtualFile(csync_file_stat_t *, void *) override;
+
+    bool setPinState(const QString &, PinState) override;
+    Optional<PinState> pinState(const QString &) override;
+    AvailabilityResult availability(const QString &) override;
+
+public Q_SLOTS:
+    void onFileStatusChanged(const QString &, SyncFileStatus) override;
+
+protected:
+    Result<ConvertToPlaceholderResult, QString> updateMetadata(const SyncFileItem &, const QString &, const QString &) override;
+    void startImpl(const VfsSetupParams &params) override;
+
+private:
+    QString _filesystemRoot;
+    HostState _hostState = HostState::Online;
+};
+
+} // namespace OCC

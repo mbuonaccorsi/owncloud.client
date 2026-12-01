@@ -138,6 +138,18 @@ if(APPLE)
 endif()
 
 if(APPLE)
+    option(BUILD_FILE_PROVIDER "Build the macOS File Provider virtual files plugin and extension (experimental)" OFF)
+    add_feature_info(FileProvider BUILD_FILE_PROVIDER "macOS File Provider virtual files (experimental)")
+    set(OC_CODESIGN_IDENTITY "-" CACHE STRING "Code signing identity for the development signing of the app and its extensions (- is ad hoc)")
+    string(REGEX REPLACE "\\.$" "" _oc_default_development_team "${SOCKETAPI_TEAM_IDENTIFIER_PREFIX}")
+    set(OC_DEVELOPMENT_TEAM "${_oc_default_development_team}" CACHE STRING "Apple development team id (defaults to SOCKETAPI_TEAM_IDENTIFIER_PREFIX without its trailing dot)")
+    if(BUILD_FILE_PROVIDER AND NOT "mac" IN_LIST VIRTUAL_FILE_SYSTEM_PLUGINS)
+        # a normal variable shadowing the cache entry: switching the option off again leaves the cache untouched
+        set(VIRTUAL_FILE_SYSTEM_PLUGINS ${VIRTUAL_FILE_SYSTEM_PLUGINS} mac)
+    endif()
+endif()
+
+if(APPLE)
     find_package(Sparkle REQUIRED)
 endif(APPLE)
 
