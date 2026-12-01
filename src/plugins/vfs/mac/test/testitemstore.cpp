@@ -92,6 +92,314 @@ QString rawQuery(const QString &path, const QByteArray &sql)
     return next.hasData ? query.stringValue(0) : QString();
 }
 
+
+/// A deterministic xorshift generator: the same seed gives the same sequence on every platform and Qt version.
+class Rng
+{
+public:
+    explicit Rng(quint64 seed)
+        : _state(seed * 0x9E3779B97F4A7C15ull + 0x1234567ull)
+    {
+        for (int i = 0; i < 8; ++i) {
+            next();
+        }
+    }
+    quint64 next()
+    {
+        _state ^= _state << 13;
+        _state ^= _state >> 7;
+        _state ^= _state << 17;
+        return _state;
+    }
+    int below(int n) { return static_cast<int>(next() % static_cast<quint64>(n)); }
+
+private:
+    quint64 _state;
+};
+
+/// What a client of the change feed holds: the wire-visible part of every item it knows.
+QString project(const StoredItem &i)
+{
+    // a directory's etag, size and mtime are not wire-visible (itemstore.h)
+    if (i.isDir) {
+        return QStringLiteral("D|%1|%2|%3|%4|%5|%6").arg(i.name, i.parentId, i.perms).arg(i.shared).arg(static_cast<int>(i.pin)).arg(i.metaRev);
+    }
+    return QStringLiteral("F|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10")
+        .arg(i.name, i.parentId, i.perms, i.etag, QString::fromLatin1(i.checksum))
+        .arg(i.size)
+        .arg(i.mtime)
+        .arg(i.shared)
+        .arg(static_cast<int>(i.pin))
+        .arg(i.metaRev);
+}
+
+QMap<QString, QString> projectAll(const QList<StoredItem> &items)
+{
+    QMap<QString, QString> out;
+    for (const auto &item : items) {
+        out.insert(item.id, project(item));
+    }
+    return out;
+}
+
+/** Applies a random series of store writes to a small tree in space A and mirrors them in a model.
+ *
+ * The model knows only parents and tombstones; the store is the thing under test.
+ * Ids: "root" (Space root), directories d0..d5, files f00..f13.
+ */
+class RandomTree
+{
+public:
+    RandomTree(ItemStore &store, quint64 seed)
+        : _store(store)
+        , _rng(seed)
+    {
+        for (int i = 0; i < 6; ++i) {
+            _pool.append(QStringLiteral("d%1").arg(i));
+        }
+        for (int i = 0; i < 14; ++i) {
+            _pool.append(QStringLiteral("f%1").arg(i, 2, 10, QLatin1Char('0')));
+        }
+        _parentOf.insert(QStringLiteral("root"), rootContainerId());
+        _store.upsert(makeItem(QStringLiteral("root"), rootContainerId(), QStringLiteral("Personal"), true));
+    }
+
+    const QStringList &pool() const { return _pool; }
+    Rng &rng() { return _rng; }
+
+    QStringList liveIds() const
+    {
+        QStringList out;
+        for (auto it = _parentOf.begin(); it != _parentOf.end(); ++it) {
+            if (!_dead.contains(it.key())) {
+                out.append(it.key());
+            }
+        }
+        return out;
+    }
+
+    /// The live children of parentId according to the model, ordered by id.
+    QStringList liveChildren(const QString &parentId) const
+    {
+        QStringList out;
+        for (auto it = _parentOf.begin(); it != _parentOf.end(); ++it) {
+            if (it.value() == parentId && !_dead.contains(it.key())) {
+                out.append(it.key());
+            }
+        }
+        return out;
+    }
+
+    /// The path the model expects, nullopt when the item or an ancestor is gone.
+    std::optional<QString> expectedPath(const QString &id) const
+    {
+        QStringList parts;
+        QString current = id;
+        while (true) {
+            if (!_parentOf.contains(current) || _dead.contains(current)) {
+                return {};
+            }
+            if (_parentOf.value(current) == rootContainerId()) {
+                return parts.join(QLatin1Char('/'));
+            }
+            parts.prepend(_names.value(current));
+            current = _parentOf.value(current);
+        }
+    }
+
+    /// One random write; the caller checks QTest::currentTestFailed().
+    void step()
+    {
+        const int r = _rng.below(100);
+        if (r < 45) {
+            upsertOne();
+        } else if (r < 55) {
+            const QString id = pick();
+            const qint64 seq = _store.tombstone(id);
+            const bool live = isLive(id);
+            QVERIFY2((live && seq > 0) || (!live && seq == 0), qPrintable(QStringLiteral("tombstone(%1) = %2").arg(id).arg(seq)));
+            _dead.insert(id);
+        } else if (r < 63) {
+            const QString id = pick();
+            const auto doomed = subtreeOf(id);
+            int expected = 0;
+            for (const auto &d : doomed) {
+                if (_parentOf.contains(d) && !_dead.contains(d)) {
+                    ++expected;
+                    _dead.insert(d);
+                }
+            }
+            const int count = _store.tombstoneSubtree(id);
+            QVERIFY2(count == expected, qPrintable(QStringLiteral("tombstoneSubtree(%1) = %2, expected %3").arg(id).arg(count).arg(expected)));
+        } else if (r < 73) {
+            const QString id = pick();
+            static const PinState pins[] = {PinState::Inherited, PinState::AlwaysLocal, PinState::OnlineOnly, PinState::Unspecified};
+            const qint64 seq = _store.setPin(id, pins[_rng.below(4)]);
+            QVERIFY2(seq >= 0 && (isLive(id) || seq == 0), qPrintable(QStringLiteral("setPin(%1) = %2").arg(id).arg(seq)));
+        } else if (r < 78) {
+            // not wire-visible
+            const qint64 before = _store.currentSeq();
+            _store.setChildrenEtag(pick(), QStringLiteral("ce%1").arg(++_counter));
+            QCOMPARE(_store.currentSeq(), before);
+        } else if (r < 83) {
+            const qint64 before = _store.currentSeq();
+            QSet<QString> ids;
+            for (const auto &id : _pool) {
+                if (_rng.below(3) == 0) {
+                    ids.insert(id);
+                }
+            }
+            QVERIFY(_store.setMaterialized(ids));
+            QCOMPARE(_store.currentSeq(), before);
+        } else {
+            // the Space root: built from the existing row, only etag and perms change
+            auto root = _store.item(QStringLiteral("root"));
+            QVERIFY(root);
+            root->etag = QStringLiteral("root-etag-%1").arg(++_counter);
+            if (_rng.below(2) == 0) {
+                root->perms = QStringLiteral("DNVCK") + QString::number(_counter % 3);
+            }
+            QVERIFY(_store.upsert(*root) >= 0);
+            QCOMPARE(_store.item(QStringLiteral("root"))->name, QStringLiteral("Personal"));
+        }
+    }
+
+private:
+    bool isLive(const QString &id) const { return _parentOf.contains(id) && !_dead.contains(id); }
+    QString pick() { return _pool.at(_rng.below(_pool.size())); }
+
+    /// id and every row below it, tombstoned rows included.
+    QStringList subtreeOf(const QString &id) const
+    {
+        QStringList out{id};
+        for (int i = 0; i < out.size(); ++i) {
+            for (auto it = _parentOf.begin(); it != _parentOf.end(); ++it) {
+                if (it.value() == out.at(i) && !out.contains(it.key())) {
+                    out.append(it.key());
+                }
+            }
+        }
+        return out;
+    }
+
+    void upsertOne()
+    {
+        const QString id = pick();
+        const bool isDir = id.startsWith(QLatin1Char('d'));
+        const auto existing = _store.item(id, /*includeDeleted=*/true);
+        QCOMPARE(existing.has_value(), _parentOf.contains(id));
+        StoredItem item = existing ? *existing : makeItem(id, QString(), QString(), isDir);
+
+        // the parent: the root or a live directory outside the item's own subtree
+        const auto below = subtreeOf(id);
+        QStringList candidates{QStringLiteral("root")};
+        for (const auto &d : _pool) {
+            if (d.startsWith(QLatin1Char('d')) && isLive(d) && !below.contains(d)) {
+                candidates.append(d);
+            }
+        }
+        if (existing && candidates.contains(existing->parentId) && _rng.below(2) == 0) {
+            item.parentId = existing->parentId;
+        } else {
+            item.parentId = candidates.at(_rng.below(candidates.size()));
+        }
+        switch (_rng.below(5)) {
+        case 0:
+            item.name = QStringLiteral("n%1").arg(++_counter);
+            break;
+        case 1:
+            item.etag = QStringLiteral("e%1").arg(++_counter);
+            item.size += 1;
+            item.mtime += 1;
+            break;
+        case 2:
+            item.perms = (_counter++ % 2) ? QStringLiteral("RW") : QStringLiteral("RWD");
+            break;
+        case 3:
+            item.shared = !item.shared;
+            break;
+        default:
+            break;
+        }
+        if (item.name.isEmpty()) {
+            item.name = QStringLiteral("n%1").arg(++_counter);
+        }
+        QVERIFY2(_store.upsert(item) >= 0, qPrintable(id));
+        _parentOf.insert(id, item.parentId);
+        _names.insert(id, item.name);
+        _dead.remove(id);
+    }
+
+    ItemStore &_store;
+    Rng _rng;
+    QStringList _pool;
+    QMap<QString, QString> _parentOf;
+    QMap<QString, QString> _names;
+    QSet<QString> _dead;
+    int _counter = 0;
+};
+
+/// The consumer of changesSince(): what the extension would hold after replaying the feed.
+struct FeedClient
+{
+    QByteArray anchor;
+    QMap<QString, QString> snapshot;
+
+    /// Pulls up to maxPages pages; returns false (with the reason in why) on a protocol violation.
+    bool pull(ItemStore &store, int limit, int maxPages, QString *why)
+    {
+        for (int page = 0; page < maxPages; ++page) {
+            const auto batch = store.changesSince(anchor, limit);
+            if (batch.expired) {
+                *why = QStringLiteral("expired");
+                return false;
+            }
+            if (batch.updated.size() + batch.deletedIds.size() > limit) {
+                *why = QStringLiteral("page larger than limit");
+                return false;
+            }
+            QSet<QString> seen;
+            for (const auto &item : batch.updated) {
+                if (seen.contains(item.id)) {
+                    *why = QStringLiteral("duplicate in batch: ") + item.id;
+                    return false;
+                }
+                seen.insert(item.id);
+            }
+            for (const auto &id : batch.deletedIds) {
+                if (seen.contains(id)) {
+                    *why = QStringLiteral("updated and deleted in one batch: ") + id;
+                    return false;
+                }
+                seen.insert(id);
+            }
+            if (seqOf(batch.newAnchor) < seqOf(anchor)) {
+                *why = QStringLiteral("anchor went backwards");
+                return false;
+            }
+            if (!batch.moreComing && batch.newAnchor != store.currentAnchor()) {
+                *why = QStringLiteral("a complete batch does not end at the current anchor");
+                return false;
+            }
+            if (batch.moreComing && batch.newAnchor == anchor) {
+                *why = QStringLiteral("no progress");
+                return false;
+            }
+            for (const auto &item : batch.updated) {
+                snapshot.insert(item.id, project(item));
+            }
+            for (const auto &id : batch.deletedIds) {
+                snapshot.remove(id);
+            }
+            anchor = batch.newAnchor;
+            if (!batch.moreComing) {
+                return true;
+            }
+        }
+        return true;
+    }
+};
+
 }
 
 class TestItemStore : public QObject
@@ -1307,6 +1615,228 @@ private Q_SLOTS:
         QCOMPARE(seqOf(_store->currentAnchor()), seqOf(anchor) + 2);
 
         QVERIFY(_store->removeSpace(QStringLiteral("unknown")));
+    }
+
+    // The change feed from a held anchor, read in small pages between random writes, must
+    // deliver everything: replaying it onto the client's snapshot gives the live working set.
+    void testChangeFeedReplayEqualsWorkingSet_data()
+    {
+        QTest::addColumn<int>("seed");
+        for (int seed = 1; seed <= 12; ++seed) {
+            QTest::newRow(qPrintable(QStringLiteral("seed %1").arg(seed))) << seed;
+        }
+    }
+
+    void testChangeFeedReplayEqualsWorkingSet()
+    {
+        QFETCH(int, seed);
+        RandomTree tree(*_store, static_cast<quint64>(seed));
+        FeedClient client;
+        client.anchor = _store->storeUuid().toUtf8() + "|0";
+        QString why;
+
+        const auto compareToStore = [&] {
+            QVERIFY2(client.pull(*_store, 1 + tree.rng().below(4), 1000, &why), qPrintable(why));
+            QCOMPARE(client.anchor, _store->currentAnchor());
+            const auto live = _store->workingSet(QString(), -1);
+            QCOMPARE(client.snapshot, projectAll(live));
+            QCOMPARE(sorted(idsOf(live)), sorted(tree.liveIds()));
+            // relativePath follows every ancestor move and tombstone
+            for (const auto &id : tree.pool() + QStringList{QStringLiteral("root")}) {
+                QCOMPARE(_store->relativePath(id), tree.expectedPath(id));
+            }
+        };
+
+        for (int i = 0; i < 400; ++i) {
+            tree.step();
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            const int r = tree.rng().below(8);
+            if (r < 3) {
+                // one small page only: the client lags behind the writes
+                QVERIFY2(client.pull(*_store, 1 + tree.rng().below(3), 1, &why), qPrintable(why));
+            } else if (r == 3 && i % 50 == 49) {
+                compareToStore();
+                if (QTest::currentTestFailed()) {
+                    return;
+                }
+            }
+        }
+        compareToStore();
+    }
+
+    // The File Provider protocol: enumerate by keyset pages, then ask for the changes since
+    // the anchor taken before the first page. Writes between the pages must not lose or
+    // duplicate anything: the enumeration plus the feed is the live set.
+    void testKeysetEnumerationInterleavedWithWrites_data()
+    {
+        QTest::addColumn<int>("seed");
+        QTest::addColumn<bool>("workingSet");
+        for (int seed = 1; seed <= 12; ++seed) {
+            QTest::newRow(qPrintable(QStringLiteral("workingSet seed %1").arg(seed))) << seed << true;
+            QTest::newRow(qPrintable(QStringLiteral("children seed %1").arg(seed))) << seed << false;
+        }
+    }
+
+    void testKeysetEnumerationInterleavedWithWrites()
+    {
+        QFETCH(int, seed);
+        QFETCH(bool, workingSet);
+        RandomTree tree(*_store, static_cast<quint64>(seed));
+        const QString parent = QStringLiteral("d0");
+        for (int i = 0; i < 80; ++i) {
+            tree.step();
+            QVERIFY(!QTest::currentTestFailed());
+        }
+        const auto read = [&](const QString &afterId, int limit) {
+            return workingSet ? _store->workingSet(afterId, limit) : _store->children(parent, afterId, limit);
+        };
+
+        const QByteArray startAnchor = _store->currentAnchor();
+        // what is live, according to the model and not to the store's own reads
+        const auto modelLive = [&] { return workingSet ? tree.liveIds() : tree.liveChildren(parent); };
+        const QStringList liveAtStart = modelLive();
+        QCOMPARE(idsOf(read(QString(), -1)), liveAtStart);
+
+        QList<StoredItem> enumerated;
+        QString afterId;
+        while (true) {
+            const auto page = read(afterId, 1 + tree.rng().below(3));
+            if (page.isEmpty()) {
+                break;
+            }
+            enumerated += page;
+            afterId = page.last().id;
+            for (int w = tree.rng().below(4); w > 0; --w) {
+                tree.step();
+                QVERIFY(!QTest::currentTestFailed());
+            }
+        }
+        const QStringList liveAtEnd = modelLive();
+        QCOMPARE(idsOf(read(QString(), -1)), liveAtEnd);
+
+        // keyset order: strictly ascending, so nothing is listed twice
+        const QStringList enumeratedIds = idsOf(enumerated);
+        for (int i = 1; i < enumeratedIds.size(); ++i) {
+            QVERIFY2(enumeratedIds.at(i - 1) < enumeratedIds.at(i), qPrintable(enumeratedIds.join(QLatin1Char(','))));
+        }
+
+        // the feed since the start anchor, as the extension reads it
+        QMap<QString, QString> held = projectAll(enumerated);
+        QSet<QString> touched;
+        QByteArray anchor = startAnchor;
+        for (int pages = 0;; ++pages) {
+            QVERIFY2(pages < 1000, "the feed does not terminate");
+            const auto batch = _store->changesSince(anchor, 3);
+            QVERIFY(!batch.expired);
+            for (const auto &item : batch.updated) {
+                touched.insert(item.id);
+                if (workingSet || item.parentId == parent) {
+                    held.insert(item.id, project(item));
+                } else {
+                    // moved out of the enumerated container
+                    held.remove(item.id);
+                }
+            }
+            for (const auto &id : batch.deletedIds) {
+                touched.insert(id);
+                held.remove(id);
+            }
+            anchor = batch.newAnchor;
+            if (!batch.moreComing) {
+                break;
+            }
+        }
+        QCOMPARE(sorted(held.keys()), sorted(liveAtEnd));
+        if (workingSet) {
+            QCOMPARE(held, projectAll(_store->workingSet(QString(), -1)));
+        }
+
+        // every item live at both ends and not reported by the feed was enumerated exactly once
+        for (const auto &id : liveAtStart) {
+            if (liveAtEnd.contains(id) && !touched.contains(id)) {
+                QCOMPARE(enumeratedIds.count(id), 1);
+            }
+        }
+    }
+
+    // ruling 1 (W0): the Space root keeps name == folderName and parent == rootContainerId()
+    // when the upsert is built from the existing row and only etag, perms and children_etag change
+    void testSpaceRootRowKeepsItsNameWhenBuiltFromTheExistingRow()
+    {
+        QVERIFY(_store->upsertSpace(SpaceRow{spaceA, QStringLiteral("root"), {}, QStringLiteral("Personal (2)"), {}}));
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("root"), rootContainerId(), QStringLiteral("Personal (2)"), true)) > 0);
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("c"), QStringLiteral("root"), QStringLiteral("c.txt"))) > 0);
+        const QByteArray anchor = _store->currentAnchor();
+
+        // etag only: stored, not wire-visible
+        auto root = _store->item(QStringLiteral("root"));
+        root->etag = QStringLiteral("new-etag");
+        QCOMPARE(_store->upsert(*root), 0);
+        QVERIFY(_store->setChildrenEtag(QStringLiteral("root"), QStringLiteral("listed")));
+        QCOMPARE(_store->item(QStringLiteral("root"))->etag, QStringLiteral("new-etag"));
+        QCOMPARE(_store->currentAnchor(), anchor);
+
+        // perms: one update of the root, name and parent untouched
+        root = _store->item(QStringLiteral("root"));
+        root->perms = QStringLiteral("DNVCKR");
+        const qint64 seq = _store->upsert(*root);
+        QCOMPARE(seq, seqOf(anchor) + 1);
+        root = _store->item(QStringLiteral("root"));
+        QCOMPARE(root->name, _store->space(spaceA)->folderName);
+        QCOMPARE(root->parentId, rootContainerId());
+        QCOMPARE(root->childrenEtag, QStringLiteral("listed"));
+        QCOMPARE(root->perms, QStringLiteral("DNVCKR"));
+        const auto batch = _store->changesSince(anchor, 10);
+        QCOMPARE(idsOf(batch.updated), QStringList{QStringLiteral("root")});
+        QCOMPARE(batch.updated.first().name, QStringLiteral("Personal (2)"));
+
+        // the root is not part of any path, whatever it is called
+        QCOMPARE(_store->relativePath(QStringLiteral("root")), QString());
+        QCOMPARE(_store->relativePath(QStringLiteral("c")), QStringLiteral("c.txt"));
+        QCOMPARE(idsOf(_store->children(rootContainerId(), QString(), -1)), QStringList{QStringLiteral("root")});
+    }
+
+    // Moving or renaming a directory is one change to one row; every descendant's path follows.
+    void testRelativePathFollowsMovesOfAncestors()
+    {
+        addTree();
+        QVERIFY(_store->upsert(makeItem(QStringLiteral("arch"), QStringLiteral("root"), QStringLiteral("arch"), true)) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), QStringLiteral("docs/sub/b.txt"));
+
+        // move docs below arch: one update, a and b are not rewritten
+        QByteArray anchor = _store->currentAnchor();
+        auto docs = _store->item(QStringLiteral("docs"));
+        docs->parentId = QStringLiteral("arch");
+        QCOMPARE(_store->upsert(*docs), seqOf(anchor) + 1);
+        QCOMPARE(idsOf(_store->changesSince(anchor, 10).updated), QStringList{QStringLiteral("docs")});
+        QCOMPARE(_store->relativePath(QStringLiteral("docs")), QStringLiteral("arch/docs"));
+        QCOMPARE(_store->relativePath(QStringLiteral("a")), QStringLiteral("arch/docs/a.txt"));
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), QStringLiteral("arch/docs/sub/b.txt"));
+        QCOMPARE(_store->relativePath(QStringLiteral("c")), QStringLiteral("c.txt"));
+
+        // rename the middle directory
+        auto sub = _store->item(QStringLiteral("sub"));
+        sub->name = QStringLiteral("sub2");
+        QVERIFY(_store->upsert(*sub) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), QStringLiteral("arch/docs/sub2/b.txt"));
+
+        // lift sub out to the Space root, then move docs back
+        sub = _store->item(QStringLiteral("sub"));
+        sub->parentId = QStringLiteral("root");
+        QVERIFY(_store->upsert(*sub) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), QStringLiteral("sub2/b.txt"));
+        docs = _store->item(QStringLiteral("docs"));
+        docs->parentId = QStringLiteral("root");
+        QVERIFY(_store->upsert(*docs) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("a")), QStringLiteral("docs/a.txt"));
+
+        // an ancestor's tombstone removes the path, reviving it brings the path back
+        QVERIFY(_store->tombstone(QStringLiteral("sub")) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), std::nullopt);
+        QVERIFY(_store->upsert(*_store->item(QStringLiteral("sub"), /*includeDeleted=*/true)) > 0);
+        QCOMPARE(_store->relativePath(QStringLiteral("b")), QStringLiteral("sub2/b.txt"));
     }
 };
 
