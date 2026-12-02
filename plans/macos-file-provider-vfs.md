@@ -613,6 +613,11 @@ Extract the TUS sequence from `PropagateUploadFileTUS` (`src/libsync/propagateup
 - **A sandboxed main app or Mac App Store distribution.**
 - **File Provider on iOS.**
 - **macOS GUI tests in CI.**
+- **Uploading packages, symbolic links and other non-regular files.** They fail locally with `excludedFromSync` and stay on the Mac (W3-C rulings).
+- **Download resume.** The extension hands a fresh temp file to every `fetchContents`, so an interrupted download starts over. Upload resume (TUS) is in scope (W5-B).
+- **Mixed accounts.** An account uses the File Provider for all its Spaces or for none; no per-Space choice.
+- **Progress display for the backend's Busy state.** The folder row maps Busy to success; Finder shows transfer progress.
+- **Automatic cleanup of orphaned domains** (a domain whose account is gone from the configuration).
 
 ---
 
