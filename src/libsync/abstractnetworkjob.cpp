@@ -360,6 +360,11 @@ QString networkReplyErrorString(const QNetworkReply &reply)
 void AbstractNetworkJob::retry()
 {
     OC_ENFORCE(!_verb.isEmpty());
+    if (_aborted) {
+        // aborted while it waited in the JobQueue, and not deleted yet
+        qCInfo(lcNetworkJob) << "Not restarting aborted" << this;
+        return;
+    }
     _retryCount++;
     qCInfo(lcNetworkJob) << "Restarting" << this << "for the" << _retryCount << "time";
     if (_requestBody) {
@@ -383,8 +388,16 @@ void AbstractNetworkJob::abort()
         // the api user can then decide whether to discard this job or retry it.
         // The order is important, mark as _aborted before we abort the reply which will trigger slotFinished
         _aborted = true;
-        _reply->abort();
+        if (_reply->isFinished()) {
+            // held in the JobQueue for a retry (e.g. after a 401): nothing to cancel, it won't be
+            // resent, and finished() already ran or never will; the queue skips it once deleted
+            deleteLater();
+        } else {
+            _reply->abort();
+        }
     } else {
+        // not sent yet: the JobQueue must not send it when it unblocks
+        _aborted = true;
         deleteLater();
     }
 }

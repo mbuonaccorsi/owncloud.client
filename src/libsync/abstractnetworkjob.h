@@ -81,6 +81,8 @@ public:
     auto timeoutSec() const { return _timeout; }
     bool timedOut() const { return _timedout; }
     bool aborted() const { return _aborted; }
+    /// False until the request is sent, e.g. while the job waits in a blocked JobQueue.
+    bool hasReply() const { return !_reply.isNull(); }
 
     void setPriority(QNetworkRequest::Priority priority);
     QNetworkRequest::Priority priority() const;
