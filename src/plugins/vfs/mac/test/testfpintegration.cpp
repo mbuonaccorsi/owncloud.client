@@ -20,6 +20,7 @@
 
 #include "accountstate.h"
 #include "common/vfs.h"
+#include "connectionvalidator.h"
 #include "folderman.h"
 #include "libsync/graphapi/spacesmanager.h"
 #include "theme.h"
@@ -492,6 +493,11 @@ private:
         description.displayName = displayName;
         description.useVirtualFiles = true;
         description.sortPriority = 0;
+        // a File Provider folder's Space starts only while the account is Connected; the test accounts stay Connecting.
+        // Setting up: no server-settings fetch (a second Connected would hit Q_ASSERT(_fetchServerSettingsRunner == nullptr))
+        accountState->setSettingUp(true);
+        QMetaObject::invokeMethod(accountState, "slotConnectionValidatorResult", Qt::DirectConnection,
+            Q_ARG(OCC::ConnectionValidator::Status, OCC::ConnectionValidator::Connected), Q_ARG(QStringList, QStringList()));
         FolderMan *folderMan = TestUtils::folderMan();
         folderMan->addFolderFromGui(accountState, description);
         return folderMan->folder(accountState->account()->uuid(), spaceId);

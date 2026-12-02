@@ -28,8 +28,9 @@ class ExcludedFiles;
  * 2. The same with ModifyOption::FailOnConflict: onEditVersionConflict() → FailWithVersionConflict,
  *    no copy.
  * 3. createItem whose name the server has: onCreateCollision() → AdoptServerItem (reply with the
- *    server's item; two directories always merge) or FailWithFilenameCollision (Error::item = the
- *    server's item; fpd renames the local item and retries).
+ *    server's item; two directories always merge), FailWithFilenameCollision (Error::item = the
+ *    server's item; fpd renames the local item and retries), or, for a re-import of a file with
+ *    local contents that may differ from the server's, UploadConflictCopy (as row 1).
  * 4. deleteItem of something changed remotely since its base version: onDelete() → Delete
  *    (directories, unchanged files) or RejectDeletion (DeletionRejected with the current item).
  * 5. An edit upload of something deleted remotely (PUT 404/409, NoSuchItem; or a 412 whose
@@ -94,6 +95,9 @@ struct CollisionSide
     /// "TYPE:hex"; for the server the stored/listed best checksum, for the local content one of the
     /// type checksumTypeToCompare() names. Empty when unknown.
     QByteArray checksumHeader;
+    /// Whether the side has contents at all: false for a file the system found dataless (createItem
+    /// without contents). Directories and the server side always have.
+    bool hasContents = true;
 };
 
 /// Row 3.
@@ -102,14 +106,22 @@ enum class CreateCollisionAction {
     AdoptServerItem,
     /// reply FilenameCollision with the server's item
     FailWithFilenameCollision,
+    /** keep the server's file: upload the local content as conflictFileName() next to it, reply with
+     * the server's item and shouldFetchContent = true (row 1, for a re-import)
+     */
+    UploadConflictCopy,
 };
 
 /** Row 3: createItem of a name the server already has.
  *
- * Adopt when the types agree and either both are directories (they merge, as in the classic
- * client: the user creates "Photos" while another device has just created it on the server),
- * CreateOption::MayAlreadyExist is set, or both are files with the same content (sameContent()).
- * Otherwise (files with different or unknown content, any type mismatch) FilenameCollision.
+ * Any type mismatch: FilenameCollision. Two directories: adopt (they merge, as in the classic
+ * client: the user creates "Photos" while another device has just created it on the server).
+ * Two files:
+ * - with the same content (sameContent()): adopt;
+ * - CreateOption::MayAlreadyExist (a re-import): adopt when the local file has no contents (found
+ *   dataless: nothing local to lose), else, content different or unknown, UploadConflictCopy, so
+ *   that local bytes never uploaded are neither taken for the server's nor lost;
+ * - otherwise (different or unknown content): FilenameCollision.
  */
 CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSide &local, const CollisionSide &server);
 

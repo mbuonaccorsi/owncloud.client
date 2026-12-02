@@ -32,6 +32,12 @@ CollisionSide dirSide()
     return {true, 0, {}};
 }
 
+/// A file the system found without contents (a dataless re-import).
+CollisionSide datalessSide(qint64 size)
+{
+    return {false, size, {}, false};
+}
+
 }
 
 class TestConflictPolicy : public QObject
@@ -212,6 +218,7 @@ private Q_SLOTS:
 
         const auto adopt = CreateCollisionAction::AdoptServerItem;
         const auto collide = CreateCollisionAction::FailWithFilenameCollision;
+        const auto copy = CreateCollisionAction::UploadConflictCopy;
         const quint64 mayExist = CreateOption::MayAlreadyExist;
 
         QTest::newRow("same content") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
@@ -228,8 +235,15 @@ private Q_SLOTS:
         QTest::newRow("dir on file") << quint64(0) << dirSide() << fileSide(5, "SHA1:abc") << collide;
         QTest::newRow("file on dir") << quint64(0) << fileSide(5, "SHA1:abc") << dirSide() << collide;
 
-        QTest::newRow("mayAlreadyExist, different content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(9, "SHA1:fff") << adopt;
-        QTest::newRow("mayAlreadyExist, unknown content") << mayExist << fileSide(5, {}) << fileSide(5, {}) << adopt;
+        // a re-import with local contents: never taken for the server's unless they are the same
+        QTest::newRow("mayAlreadyExist, different content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(9, "SHA1:fff") << copy;
+        QTest::newRow("mayAlreadyExist, unknown content") << mayExist << fileSide(5, {}) << fileSide(5, {}) << copy;
+        QTest::newRow("mayAlreadyExist, server without checksum") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, {}) << copy;
+        QTest::newRow("mayAlreadyExist, same content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
+        // found dataless: nothing local to lose
+        QTest::newRow("mayAlreadyExist, dataless") << mayExist << datalessSide(5) << fileSide(9, "SHA1:fff") << adopt;
+        QTest::newRow("dataless without mayAlreadyExist") << quint64(0) << datalessSide(5) << fileSide(9, "SHA1:fff") << collide;
+        QTest::newRow("mayAlreadyExist, dataless file on dir") << mayExist << datalessSide(5) << dirSide() << collide;
         QTest::newRow("mayAlreadyExist, two dirs") << mayExist << dirSide() << dirSide() << adopt;
         QTest::newRow("mayAlreadyExist, dir on file") << mayExist << dirSide() << fileSide(5, {}) << collide;
         QTest::newRow("mayAlreadyExist, file on dir") << mayExist << fileSide(5, {}) << dirSide() << collide;

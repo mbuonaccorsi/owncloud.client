@@ -66,7 +66,7 @@ class TransferManager;
  *   (retryBackoff(): 30 s, doubling, capped at 300 s), since nothing else would trigger one on a
  *   quiet Space; any pass starting cancels the pending retry, a complete pass resets the backoff,
  *   stop() cancels it. stateChanged(): Busy when a pass walks, then Idle,
- *   Offline (ServerUnreachable) or Error, emitted on transitions only.
+ *   Offline (ServerUnreachable, NotAuthenticated) or Error, emitted on transitions only.
  * - setHostState(): while not Online every new request fails with ServerUnreachable
  *   (NotAuthenticated when SignedOut) and scans wait. Leaving Online ends every request in flight
  *   (listings, transfers, writes) with that error, and a running scan pass, which runs again once Online.
@@ -221,9 +221,19 @@ private:
     void resolveCreateCollision(const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options);
     void moveItem(
         const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, std::function<void(const StoredItem &moved)> next);
+    /// The item is not at its source: lists targetPath; there → done (storeMoved()), else a scan and CannotSynchronize.
+    void findMoved(const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, const QString &targetPath,
+        const std::function<void(const StoredItem &moved)> &next);
+    void storeMoved(const WriteRef &write, const RemoteItem &self, const QString &newParentId, const QString &newName,
+        const std::function<void(const StoredItem &moved)> &next);
+    /// A content PUT with If-Match: <row.etag>; a row without etag is listed first and compared with the base.
     void uploadEdit(const WriteRef &write, const StoredItem &row, bool knownConflict, quint64 options);
     void onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options);
-    void uploadConflictCopy(const WriteRef &write, const StoredItem &row, const RemoteItem &server);
+    /** Uploads the write's content as conflictFileName(name) in parentId, stores the copy and the server's
+     * item at name, signals the working set and replies that item with shouldFetchContent (plan §4.7 row 1).
+     * originalId: the modified item, empty for a create.
+     */
+    void uploadConflictCopy(const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId);
     void onEditOfDeleted(const WriteRef &write, const StoredItem &row);
     /// PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
     void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, UploadDone done);
@@ -236,6 +246,10 @@ private:
     /// The checksum header of the write's contents, of the type serverChecksumHeader has (computed on a pool thread); empty when not comparable.
     void checksumOfContents(const WriteRef &write, const QByteArray &serverChecksumHeader, std::function<void(const QByteArray &checksumHeader)> done);
     void sendDelete(quint64 requestId, const StoredItem &row, const QString &ifMatchEtag, const ItemVersion &baseVersion, bool retried);
+    /** Lists a file to delete (after a 412, or when the store has no etag for it): still the base's
+     * content → DELETE with the listed etag, unless retried; else DeletionRejected with the server's item.
+     */
+    void recheckDelete(quint64 requestId, const StoredItem &row, const ItemVersion &baseVersion, bool retried);
     /// The item is gone from the server: tombstones it with its subtree, completes the delete.
     void onDeleted(quint64 requestId, const QString &id);
 
