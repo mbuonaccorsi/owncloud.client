@@ -10,7 +10,9 @@
 #include "spacebackend.h"
 #include "spaceservice.h"
 
+#include "common/fileproviderpreserveddata.h"
 #include "common/version.h"
+#include "configfile.h"
 #include "libsync/graphapi/spacesmanager.h"
 #include "theme.h"
 
@@ -71,6 +73,8 @@ public:
         bool deferred = false;
         QString addDomainError;
         QString rootPathError;
+        /// the domain root domainRootPath() answers; empty: rootPath
+        QString root;
         QString removeError;
         QString preservedPath;
         /// when set, the host tracks the domain's existence and the operations in flight
@@ -126,7 +130,7 @@ public:
         calls.append(QStringLiteral("domainRootPath()"));
         complete([this, completion] {
             if (config.rootPathError.isEmpty()) {
-                completion({}, rootPath);
+                completion({}, config.root.isEmpty() ? rootPath : config.root);
             } else {
                 completion(config.rootPathError, {});
             }
@@ -1043,7 +1047,11 @@ private Q_SLOTS:
         QCOMPARE(_host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 1);
         QCOMPARE(_host->workingSetSignals(), 0);
         QCOMPARE(preserved, QStringList({QStringLiteral("/preserved")}));
-        QCOMPARE(DomainController::lastPreservedUserDataLocation(account->uuid()), QStringLiteral("/preserved"));
+        auto settings = ConfigFile::makeQSettings();
+        const auto kept = FileProviderPreservedData::list(settings, account->uuid());
+        QCOMPARE(kept.size(), 1);
+        QCOMPARE(kept.first().path, QStringLiteral("/preserved"));
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
         QVERIFY(!store->space(QStringLiteral("space-a")));
         QVERIFY(store->item(QStringLiteral("a-file"), true)->deleted);
         // the new domain holds nothing yet
@@ -1053,8 +1061,202 @@ private Q_SLOTS:
         QVERIFY(b);
         QVERIFY(!b->calls.contains(QStringLiteral("stop")));
         QVERIFY(!itemError(controller, FakeSpaceService::rootId(QStringLiteral("space-b"))));
-        DomainController::clearLastPreservedUserDataLocation(account->uuid());
-        QVERIFY(DomainController::lastPreservedUserDataLocation(account->uuid()).isEmpty());
+        FileProviderPreservedData::dismiss(settings, account->uuid(), QStringLiteral("/preserved"));
+        QVERIFY(FileProviderPreservedData::list(settings, account->uuid()).isEmpty());
+    }
+
+    void testLocalOnlyContentTakesRuleA_data()
+    {
+        QTest::addColumn<QString>("content");
+        QTest::addColumn<bool>("drains");
+        QTest::newRow("nothing the backend never had") << QStringLiteral("plain") << true;
+        QTest::newRow("a package") << QStringLiteral("package") << false;
+        QTest::newRow("a package deeper down") << QStringLiteral("deep package") << false;
+        QTest::newRow("a symbolic link") << QStringLiteral("link") << false;
+        QTest::newRow("an excluded name") << QStringLiteral("excluded") << false;
+        QTest::newRow("too many entries to check") << QStringLiteral("many") << false;
+        QTest::newRow("an ExcludedFromSync reply") << QStringLiteral("kept local") << false;
+    }
+
+    /** Rule (b) only when the Space's local folder holds nothing the backend never had (the barrier doesn't wait for that): a package, a
+     * link, an excluded name (.DS_Store aside), too many entries to check, or an ExcludedFromSync reply since the start → rule (a).
+     */
+    void testLocalOnlyContentTakesRuleA()
+    {
+        QFETCH(QString, content);
+        QFETCH(bool, drains);
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        // the Space's local folder, as the system has it: <domain root>/A/
+        QDir local(root.path());
+        QVERIFY(local.mkpath(QStringLiteral("A/sub/deeper")));
+        const auto write = [&](const QString &relPath) {
+            QFile file(root.filePath(QStringLiteral("A/") + relPath));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("x");
+        };
+        write(QStringLiteral(".DS_Store"));
+        write(QStringLiteral("notes.txt"));
+        write(QStringLiteral("sub/deeper/report.txt"));
+        if (content == QLatin1String("package")) {
+            QVERIFY(local.mkpath(QStringLiteral("A/Notes.rtfd")));
+            write(QStringLiteral("Notes.rtfd/TXT.rtf"));
+        } else if (content == QLatin1String("deep package")) {
+            QVERIFY(local.mkpath(QStringLiteral("A/sub/deeper/Tool.app/Contents")));
+        } else if (content == QLatin1String("link")) {
+            QVERIFY(QFile::link(root.filePath(QStringLiteral("A/notes.txt")), root.filePath(QStringLiteral("A/sub/alias.txt"))));
+        } else if (content == QLatin1String("excluded")) {
+            write(QStringLiteral("sub/~$report.docx"));
+        } else if (content == QLatin1String("many")) {
+            controller->setLocalCheckLimit(4);
+        } else if (content == QLatin1String("kept local")) {
+            service(QStringLiteral("space-a"))->config.createError = {ErrorCode::ExcludedFromSync, QStringLiteral("kept local"), {}};
+            Item item;
+            item.parentId = FakeSpaceService::rootId(QStringLiteral("space-a"));
+            item.name = QStringLiteral("x.tmp");
+            controller->createItem(item, ItemField::Filename, -1, 0, QStringLiteral("t"), [](const Error &, const Item &, quint64, bool) { });
+        }
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
+        QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+        // metadata only: nothing was read or changed
+        QVERIFY(QFileInfo::exists(root.filePath(QStringLiteral("A/notes.txt"))));
+    }
+
+    /** A quit while a Space drains leaves its rows; the removal is persisted, so the next launch leaves it out of the root listing and of
+     * the Spaces that stay, and removes it once the domain is set up.
+     */
+    void testQuitDuringADrainResumesTheRemoval()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        _host->config.deferred = true;
+        controller->detachSpace(QStringLiteral("space-a"));
+        int done = 0;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QCOMPARE(done, 0);
+        QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a")}));
+
+        // quit mid-drain
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        QCOMPARE(done, 1);
+        processDeferredDeletes();
+        QVERIFY(!controller);
+
+        // the next launch: only B's folder attaches
+        controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QVERIFY(controller->store()->space(QStringLiteral("space-a")));
+        QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a")}));
+        Error error;
+        QByteArray next;
+        QCOMPARE(listContainer(controller, rootContainerId(), {}, &error, &next).size(), 1);
+        // its removal runs again: B stays, so it drains, and goes
+        QTRY_VERIFY(!controller->store()->space(QStringLiteral("space-a")));
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), 1);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+    }
+
+    /// A Space whose removal a quit interrupted doesn't keep the domain alive: removing the last folder after the relaunch removes the domain.
+    void testInterruptedRemovalDoesNotBlockTheLastRemoval()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        _host->config.deferred = true;
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+
+        controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        // B goes before the resumed removal of A ran: the last one, the domain goes with both
+        controller->detachSpace(QStringLiteral("space-b"));
+        controller->removeSpace(QStringLiteral("space-b"), {});
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        QVERIFY(DomainController::forAccount(account)->spacesBeingRemoved().isEmpty());
+    }
+
+    /// A removal that falls back to (a) covers the drains in flight: one domain removal, both Spaces gone, the domain set up again once.
+    void testFallbackCoversTheDrainsInFlight()
+    {
+        _hostConfig.deferred = true;
+        _hostConfig.preservedPath = QStringLiteral("/preserved/once");
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        for (const auto &id : {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")}) {
+            const auto attached = attach(controller, account, id, id);
+            _host->releaseAll();
+            QVERIFY(attached->ok());
+        }
+        QPointer<FakeHost> host = _host;
+        host->calls.clear();
+        int done = 0;
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        // the server goes away: B can't drain
+        controller->setHostState(QStringLiteral("space-c"), Vfs::HostState::Offline);
+        controller->detachSpace(QStringLiteral("space-b"));
+        controller->removeSpace(QStringLiteral("space-b"), [&] { ++done; });
+        QCOMPARE(host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), 1);
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        host->releaseAll();
+        QCOMPARE(done, 2);
+        QCOMPARE(host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        // set up again once, for C
+        QCOMPARE(host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 1);
+        QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
+        QVERIFY(!controller->store()->space(QStringLiteral("space-b")));
+        QVERIFY(controller->store()->space(QStringLiteral("space-c")));
+        auto settings = ConfigFile::makeQSettings();
+        QCOMPARE(FileProviderPreservedData::list(settings, account->uuid()).size(), 1);
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+    }
+
+    /// The setup retry after a failed re-setup ends with any successful setup, also one an attach ran: the Spaces that stayed report Idle.
+    void testAnAttachEndsTheSetupRetry()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::hours(1));
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        _host->config.waitError = QStringLiteral("no barrier");
+        _host->config.addDomainError = QStringLiteral("refused");
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(states.last().at(0).toString(), QStringLiteral("space-b"));
+        QCOMPARE(states.last().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Error);
+        // another folder attaches before the retry: its setup succeeds
+        _host->config.addDomainError.clear();
+        QVERIFY(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("C"))->ok());
+        bool bIdle = false;
+        for (const auto &state : states) {
+            bIdle = (state.at(0).toString() == QLatin1String("space-b")) ? state.at(1).value<Vfs::BackendState>() == Vfs::BackendState::Idle : bIdle;
+        }
+        QVERIFY(bIdle);
     }
 
     /// Attaching a draining Space again ends the drain: it stays, served by the same service.

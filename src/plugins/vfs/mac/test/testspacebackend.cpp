@@ -8151,11 +8151,18 @@ private Q_SLOTS:
             space.remote().find(QStringLiteral("A/mine.bin"))->checksums = "SHA1:" + checksumOf(QByteArray(25, 'Z'), CheckSums::Algorithm::SHA1);
         };
         tus.verbs.clear();
-        const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w4"));
+        // the resumed upload is found complete on the HEAD alone: no success (TransferManager, W5-A review 2), the system tries again
+        const auto found = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w4"));
+        QCOMPARE(found->error.code, ErrorCode::CannotSynchronize);
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("HEAD")}));
+        QVERIFY(!space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'Z');
+        tus.verbs.clear();
+        const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w6"));
         QVERIFY2(!retried->error, qPrintable(retried->error.message));
-        // the listing shows another content at the name: ruling 6a, the local bytes go up under a conflict name, that is the reply, and
-        // the other user's file keeps its name and bytes (W5-A review: a create never fetches over local bytes)
-        QCOMPARE(tus.verbs, QStringList({QStringLiteral("HEAD"), QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        // the other user's file has the name: ruling 6a, the local bytes go up under a conflict name, that is the reply, and the other
+        // user's file keeps its name and bytes (a create never fetches over local bytes)
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
         QVERIFY(!retried->shouldFetchContent);
         QVERIFY2(retried->item.name.startsWith(QStringLiteral("mine (conflicted copy ")), qPrintable(retried->item.name));
         QCOMPARE(retried->item.size, 25);
@@ -8178,6 +8185,27 @@ private Q_SLOTS:
         QVERIFY(!created->shouldFetchContent);
         QCOMPARE(created->item.name, QStringLiteral("unnamed.bin"));
         QCOMPARE(created->item.id, space.idOf(QStringLiteral("A/unnamed.bin")));
+
+        // ... and another user's file put at the name between the upload's end and the listing, which no etag or id tells apart:
+        // the collision path (ruling 6a), not a fetch over the local bytes
+        tus.checksumType = "SHA1";
+        tus.verbs.clear();
+        tus.loseReply = [&space](const QByteArray &verb, int count) {
+            if (verb == "PATCH" && count == 2) {
+                FileInfo *info = space.remote().find(QStringLiteral("A/raced.bin"));
+                info->contentChar = 'Q';
+                info->checksums = "SHA1:" + checksumOf(QByteArray(25, 'Q'), CheckSums::Algorithm::SHA1);
+                space.remote().find(QStringLiteral("A/raced.bin"), /*invalidateEtags=*/true);
+            }
+            return false;
+        };
+        const auto raced = space.create(Space::newItem(a, QStringLiteral("raced.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w7"));
+        tus.loseReply = {};
+        QVERIFY2(!raced->error, qPrintable(raced->error.message));
+        QVERIFY(!raced->shouldFetchContent);
+        QVERIFY2(raced->item.name.startsWith(QStringLiteral("raced (conflicted copy ")), qPrintable(raced->item.name));
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + raced->item.name)->contentChar, 'T');
+        QCOMPARE(space.remote().find(QStringLiteral("A/raced.bin"))->contentChar, 'Q');
     }
 
     /** Writes against a server that other people change, with failures: a simulated fileproviderd, and the checks of WriteModel.

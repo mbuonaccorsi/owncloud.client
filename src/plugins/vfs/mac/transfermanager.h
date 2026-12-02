@@ -195,7 +195,10 @@ public:
      * every chunk. The request timeout and watchdog are those of a PUT of the whole file.
      *
      * A row with the same fingerprint that hasn't expired is resumed: HEAD of its upload URL, then
-     * PATCH from the server's offset. A row of the target with another fingerprint, or expired, is
+     * PATCH from the server's offset. A resumed upload the HEAD says is complete already (the reply to
+     * its last chunk was lost) is not a success: the file was the sent one when it completed, but
+     * anything may have been written to the name since. It ends with CannotSynchronize, the row is
+     * dropped, and the caller looks at what the server has. A row of the target with another fingerprint, or expired, is
      * dropped and the upload starts anew. A row expires UploadRowLifetime after the creation, or at
      * the server's Upload-Expires if that is earlier.
      * After the POST: a resumed upload URL answered with a 4xx other than 401, 409, 423 and 429

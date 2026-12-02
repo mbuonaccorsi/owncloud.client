@@ -21,8 +21,10 @@
 
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
 
+class ExcludedFiles;
 class QTimer;
 
 namespace OCC {
@@ -103,8 +105,14 @@ class FileProviderHost;
  * below them that it has not handed over: it could drop the change with them.
  * (a) When every Space of the domain goes (the last one; removing the account or leaving File Provider mode remove every
  *     folder in a row): the domain is removed with PreserveDirtyUserData (the system keeps every unsynced item at a
- *     location it reports: userDataPreserved(), lastPreservedUserDataLocation()); the rows go meanwhile.
- * (b) When one Space goes and others stay: the domain stays. The Space drains: its service is started again from its
+ *     location it reports: userDataPreserved(), and added to OCC::FileProviderPreservedData); the rows go meanwhile, and
+ *     drains in flight are covered.
+ * (b) When one Space goes and others stay, and its local folder holds nothing the backend never had: the domain stays. The
+ *     local folder (under the domain root) is checked first, from metadata only (lstat, the package flag; no file is read or
+ *     downloaded, a dataless folder isn't entered): a package, a symbolic link, a name the backend excludes (.DS_Store
+ *     aside, which is Finder's own and of no worth), more than setLocalCheckLimit() entries, or an ExcludedFromSync the
+ *     Space replied since the app started → (a) for it, as such items exist only on this computer. The Space drains: its
+ *     service is started again from its
  *     SpaceRow (the folder's was stopped), so that what waits for it is uploaded, and the host's barrier
  *     (FileProviderHost::waitForChangesBelow()) is set on its root. When every local change below the root has been
  *     acknowledged, its rows are tombstoned and the working set signalled. When the barrier fails, takes longer than
@@ -115,8 +123,10 @@ class FileProviderHost;
  * A Space without a root row has nothing in the domain: its rows simply go. A draining Space is still served, attaching it
  * again ends the drain, and when the last staying Space goes the drains in flight are covered by (a). Removals arriving
  * while the domain goes are covered by that removal; a removal waits for an attach in flight, and a failed one keeps the
- * rows (the system keeps showing the Space) and is tried again every startRetryInterval(). If the domain can't be set up
- * again for the Spaces that stay, each of them reports Error and the setup is tried again every startRetryInterval().
+ * rows (the system keeps showing the Space) and is tried again every startRetryInterval(). A drain whose barrier passes when
+ * no other Space stays any more goes on as (a). Every removal is persisted until it is done (spacesBeingRemoved()). If the
+ * domain can't be set up again for the Spaces that stay, each of them reports Error and the setup is tried again every
+ * startRetryInterval().
  *
  * createItem() with DeletionConflicted (the system re-creates an item it could not delete because of a local change):
  * under a Space that is gone (the parent unknown or tombstoned, or the domain root) → CannotSynchronize, so the item
@@ -220,15 +230,16 @@ public:
     void setDrainTimeout(std::chrono::milliseconds timeout);
     static constexpr std::chrono::milliseconds defaultDrainTimeout = std::chrono::minutes(2);
 
-    /** The location where the last removal of this account's domain kept unsynced files; empty when none.
-     *
-     * Persisted (ConfigFile::makeQSettings(), key preservedUserDataKey()), so it outlives the controller, the folders and the
-     * app; cleared by clearLastPreservedUserDataLocation().
+    /** The Spaces whose removal was asked and isn't done: persisted ("FileProvider/<account uuid>/removingSpaces" in
+     * ConfigFile::makeQSettings()), so that a quit while a Space drains, or while the domain goes for it, doesn't leave it in
+     * the domain: such a Space is left out of the root listing and of the Spaces that stay, and once the domain is set up
+     * again its removal runs again (removeSpace()). Cleared for a Space when its rows go or it is attached again.
      */
-    static QString lastPreservedUserDataLocation(const QUuid &accountUuid);
-    static void clearLastPreservedUserDataLocation(const QUuid &accountUuid);
-    /// "FileProvider/<account uuid without braces>/preservedUserDataLocation"
-    static QString preservedUserDataKey(const QUuid &accountUuid);
+    QSet<QString> spacesBeingRemoved() const;
+
+    /// Entries a removal of a Space's local folder may hold before it counts as too big to check (see "Removing a Space").
+    void setLocalCheckLimit(int entries);
+    static constexpr int defaultLocalCheckLimit = 20000;
 
     /// How long after a failed start() the Spaces that are not started try again; at least 1 ms.
     std::chrono::milliseconds startRetryInterval() const;
@@ -265,7 +276,7 @@ Q_SIGNALS:
     /// A Space's backend state changed (SpaceService::stateChanged).
     void spaceStateChanged(const QString &spaceId, OCC::Vfs::BackendState state, const QString &message);
 
-    /// Removing the domain kept unsynced items at path (FileProviderHost::removeDomain()); VfsMac forwards it. Also persisted: lastPreservedUserDataLocation().
+    /// Removing the domain kept unsynced items at path (FileProviderHost::removeDomain()); VfsMac forwards it. Also kept in OCC::FileProviderPreservedData.
     void userDataPreserved(const QString &path);
 
     /// count evictions of setPinState(OnlineOnly) of relPath failed (once all of that call ended).
@@ -387,6 +398,14 @@ private:
     void removeDomainForSpaces(std::function<void()> done);
     /// Another Space stays: attached and not draining, waiting to attach, or stored and not being removed.
     bool othersStay(const QString &spaceId);
+    /// Persists (or forgets) that spaceId is being removed (spacesBeingRemoved()).
+    void markBeingRemoved(const QString &spaceId, bool removing);
+    /// After the domain was set up: the removals a quit interrupted run again.
+    void resumeRemovals();
+    /** Why the Space's local folder holds something the backend never had, or can't be checked cheaply; empty when nothing
+     * (see "Removing a Space" (b)).
+     */
+    QString localOnlyContent(const SpaceRow &space);
     /// Starts draining the stored Space (see "Removing a Space" (b)); done runs when it is removed, or handed to (a).
     void drainSpace(const QString &spaceId, std::function<void()> done);
     /// The drain of spaceId with this serial ended: error empty → its rows go; else (a).
@@ -500,6 +519,11 @@ private:
     std::chrono::milliseconds _drainTimeout = defaultDrainTimeout;
     /// The domain could not be set up again for the attached Spaces: retryStarts() tries again
     bool _setupRetryPending = false;
+    /// Spaces that replied ExcludedFromSync to a create since the app started: they have items only this computer has
+    QSet<QString> _keptLocal;
+    int _localCheckLimit = defaultLocalCheckLimit;
+    /// for localOnlyContent(), loaded on first use
+    std::unique_ptr<ExcludedFiles> _excludes;
     /// Evictions of setPinState(OnlineOnly) waiting until the system has their pin changes
     struct PendingEviction
     {

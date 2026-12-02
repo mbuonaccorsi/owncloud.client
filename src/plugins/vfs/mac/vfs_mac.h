@@ -59,7 +59,7 @@ public:
     void setHostState(HostState state) override;
     /// Forwards to the domain's host; does nothing before start().
     void openProviderSettings() override;
-    /// DomainController::lastPreservedUserDataLocation() of the account of the last start(); empty before the first.
+    /// The newest OCC::FileProviderPreservedData entry of the account of the last start(); empty before the first.
     QString lastPreservedUserDataLocation() const override;
 
     /// Explains the last backendStateChanged(): why the Space is Offline, in Error or DisabledByUser; empty otherwise.

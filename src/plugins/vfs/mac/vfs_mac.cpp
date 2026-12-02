@@ -7,6 +7,8 @@
 #include "fileproviderhost.h"
 
 #include "account.h"
+#include "common/fileproviderpreserveddata.h"
+#include "configfile.h"
 #include "syncfileitem.h"
 
 #include <QLoggingCategory>
@@ -58,7 +60,12 @@ void VfsMac::openProviderSettings()
 
 QString VfsMac::lastPreservedUserDataLocation() const
 {
-    return _accountUuid.isNull() ? QString() : DomainController::lastPreservedUserDataLocation(_accountUuid);
+    if (_accountUuid.isNull()) {
+        return {};
+    }
+    auto settings = ConfigFile::makeQSettings();
+    const auto entries = FileProviderPreservedData::list(settings, _accountUuid);
+    return entries.isEmpty() ? QString() : entries.constLast().path;
 }
 
 QString VfsMac::backendStateMessage() const

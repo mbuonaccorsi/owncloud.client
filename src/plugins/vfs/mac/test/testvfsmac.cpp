@@ -9,6 +9,9 @@
 #include "spaceservice.h"
 #include "vfs_mac.h"
 
+#include "common/fileproviderpreserveddata.h"
+#include "configfile.h"
+
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
 
@@ -534,11 +537,46 @@ private Q_SLOTS:
         QCOMPARE(projectPreserved.first().first().toString(), QStringLiteral("/preserved/here"));
         QCOMPARE(personalPreserved.count(), 1);
         QCOMPARE(project.lastPreservedUserDataLocation(), QStringLiteral("/preserved/here"));
-        QCOMPARE(DomainController::lastPreservedUserDataLocation(account->uuid()), QStringLiteral("/preserved/here"));
+        auto settings = ConfigFile::makeQSettings();
+        QCOMPARE(FileProviderPreservedData::list(settings, account->uuid()).size(), 1);
         VfsMac other;
         QVERIFY(other.lastPreservedUserDataLocation().isEmpty());
-        DomainController::clearLastPreservedUserDataLocation(account->uuid());
+        FileProviderPreservedData::dismissAll(settings, account->uuid());
         QVERIFY(project.lastPreservedUserDataLocation().isEmpty());
+    }
+
+    /// OCC::FileProviderPreservedData (src/common): a list per account of where removals kept unsynced files, for the GUI.
+    void testPreservedDataList()
+    {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const QUuid account = QUuid::createUuid();
+        const QUuid other = QUuid::createUuid();
+        QVERIFY(FileProviderPreservedData::list(settings, account).isEmpty());
+        const QDateTime first = QDateTime::fromSecsSinceEpoch(1700000000, QTimeZone::UTC);
+        const QDateTime second = QDateTime::fromSecsSinceEpoch(1700000100, QTimeZone::UTC);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/a"), first);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/b"), second);
+        FileProviderPreservedData::add(settings, account, QString(), second);
+        FileProviderPreservedData::add(settings, other, QStringLiteral("/other"), first);
+        QCOMPARE(FileProviderPreservedData::list(settings, account),
+            (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/a"), first}, {QStringLiteral("/b"), second}}));
+        // the same path again: moved to the end, with the new time
+        const QDateTime third = QDateTime::fromSecsSinceEpoch(1700000200, QTimeZone::UTC);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/a"), third);
+        QCOMPARE(FileProviderPreservedData::list(settings, account),
+            (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/b"), second}, {QStringLiteral("/a"), third}}));
+        // kept across a new settings object (a restart)
+        settings.sync();
+        QSettings reread(dir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        QCOMPARE(FileProviderPreservedData::list(reread, account).size(), 2);
+        FileProviderPreservedData::dismiss(reread, account, QStringLiteral("/b"));
+        QCOMPARE(FileProviderPreservedData::list(reread, account), (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/a"), third}}));
+        FileProviderPreservedData::dismissAll(reread, account);
+        QVERIFY(FileProviderPreservedData::list(reread, account).isEmpty());
+        QVERIFY(!reread.contains(FileProviderPreservedData::key(account)));
+        QCOMPARE(FileProviderPreservedData::list(reread, other).size(), 1);
+        QCOMPARE(FileProviderPreservedData::key(account), QStringLiteral("FileProvider/%1/preservedUserData").arg(account.toString(QUuid::WithoutBraces)));
     }
 
     void testStopOvertakesStart()

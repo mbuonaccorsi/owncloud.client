@@ -9,7 +9,9 @@
 #include "spacebackend.h"
 
 #include "account.h"
+#include "common/fileproviderpreserveddata.h"
 #include "configfile.h"
+#include "csync_exclude.h"
 #include "common/version.h"
 #include "libsync/graphapi/space.h"
 #include "libsync/graphapi/spacesmanager.h"
@@ -25,7 +27,10 @@
 #include <algorithm>
 #include <limits>
 
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <CoreFoundation/CoreFoundation.h>
 
 using namespace OCC;
 using namespace OCC::FileProvider;
@@ -93,6 +98,24 @@ void closeDescriptor(int fd)
 Error makeError(ErrorCode code, const QString &message)
 {
     return {code, message, {}};
+}
+
+/// The directory at path is a package (a bundle, or of a type declared as one: Keynote, Pages, RTFD...), from metadata only.
+bool isPackage(const QString &path)
+{
+    const QByteArray encoded = QFile::encodeName(path);
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(encoded.constData()), encoded.size(), true);
+    if (!url) {
+        return false;
+    }
+    bool package = false;
+    CFBooleanRef value = nullptr;
+    if (CFURLCopyResourcePropertyForKey(url, kCFURLIsPackageKey, &value, nullptr) && value) {
+        package = CFBooleanGetValue(value);
+        CFRelease(value);
+    }
+    CFRelease(url);
+    return package;
 }
 
 /// NoSuchItem naming missingId as the item that does not exist.
@@ -183,19 +206,115 @@ void DomainController::setDrainTimeout(std::chrono::milliseconds timeout)
     _drainTimeout = std::max(timeout, std::chrono::milliseconds(1));
 }
 
-QString DomainController::preservedUserDataKey(const QUuid &accountUuid)
+void DomainController::setLocalCheckLimit(int entries)
 {
-    return QStringLiteral("FileProvider/%1/preservedUserDataLocation").arg(accountUuid.toString(QUuid::WithoutBraces));
+    _localCheckLimit = std::max(entries, 0);
 }
 
-QString DomainController::lastPreservedUserDataLocation(const QUuid &accountUuid)
+QSet<QString> DomainController::spacesBeingRemoved() const
 {
-    return ConfigFile::makeQSettings().value(preservedUserDataKey(accountUuid)).toString();
+    const QStringList ids =
+        ConfigFile::makeQSettings().value(QStringLiteral("FileProvider/%1/removingSpaces").arg(_accountUuid.toString(QUuid::WithoutBraces))).toStringList();
+    return QSet<QString>(ids.cbegin(), ids.cend());
 }
 
-void DomainController::clearLastPreservedUserDataLocation(const QUuid &accountUuid)
+void DomainController::markBeingRemoved(const QString &spaceId, bool removing)
 {
-    ConfigFile::makeQSettings().remove(preservedUserDataKey(accountUuid));
+    auto marked = spacesBeingRemoved();
+    if (marked.contains(spaceId) == removing) {
+        return;
+    }
+    if (removing) {
+        marked.insert(spaceId);
+    } else {
+        marked.remove(spaceId);
+    }
+    auto settings = ConfigFile::makeQSettings();
+    const QString key = QStringLiteral("FileProvider/%1/removingSpaces").arg(_accountUuid.toString(QUuid::WithoutBraces));
+    if (marked.isEmpty()) {
+        settings.remove(key);
+    } else {
+        QStringList ids(marked.cbegin(), marked.cend());
+        ids.sort();
+        settings.setValue(key, ids);
+    }
+}
+
+void DomainController::resumeRemovals()
+{
+    if (_shutDown || !_storeOpen) {
+        return;
+    }
+    for (const auto &spaceId : spacesBeingRemoved()) {
+        if (!_store.space(spaceId)) {
+            // its rows went, the mark stayed (a quit between the two)
+            markBeingRemoved(spaceId, false);
+            continue;
+        }
+        if (_attached.contains(spaceId) || _drains.contains(spaceId) || _spacesToRemove.contains(spaceId)) {
+            continue;
+        }
+        qCInfo(lcFpDomain) << "Space" << spaceId << "was being removed when the app quit: removing it again";
+        QPointer<DomainController> guard(this);
+        removeSpace(spaceId, {});
+        if (!guard) {
+            return;
+        }
+    }
+}
+
+QString DomainController::localOnlyContent(const SpaceRow &space)
+{
+    const QString root = filesystemRootFor(space.folderName);
+    if (!QFileInfo(root).isDir()) {
+        return {};
+    }
+    if (!_excludes) {
+        _excludes = ConflictPolicy::createDefaultExcludes();
+    }
+    int entries = 0;
+    QStringList folders{QString()};
+    while (!folders.isEmpty()) {
+        const QString folder = folders.takeLast();
+        // names only, then lstat: no file is read, no link followed
+        const QStringList names = QDir(root + folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::NoSort);
+        for (const auto &name : names) {
+            if (++entries > _localCheckLimit) {
+                return QStringLiteral("more than %1 local entries to check").arg(_localCheckLimit);
+            }
+            const QString relPath = folder.isEmpty() ? name : folder + QLatin1Char('/') + name;
+            const QString path = root + relPath;
+            struct stat info = {};
+            if (::lstat(QFile::encodeName(path).constData(), &info) != 0) {
+                continue;
+            }
+            if (S_ISLNK(info.st_mode)) {
+                return QStringLiteral("the symbolic link %1").arg(relPath);
+            }
+            const bool isDir = S_ISDIR(info.st_mode);
+            if (name == QLatin1String(".DS_Store")) {
+                // Finder's own, of no worth: it never goes to the server, and losing it loses nothing
+                continue;
+            }
+            if (ConflictPolicy::isExcludedName(*_excludes, relPath, isDir)) {
+                return QStringLiteral("the excluded name %1").arg(relPath);
+            }
+            if (!isDir) {
+                continue;
+            }
+            if (isPackage(path)) {
+                return QStringLiteral("the package %1").arg(relPath);
+            }
+#ifdef SF_DATALESS
+            if (info.st_flags & SF_DATALESS) {
+                // never downloaded: nothing in it was made here (entering it would download its listing)
+                continue;
+            }
+#endif
+            folders.append(relPath);
+        }
+    }
+    return {};
 }
 
 std::chrono::milliseconds DomainController::startRetryInterval() const
@@ -229,6 +348,8 @@ void DomainController::attachSpace(const VfsSetupParams &params, AttachCompletio
     if (!_removingDomain) {
         _spacesToRemove.remove(params.spaceId);
     }
+    // its removal is over: it stays
+    markBeingRemoved(params.spaceId, false);
     if (_drains.contains(params.spaceId)) {
         // its service carries on, for the folder now
         qCInfo(lcFpDomain) << "Space" << params.spaceId << "attached again while it drained";
@@ -391,21 +512,24 @@ void DomainController::finishDomainSetup()
     if (signedOut) {
         disconnectForSignOut();
     }
+    QPointer<DomainController> guard(this);
+    if (std::exchange(_setupRetryPending, false)) {
+        // the Spaces that stayed have the domain again, whichever setup it was
+        const QStringList spaceIds = _attached.keys();
+        for (const auto &spaceId : spaceIds) {
+            if (guard && _attached.contains(spaceId) && !_attached.value(spaceId).draining) {
+                reportSpaceState(spaceId, Vfs::BackendState::Idle, {});
+            }
+        }
+        if (!guard) {
+            return;
+        }
+    }
+    // removals a quit interrupted, once the attach in flight is done
+    QMetaObject::invokeMethod(this, &DomainController::resumeRemovals, Qt::QueuedConnection);
     if (!_current) {
         // set up again after a Space was removed (onDomainRemoved())
         _busy = false;
-        if (std::exchange(_setupRetryPending, false)) {
-            QPointer<DomainController> guard(this);
-            const QStringList spaceIds = _attached.keys();
-            for (const auto &spaceId : spaceIds) {
-                if (guard && _attached.contains(spaceId) && !_attached.value(spaceId).draining) {
-                    reportSpaceState(spaceId, Vfs::BackendState::Idle, {});
-                }
-            }
-            if (!guard) {
-                return;
-            }
-        }
         processQueue();
         checkPendingRemoval();
         return;
@@ -728,24 +852,17 @@ void DomainController::removeSpace(const QString &spaceId, std::function<void()>
         }
     }
     if (_storeOpen && _store.space(spaceId)) {
-        // its items are in the domain: never announced deleted while the system may hold a change below them it hasn't handed over
+        // its items are in the domain: never announced deleted while the system may hold a change below them it hasn't handed
+        // over. Until that is done, also across a quit
+        markBeingRemoved(spaceId, true);
         if (!_removingDomain && othersStay(spaceId)) {
             drainSpace(spaceId, done);
             return;
         }
-        // every Space goes: with the domain, whose removal keeps unsynced changes; it covers the drains in flight
+        // every Space goes: with the domain, whose removal keeps unsynced changes (and covers the drains in flight)
         qCInfo(lcFpDomain) << "Removing Space" << spaceId << "with the domain, unsynced changes are preserved";
         _spacesToRemove.insert(spaceId);
-        QList<std::function<void()>> covered;
-        for (const auto &drained : _drains.keys()) {
-            qCInfo(lcFpDomain) << "The draining Space" << drained << "goes with the domain";
-            _spacesToRemove.insert(drained);
-            covered.append(endDrain(drained, /*keepService=*/false));
-        }
         removeDomainForSpaces(done);
-        for (const auto &drainDone : std::as_const(covered)) {
-            drainDone();
-        }
         return;
     }
     removeDomainIfUnused(spaceId, done);
@@ -764,8 +881,9 @@ bool DomainController::othersStay(const QString &spaceId)
         return true;
     }
     const auto rows = _store.spaces();
+    const auto beingRemoved = spacesBeingRemoved();
     return std::any_of(rows.cbegin(), rows.cend(), [&](const SpaceRow &row) {
-        return row.spaceId != spaceId && !_drains.contains(row.spaceId) && !_spacesToRemove.contains(row.spaceId);
+        return row.spaceId != spaceId && !_drains.contains(row.spaceId) && !_spacesToRemove.contains(row.spaceId) && !beingRemoved.contains(row.spaceId);
     });
 }
 
@@ -777,6 +895,8 @@ void DomainController::drainSpace(const QString &spaceId, std::function<void()> 
         qCInfo(lcFpDomain) << "Removed Space" << spaceId << "(nothing of it was in the domain)";
         if (!_store.removeSpace(spaceId)) {
             qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << "from the item store";
+        } else {
+            markBeingRemoved(spaceId, false);
         }
         done();
         return;
@@ -784,6 +904,14 @@ void DomainController::drainSpace(const QString &spaceId, std::function<void()> 
     if (!_domainReady || !ensureHost() || !isServerReachable()) {
         // no barrier to be had (the domain isn't set up here, or the server can't take what waits): with the domain
         qCInfo(lcFpDomain) << "Removing Space" << spaceId << "with the domain: it can't drain now";
+        _spacesToRemove.insert(spaceId);
+        removeDomainForSpaces(std::move(done));
+        return;
+    }
+    // what only this computer has (the backend never saw it) the barrier doesn't wait for: only the domain's removal keeps it
+    const QString localOnly = _keptLocal.contains(spaceId) ? QStringLiteral("items it kept local (ExcludedFromSync)") : localOnlyContent(row);
+    if (!localOnly.isEmpty()) {
+        qCInfo(lcFpDomain) << "Removing Space" << spaceId << "with the domain: its local folder holds" << localOnly;
         _spacesToRemove.insert(spaceId);
         removeDomainForSpaces(std::move(done));
         return;
@@ -855,10 +983,19 @@ void DomainController::finishDrain(const QString &spaceId, quint64 serial, const
         removeDomainForSpaces(done);
         return;
     }
+    if (!othersStay(spaceId)) {
+        // the Spaces that stayed went meanwhile: (a), the domain goes
+        qCInfo(lcFpDomain) << "Space" << spaceId << "drained, and no other Space stays: removing the domain";
+        _spacesToRemove.insert(spaceId);
+        removeDomainForSpaces(done);
+        return;
+    }
     // nothing below it waits to be handed over: its items can go as deletions
     qCInfo(lcFpDomain) << "Space" << spaceId << "drained: removing its items";
     if (!_store.removeSpace(spaceId)) {
         qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << "from the item store";
+    } else {
+        markBeingRemoved(spaceId, false);
     }
     if (_host) {
         _host->signalEnumerator(workingSetId());
@@ -942,6 +1079,30 @@ void DomainController::checkPendingRemoval()
 
 void DomainController::removeDomain(std::function<void()> done)
 {
+    // removals a quit interrupted go with it too
+    if (_storeOpen) {
+        for (const auto &spaceId : spacesBeingRemoved()) {
+            if (_store.space(spaceId) && !_attached.contains(spaceId)) {
+                _spacesToRemove.insert(spaceId);
+            }
+        }
+    }
+    // the drains in flight go with the domain: no barrier, no second removal for them
+    QList<std::function<void()>> covered;
+    for (const auto &drained : _drains.keys()) {
+        qCInfo(lcFpDomain) << "The draining Space" << drained << "goes with the domain";
+        _spacesToRemove.insert(drained);
+        covered.append(endDrain(drained, /*keepService=*/false));
+    }
+    const auto drainsDone = [covered] {
+        for (const auto &drainDone : covered) {
+            drainDone();
+        }
+    };
+    done = [done = std::move(done), drainsDone] {
+        drainsDone();
+        done();
+    };
     // the last Space: the domain goes, and what the system knew of it (an added domain is asked again)
     _removingDomain = true;
     _busy = true;
@@ -975,7 +1136,8 @@ void DomainController::removeDomain(std::function<void()> done)
         if (!preservedPath.isEmpty()) {
             qCWarning(lcFpDomain) << "Unsynced changes of domain" << _domainId << "were kept at" << preservedPath;
             // for whoever shows it, after the folders and this controller are gone
-            ConfigFile::makeQSettings().setValue(preservedUserDataKey(_accountUuid), preservedPath);
+            auto settings = ConfigFile::makeQSettings();
+            FileProviderPreservedData::add(settings, _accountUuid, preservedPath);
             Q_EMIT userDataPreserved(preservedPath);
             if (!guard) {
                 done();
@@ -1007,7 +1169,9 @@ void DomainController::onDomainRemoved(const QString &error)
         for (const auto &spaceId : std::as_const(_spacesToRemove)) {
             if (_storeOpen && !_store.removeSpace(spaceId)) {
                 qCWarning(lcFpDomain) << "Could not remove Space" << spaceId << "from the item store";
+                continue;
             }
+            markBeingRemoved(spaceId, false);
             qCInfo(lcFpDomain) << "Removed Space" << spaceId;
         }
         _spacesToRemove.clear();
@@ -1040,6 +1204,8 @@ void DomainController::closeStoreAndDeleteFiles()
     _freshStorePendingSignal = false;
     _materialized.clear();
     forgetDelivered();
+    // no rows, nothing being removed
+    ConfigFile::makeQSettings().remove(QStringLiteral("FileProvider/%1/removingSpaces").arg(_accountUuid.toString(QUuid::WithoutBraces)));
     for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
         QFile file(path + suffix);
         if (file.exists() && !file.remove()) {
@@ -1426,8 +1592,10 @@ QList<Item> DomainController::rootListing()
 {
     QList<Item> items;
     const auto spaces = _store.spaces();
+    const auto beingRemoved = spacesBeingRemoved();
     for (const auto &space : spaces) {
-        if (space.rootItemId.isEmpty()) {
+        if (space.rootItemId.isEmpty() || (beingRemoved.contains(space.spaceId) && !_drains.contains(space.spaceId))) {
+            // a removal a quit interrupted: it goes once the domain is set up
             continue;
         }
         if (const auto row = _store.item(space.rootItemId)) {
@@ -1638,7 +1806,16 @@ void DomainController::createItem(const Item &itemTemplate, quint64 fields, int 
         return;
     }
     if (!deletionConflicted) {
-        target.service->createItem(itemTemplate, fields, fd, options, transferId, delivering(std::move(completion)));
+        // an item kept local: the Space then has something the server never had (see "Removing a Space")
+        QPointer<DomainController> guard(this);
+        const QString spaceId = target.spaceId;
+        target.service->createItem(itemTemplate, fields, fd, options, transferId,
+            delivering([this, guard, spaceId, completion = std::move(completion)](const Error &error, const Item &item, quint64 remainingFields, bool fetch) {
+                if (guard && error.code == ErrorCode::ExcludedFromSync) {
+                    _keptLocal.insert(spaceId);
+                }
+                completion(error, item, remainingFields, fetch);
+            }));
         return;
     }
     // under a live Space: a create like any other (re-uploaded, collision rules apply), but never NoSuchItem

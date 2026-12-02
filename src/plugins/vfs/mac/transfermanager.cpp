@@ -507,6 +507,8 @@ struct TransferManager::Transfer
     std::unique_ptr<RequestTracker> tusTracker;
     /// the device factory found the source changed
     bool sourceChanged = false;
+    /// a POST or PATCH of this upload was sent: not only HEADs (a resumed upload complete before the call sends none)
+    bool tusSentBytes = false;
 
     /// the running DownloadJob or UploadJob
     QPointer<AbstractNetworkJob> job;
@@ -1105,6 +1107,9 @@ void TransferManager::onTusRequestStarted(Transfer *upload, AbstractNetworkJob *
         }
         const JobCallbackScope scope(self, tus);
         upload->tusTracker->track(reply);
+        if (HttpLogger::requestVerb(*reply) != "HEAD") {
+            upload->tusSentBytes = true;
+        }
         // a request parked for a credential refresh is resent later: by then the file may have changed
         self->sourceUnchanged(upload, upload->source->handle());
     });
@@ -1227,6 +1232,17 @@ void TransferManager::onTusFinished(Transfer *upload)
     Result result;
     result.httpStatus = tus->httpStatusCode();
 
+    if (tus->error() == QNetworkReply::NoError && !upload->tusSentBytes) {
+        // the server had the upload whole before this call (the reply to its last chunk was lost): when it completed, the file
+        // was ours, but anything may have been written to the name since, and nothing here tells. Not a success: the caller looks
+        // at what the server has (as after any failure), and the row, which led here, goes
+        qCWarning(lcFpTransfers) << "The resumed upload of" << upload->transferId << upload->relPath
+                                 << "was complete before this call: whether the server still holds it is unknown";
+        removeUploadRow(upload);
+        const QString name = upload->relPath.section(QLatin1Char('/'), -1);
+        complete(upload, {ErrorCode::CannotSynchronize, tr("The upload of %1 had completed earlier; please try again").arg(name), {}}, result);
+        return;
+    }
     if (tus->error() == QNetworkReply::NoError) {
         qCInfo(lcFpTransfers) << "Uploaded" << upload->transferId << upload->relPath << upload->size << "bytes with TUS";
         removeUploadRow(upload);
