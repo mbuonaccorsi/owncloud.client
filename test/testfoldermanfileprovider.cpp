@@ -151,6 +151,20 @@ void connectAccount(AccountState *accountState)
     QCOMPARE(accountState->state(), AccountState::Connected);
 }
 
+/** The fake server's answer to a PROPFIND of the Space's root (the folder's Space is the account's dav root, which FakeAM only
+ * knows spelled with a trailing slash; without one its request would hang): the Space starts.
+ */
+QNetworkReply *answeredRootPropfind(FakeAM *am, QNetworkAccessManager::Operation op, const QNetworkRequest &request)
+{
+    QNetworkRequest rooted = request;
+    QUrl url = rooted.url();
+    if (!url.path().endsWith(QLatin1Char('/'))) {
+        url.setPath(url.path() + QLatin1Char('/'));
+    }
+    rooted.setUrl(url);
+    return new FakePropfindReply(am->currentRemoteState(), op, rooted, am);
+}
+
 // The host state the folder pushed last, read from the plugin (VfsMac's hostState property)
 Vfs::HostState pushedHostState(Folder *folder)
 {
@@ -1110,9 +1124,10 @@ private Q_SLOTS:
         auto *am = dynamic_cast<FakeAM *>(accountState->account()->accessManager());
         QVERIFY(am);
         int rootRequests = 0;
-        am->setOverride([&rootRequests](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+        am->setOverride([&rootRequests, am](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
             if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PROPFIND") && request.rawHeader("Depth") == QByteArrayLiteral("0")) {
                 ++rootRequests;
+                return answeredRootPropfind(am, op, request);
             }
             return nullptr;
         });
@@ -1139,6 +1154,49 @@ private Q_SLOTS:
         connectAccount(accountState.get());
         QTest::qWait(100);
         QCOMPARE(rootRequests, 1);
+    }
+
+    /** A start still waiting for the server when the account goes offline, or the folder is paused, is ended (the backend ends what
+     * is in flight when it leaves Online) and runs again once Online: not a failure of the Space, so the folder's state and
+     * backendState() don't change.
+     */
+    void testInterruptedStartRunsAgainUnreported()
+    {
+        auto accountState = createDummyAccount();
+        auto *am = dynamic_cast<FakeAM *>(accountState->account()->accessManager());
+        QVERIFY(am);
+        int rootRequests = 0;
+        // the server never answers the start (FakeAM hangs on the dav root without a trailing slash)
+        am->setOverride([&rootRequests](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PROPFIND") && request.rawHeader("Depth") == QByteArrayLiteral("0")) {
+                ++rootRequests;
+            }
+            return nullptr;
+        });
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        connectAccount(accountState.get());
+        QTRY_COMPARE(rootRequests, 1);
+        const auto status = folder->syncResult().status();
+        QSignalSpy stateChanged(folder, &Folder::syncStateChange);
+
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        QTest::qWait(50);
+        QCOMPARE(rootRequests, 1);
+        connectAccount(accountState.get());
+        QTRY_COMPARE(rootRequests, 2);
+        QCOMPARE(stateChanged.count(), 0);
+        folder->setSyncPaused(true);
+        stateChanged.clear();
+        folder->setSyncPaused(false);
+        QTRY_COMPARE(rootRequests, 3);
+        QTest::qWait(50);
+        QCOMPARE(rootRequests, 3);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Idle);
+        QCOMPARE(folder->syncResult().status(), status);
+        // only the pause's own end was shown
+        QCOMPARE(stateChanged.count(), 1);
     }
 
     void testSetupErrorIsKept()

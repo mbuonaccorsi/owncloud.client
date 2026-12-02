@@ -1461,6 +1461,30 @@ void SpaceBackend::modifyItem(
         return;
     }
     const auto row = _store->item(item.id);
+    if (!row && write->fd >= 0) {
+        // tombstoned (e.g. moved on the server into a folder nobody listed, which looks like a deletion): the edit is
+        // saved as one of a deleted file, at the place the system has the item, as long as that folder is there
+        const auto deleted = _store->item(item.id, /*includeDeleted=*/true);
+        if (deleted && !deleted->isDir && deleted->spaceId == _space.spaceId && deleted->parentId != rootContainerId()) {
+            StoredItem target = *deleted;
+            if (changedFields & ItemField::ParentItemIdentifier) {
+                target.parentId = item.parentId;
+            }
+            if (changedFields & ItemField::Filename) {
+                target.name = item.name;
+            }
+            const auto parent = _store->item(target.parentId);
+            if (parent && parent->isDir && parent->spaceId == _space.spaceId && _store->relativePath(target.parentId)) {
+                if (!isStorableName(target.name)) {
+                    finishWrite(write, {ErrorCode::CannotSynchronize, tr("The server can't store the name %1").arg(target.name), {}});
+                    return;
+                }
+                qCInfo(lcFpSpace) << "Modifying" << item.id << target.name << "which is deleted here: saving the edit as a new file";
+                onEditOfDeleted(write, target);
+                return;
+            }
+        }
+    }
     if (!row || !_store->relativePath(item.id)) {
         finishWrite(write, noSuchItem(item.id));
         return;

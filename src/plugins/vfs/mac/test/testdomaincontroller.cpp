@@ -1697,6 +1697,79 @@ private Q_SLOTS:
         QCOMPARE(error.code, ErrorCode::ServerUnreachable);
     }
 
+    /** A file the store tombstoned (e.g. moved on the server into a folder nobody listed) with a local edit: the edit goes to
+     * its Space when the item's folder is live there; everything else about a tombstoned id stays NoSuchItem.
+     */
+    void testEditOfATombstonedFileIsRouted()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        const QString rootB = FakeSpaceService::rootId(QStringLiteral("space-b"));
+        ItemStore *store = controller->store();
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-dir"), QStringLiteral("space-a"), rootA, QStringLiteral("dir"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-other"), QStringLiteral("space-a"), rootA, QStringLiteral("other"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("file"))) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-sub"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("sub"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-deep"), QStringLiteral("space-a"), QStringLiteral("a-sub"), QStringLiteral("deep"))) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("a-file")) > 0);
+        QVERIFY(store->tombstoneSubtree(QStringLiteral("a-sub")) > 0);
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        a->calls.clear();
+        b->calls.clear();
+
+        const auto modify = [&](const QString &id, const QString &parentId, quint64 fields, bool withContents) {
+            Item item;
+            item.id = id;
+            item.parentId = parentId;
+            item.name = QStringLiteral("name");
+            const int fd = withContents ? makeDescriptor() : -1;
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            controller->modifyItem(item, {}, fields, fd, 0, QStringLiteral("t"), [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            if (withContents) {
+                [&] { QVERIFY(!isOpen(fd)); }();
+            }
+            return result;
+        };
+
+        // the edit, in place, moved within the Space, or renamed: to the Space
+        QVERIFY(!modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), ItemField::Contents, true));
+        QVERIFY(!modify(QStringLiteral("a-file"), QStringLiteral("a-other"), ItemField::Contents | ItemField::ParentItemIdentifier, true));
+        QVERIFY(!modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), ItemField::Contents | ItemField::Filename, true));
+        QCOMPARE(a->calls,
+            QStringList({QStringLiteral("modify(a-file, a-dir)"), QStringLiteral("modify(a-file, a-other)"), QStringLiteral("modify(a-file, a-dir)")}));
+        a->calls.clear();
+
+        // nothing to save: NoSuchItem naming the item, as before
+        for (const quint64 fields : {quint64(ItemField::Filename), quint64(ItemField::ContentModificationDate), quint64(ItemField::Contents)}) {
+            const Error error = modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), fields, false);
+            QCOMPARE(error.code, ErrorCode::NoSuchItem);
+            QCOMPARE(error.missingId, QStringLiteral("a-file"));
+        }
+        // no live folder to save it in: its own folder is gone too, a new one is gone, unknown, the root container or another Space's
+        QCOMPARE(modify(QStringLiteral("a-deep"), QStringLiteral("a-sub"), ItemField::Contents, true).code, ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("a-sub"), ItemField::Contents | ItemField::ParentItemIdentifier, true).code,
+            ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("unknown"), ItemField::Contents | ItemField::ParentItemIdentifier, true).code,
+            ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("a-file"), rootContainerId(), ItemField::Contents | ItemField::ParentItemIdentifier, true).code,
+            ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("a-file"), rootB, ItemField::Contents | ItemField::ParentItemIdentifier, true).code, ErrorCode::NoSuchItem);
+        // a folder has no contents; an unknown id stays unknown
+        QCOMPARE(modify(QStringLiteral("a-sub"), QStringLiteral("a-dir"), ItemField::Contents, true).code, ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("unknown"), QStringLiteral("a-dir"), ItemField::Contents, true).code, ErrorCode::NoSuchItem);
+        QVERIFY(a->calls.isEmpty());
+        QVERIFY(b->calls.isEmpty());
+
+        // the Space not started: as for any routed request
+        controller->detachSpace(QStringLiteral("space-a"));
+        QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), ItemField::Contents, true).code, ErrorCode::ServerUnreachable);
+    }
+
     void testPerformActionGroupsBySpace()
     {
         auto accountState = createDummyAccount();
@@ -2828,11 +2901,57 @@ private Q_SLOTS:
         controller->materializedItemsChanged({QStringLiteral("f2")}, true, [] { });
         QCOMPARE(store->materializedDescendants(rootA), QStringList({QStringLiteral("f2")}));
 
-        // and so when a new connection arrives
+        // and so when a new connection's hello is accepted: the extension sends its set again, from the start
+        const QString domainId = account->uuid().toString(QUuid::WithoutBraces);
         controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
         _host->connectBackend(controller);
+        bool accepted = false;
+        controller->hello(DomainController::protocolVersion, domainId, [&](const Error &, bool ok, const QString &) { accepted = ok; });
+        QVERIFY(accepted);
         controller->materializedItemsChanged({}, true, [] { });
         QVERIFY(store->materializedDescendants(rootA).isEmpty());
+
+        // a refused hello starts nothing afresh (the extension sends no set then)
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        controller->hello(DomainController::protocolVersion + 1, domainId, [&](const Error &, bool ok, const QString &) { accepted = ok; });
+        QVERIFY(!accepted);
+        controller->materializedItemsChanged({QStringLiteral("f2")}, true, [] { });
+        auto ids = store->materializedDescendants(rootA);
+        ids.sort();
+        QCOMPARE(ids, QStringList({QStringLiteral("f1"), QStringLiteral("f2")}));
+    }
+
+    /** The host reports the connection (backendConnected(), from the ping's reply posted to the main thread) after the
+     * extension's hello and first batch were served: the batch is kept.
+     */
+    void testMaterializedSetSurvivesALateConnectedSignal()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        for (const auto &id : {QStringLiteral("f1"), QStringLiteral("f2"), QStringLiteral("f3")}) {
+            QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-a"), rootA, id)) > 0);
+        }
+        const QString domainId = account->uuid().toString(QUuid::WithoutBraces);
+        const auto materialized = [&] {
+            auto ids = store->materializedDescendants(rootA);
+            ids.sort();
+            return ids;
+        };
+
+        // a partial set of an earlier connection is not merged into the new one
+        controller->materializedItemsChanged({QStringLiteral("f3")}, false, [] { });
+        bool accepted = false;
+        controller->hello(DomainController::protocolVersion, domainId, [&](const Error &, bool ok, const QString &) { accepted = ok; });
+        QVERIFY(accepted);
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        // the ping's reply arrives now
+        Q_EMIT _host->backendConnected();
+        controller->materializedItemsChanged({QStringLiteral("f2")}, true, [] { });
+        QCOMPARE(materialized(), QStringList({QStringLiteral("f1"), QStringLiteral("f2")}));
     }
 
     // Randomised sequences

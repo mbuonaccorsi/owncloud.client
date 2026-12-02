@@ -3400,6 +3400,95 @@ private Q_SLOTS:
         QVERIFY(!space.store.item(a1));
     }
 
+    /** A file moved on the server into a folder nobody listed looks deleted to the scan (tombstoned); its local edit is saved all
+     * the same: as a new file at its old place, never over anything, and the moved original is left as it is.
+     */
+    void testEditOfAFileMovedIntoAnUnlistedFolder_data()
+    {
+        QTest::addColumn<bool>("renamedLocally");
+        QTest::addRow("in place") << false;
+        QTest::addRow("renamed locally as well") << true;
+    }
+
+    void testEditOfAFileMovedIntoAnUnlistedFolder()
+    {
+        QFETCH(bool, renamedLocally);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        Item edited = space.stored(a1);
+        const ItemVersion base = space.versionOfStored(a1);
+        const char original = space.remote().find(QStringLiteral("A/a1"))->contentChar;
+        space.remote().rename(QStringLiteral("A/a1"), QStringLiteral("B/a1"));
+        QVERIFY(space.scan());
+        QVERIFY(!space.store.item(a1));
+        QVERIFY(space.store.item(a1, /*includeDeleted=*/true));
+        space.requests.clear();
+
+        quint64 fields = ItemField::Contents | ItemField::ContentModificationDate;
+        const QString name = renamedLocally ? QStringLiteral("a1 edited") : QStringLiteral("a1");
+        if (renamedLocally) {
+            edited.name = name;
+            fields |= ItemField::Filename;
+        }
+        const int fd = space.newSource(QByteArray(6, 'E'));
+        const auto outcome = space.modify(edited, base, fields, fd);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->fdClosedAtCompletion);
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/") + name}));
+        QVERIFY(space.lastRequest("PUT")->ifMatch.isEmpty());
+        QCOMPARE(space.lastRequest("PUT")->ifNoneMatch, QByteArrayLiteral("*"));
+        const FileInfo *saved = space.remote().find(QStringLiteral("A/") + name);
+        QVERIFY(saved);
+        QCOMPARE(saved->contentChar, 'E');
+        QCOMPARE(saved->contentSize, quint64(6));
+        // the moved original is untouched
+        const FileInfo *moved = space.remote().find(QStringLiteral("B/a1"));
+        QVERIFY(moved);
+        QCOMPARE(QString::fromUtf8(moved->fileId), a1);
+        QCOMPARE(moved->contentChar, original);
+        // the reply: the new file, into which the system merges the item
+        QCOMPARE(outcome->item.id, QString::fromUtf8(saved->fileId));
+        QVERIFY(outcome->item.id != a1);
+        QCOMPARE(outcome->item.parentId, a);
+        QCOMPARE(outcome->item.name, name);
+        QVERIFY(space.store.item(outcome->item.id));
+        QVERIFY(!space.store.item(a1));
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /// A tombstoned file without contents to save, or whose folder is gone too: NoSuchItem, and nothing reaches the server.
+    void testChangeOfATombstonedFileWithoutContents()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const QString a2 = space.idOf(QStringLiteral("A/a2"));
+        const Item item1 = space.stored(a1);
+        const Item item2 = space.stored(a2);
+        QVERIFY(space.store.tombstone(a1) > 0);
+        space.requests.clear();
+
+        Item renamed = item1;
+        renamed.name = QStringLiteral("other");
+        auto outcome = space.modify(renamed, ItemVersion{item1.contentVersion, item1.metadataVersion}, ItemField::Filename, -1);
+        QCOMPARE(outcome->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(outcome->error.missingId, a1);
+        // its folder gone as well: nowhere to save it
+        QVERIFY(space.store.tombstoneSubtree(a) > 0);
+        const int fd = space.newSource(QByteArray(6, 'E'));
+        outcome = space.modify(item2, ItemVersion{item2.contentVersion, item2.metadataVersion}, ItemField::Contents, fd);
+        QCOMPARE(outcome->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(outcome->error.missingId, a2);
+        QVERIFY(outcome->fdClosedAtCompletion);
+        QVERIFY(space.requests.isEmpty());
+    }
+
     void testRenameAndMove()
     {
         Space space(FileInfo::A12_B12_C12_S12());

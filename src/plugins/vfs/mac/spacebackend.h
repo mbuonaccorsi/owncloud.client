@@ -99,8 +99,11 @@ class TransferManager;
  *   server's item at that path with shouldFetchContent (another id there: the system merges into
  *   it). PUT 404/409, or a 412 whose listing finds nothing: the parent still there → uploaded as a
  *   new file, replied with its new id (the system merges), the old row tombstoned; else NoSuchItem
- *   naming the parent. contentModificationDate without contents is stored in mtime, no server call;
- *   the other fields are accepted and discarded.
+ *   naming the parent. A file the store has tombstoned (moved on the server into a folder nobody
+ *   listed looks deleted) with contents to save: the same edit of a deleted file, at its place as the
+ *   system has it (new parent and name if changed), when that folder is live here; without contents,
+ *   or without that folder, NoSuchItem. contentModificationDate without contents is stored in mtime,
+ *   no server call; the other fields are accepted and discarded.
  * - deleteItem(): the Space root → NotPermitted. A file whose stored contentVersion differs from
  *   the base → DeletionRejected with the stored item; else DELETE with If-Match: <stored etag>, a
  *   412 lists it: content still the base's → DELETE again with the new etag (once), else

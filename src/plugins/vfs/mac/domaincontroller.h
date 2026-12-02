@@ -58,6 +58,9 @@ class FileProviderHost;
  * (spaceStateChanged()) and is tried again when the Space's host state returns to Online, on
  * SpacesManager::spaceChanged and spaceAdded for the Space, on SpacesManager::ready, and every
  * startRetryInterval() while it keeps failing; a start() succeeding after a failure reports Idle.
+ * A start() ending with an error while the Space's host state is no longer Online (the service ends what is in
+ * flight when it leaves Online: a pause, a sign-out, the folder's removal) is not a failure: nothing is reported,
+ * and it runs again when the host state returns to Online.
  *
  * The root listing, and itemForIdentifier() of a Space root, come from the stored root row of every
  * SpaceRow, attached or not (a SpaceRow whose root row isn't stored yet is left out); detaching changes
@@ -91,6 +94,10 @@ class FileProviderHost;
  * hello() refuses an extension speaking another protocol version; only an extension older than the app
  * is also asked to exit (best effort: it exits by itself when it learns the app is newer), never a newer
  * one, which waits for the app to be updated.
+ *
+ * The materialised set (materializedItemsChanged()) is accumulated over batches and stored on the last one. The
+ * extension sends it in full after every accepted hello, so an accepted hello starts the accumulation afresh, and so
+ * does a lost connection; backendConnected() doesn't (it follows the ping's reply, maybe after the first batches).
  *
  * Lifetime: survives its last detachSpace(). Destroyed (deleteLater) only after the domain was removed
  * with the last Space, at QCoreApplication::aboutToQuit, or when its account is destroyed.
@@ -292,6 +299,8 @@ private:
     /// The Space a stored item belongs to; empty when unknown.
     QString spaceOf(const QString &id);
     Route route(const QString &id);
+    /// The attached and started service of a Space, or the error to reply with.
+    Route routeToSpace(const QString &spaceId);
     /// SpaceService::writable() of the attached Space, false when not attached.
     bool writableFor(const QString &spaceId) const;
     QList<Item> toItems(const QList<StoredItem> &rows) const;
@@ -343,6 +352,7 @@ private:
     bool _scanWhenReachable = false;
     /// runs retryStarts() while a start() failed
     QTimer *_startRetryTimer;
+    /// The batches of the materialised set since the last accepted hello, lost connection or last batch
     QSet<QString> _materialized;
 };
 

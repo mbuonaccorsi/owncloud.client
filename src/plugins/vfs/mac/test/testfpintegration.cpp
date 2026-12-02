@@ -1086,6 +1086,104 @@ private Q_SLOTS:
         QCOMPARE(host->calls().count(workingSetSignal()), signalsBefore);
     }
 
+    /** A file moved on the server into a folder nobody listed looks deleted to the scan; a local edit of it, arriving after the
+     * scan, is not dropped: its bytes reach the server, as the file at its old place or, when something took that name, as a
+     * conflict copy next to it. The moved original stays as it was.
+     */
+    void testEditOfAFileMovedIntoAnUnlistedFolder_data()
+    {
+        QTest::addColumn<bool>("nameTaken");
+        QTest::addRow("old place free") << false;
+        QTest::addRow("old place taken") << true;
+    }
+
+    void testEditOfAFileMovedIntoAnUnlistedFolder()
+    {
+        QFETCH(bool, nameTaken);
+        FileInfo tree = remoteTree();
+        tree.mkdir(QStringLiteral("B/hidden"));
+        auto accountState = createDummyAccountWithFileSupport(tree);
+        Account *account = accountState->account();
+        const QUrl urlB = spaceUrl(account, QStringLiteral("B"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"1\"")}}));
+        fakeAm(account)->setHonourIfMatch(true);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-b")));
+        Folder *folder = addFolder(accountState.get(), urlB, QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        const Item spaceRoot = rootListing(backend).first();
+        // the Space's folder is listed, "hidden" never is
+        const auto top = enumerate(backend, spaceRoot.id);
+        QVERIFY(waitFor(top));
+        QCOMPARE(names(top->items), QStringList({QStringLiteral("hidden"), QStringLiteral("project.txt")}));
+        const Item project = *byName(top->items, QStringLiteral("project.txt"));
+        settle();
+        FileInfo &remote = fakeAm(account)->currentRemoteState();
+
+        // moved on the server into the unlisted folder (and maybe a new file in its place): the scan sees a deletion
+        remote.rename(QStringLiteral("B/project.txt"), QStringLiteral("B/hidden/project.txt"));
+        if (nameTaken) {
+            remote.insert(QStringLiteral("B/project.txt"), quint64(3), 'X');
+        }
+        const auto anchor = currentAnchor(backend);
+        QVERIFY(anchor->done);
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"2\"")}}));
+        QSignalSpy spaceChanged(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(spaceChanged.size(), 1);
+        settle();
+        const auto changes = changesSince(backend, anchor->anchor);
+        QVERIFY(changes->done);
+        QVERIFY(changes->deleted.contains(project.id));
+        QCOMPARE(itemFor(backend, project.id)->error.code, ErrorCode::NoSuchItem);
+
+        // the local edit, made before the system heard of the deletion
+        const QByteArray edit(11, 'E');
+        const int fd = sourceFile(edit);
+        QVERIFY(fd >= 0);
+        const auto edited = modify(backend, project, ItemField::Contents | ItemField::ContentModificationDate, fd, QStringLiteral("upload-1"));
+        QVERIFY(waitFor(edited));
+        QVERIFY2(!edited->error, qPrintable(edited->error.message));
+        QVERIFY(fcntl(fd, F_GETFD) == -1);
+        QVERIFY(edited->item.id != project.id);
+        QCOMPARE(edited->item.parentId, spaceRoot.id);
+        QCOMPARE(edited->item.name, QStringLiteral("project.txt"));
+
+        // nothing lost: the moved original as it was, the edit's bytes on the server
+        const FileInfo *moved = remote.find(QStringLiteral("B/hidden/project.txt"));
+        QVERIFY(moved);
+        QCOMPARE(QString::fromUtf8(moved->fileId), project.id);
+        QCOMPARE(moved->contentChar, 'P');
+        QCOMPARE(moved->contentSize, quint64(8));
+        const FileInfo *atOldPlace = remote.find(QStringLiteral("B/project.txt"));
+        QVERIFY(atOldPlace);
+        QCOMPARE(edited->item.id, QString::fromUtf8(atOldPlace->fileId));
+        QStringList copies;
+        for (const auto &child : std::as_const(remote.find(QStringLiteral("B"))->children)) {
+            if (child.name.contains(QStringLiteral("conflicted copy"))) {
+                copies.append(child.name);
+                QCOMPARE(child.contentChar, 'E');
+                QCOMPARE(child.contentSize, quint64(edit.size()));
+            }
+        }
+        if (nameTaken) {
+            // the server's file keeps its place and content; the system fetches it, the edit is in the copy
+            QCOMPARE(atOldPlace->contentChar, 'X');
+            QVERIFY(edited->shouldFetchContent);
+            QCOMPARE(copies.size(), 1);
+        } else {
+            QCOMPARE(atOldPlace->contentChar, 'E');
+            QCOMPARE(atOldPlace->contentSize, quint64(edit.size()));
+            QVERIFY(copies.isEmpty());
+        }
+        QCOMPARE(itemFor(backend, edited->item.id)->item.id, edited->item.id);
+    }
+
     /// The folder goes while its Space is still starting: the domain and the store go with it, and the start's end changes nothing.
     void testRemovingTheFolderWhileTheSpaceStarts_data()
     {
