@@ -339,6 +339,9 @@ Q_SIGNALS:
      * unsynced files at path, for the user to look at. Only from plugins that don't use the sync engine; emitted by every
      * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned, and
      * may be none: lastPreservedUserDataLocation() keeps it.
+     *
+     * Delivery is not guaranteed once the folder is removed: its instance goes with it, usually before the removal ends. The
+     * GUI therefore doesn't use this signal; it reads OCC::FileProviderPreservedData and follows its notifier().
      */
     void preservedUserDataLocation(const QString &path);
 

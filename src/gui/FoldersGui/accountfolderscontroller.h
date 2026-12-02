@@ -18,10 +18,15 @@
 #include "folderman.h"
 #include "gui/owncloudguilib.h"
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QMessageBox>
 #include <QObject>
 #include <QPointer>
 #include <QUuid>
+
+#include <chrono>
+#include <optional>
 
 class QAction;
 
@@ -44,13 +49,18 @@ class ColorManager;
  *   in a message;
  * - a notice for each place the system kept unsynced files when File Provider data was removed
  *   (FolderMan::preservedUserData()): this account's, and those of accounts that were removed, until dismissed.
- * The messages of the pin actions are opened without blocking (QMessageBox::open()) on the view.
+ * The messages of the pin actions are opened without blocking (QMessageBox::open()) on the view. The availability walks the
+ * Space's items in the store: it is cached for availabilityCacheTime, and dropped on the folder's state changes and the
+ * pin actions.
  */
 class OWNCLOUDGUI_EXPORT AccountFoldersController : public QObject
 {
     Q_OBJECT
 public:
     explicit AccountFoldersController(AccountState *state, AccountFoldersView *view, QObject *parent);
+
+    /// How long the availability shown for a Space is reused (about 65 ms for 50,000 items in a debug build)
+    static std::chrono::milliseconds availabilityCacheTime;
 
 signals:
     void removeFolderFromGui(OCC::Folder *f);
@@ -90,6 +100,16 @@ private:
     // set while onFreeUpSpace() waits for Vfs::setPinState(): evictions failing meanwhile are reported with its result
     QPointer<Folder> _freeingUpSpace;
     int _evictionsFailedWhileFreeingUp = 0;
+
+    /// Vfs::availability("") of a File Provider folder, cached (see availabilityCacheTime); none while unknown
+    std::optional<VfsItemAvailability> spaceAvailability(Folder *folder);
+    struct CachedAvailability
+    {
+        std::optional<VfsItemAvailability> value;
+        QElapsedTimer age;
+    };
+    /// by folder id
+    QHash<QByteArray, CachedAvailability> _availabilityCache;
 
     // menu actions:
     QAction *_showInSystemFolder = nullptr;

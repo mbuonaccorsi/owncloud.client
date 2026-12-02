@@ -1900,8 +1900,16 @@ void FolderMan::resumeInterruptedFileProviderRemovals()
         if (!accountState->account()) {
             continue;
         }
-        const auto folders = foldersForAccount(accountState->account()->uuid());
+        const QUuid accountId = accountState->account()->uuid();
+        const auto folders = foldersForAccount(accountId);
         if (std::any_of(folders.cbegin(), folders.cend(), [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; })) {
+            continue;
+        }
+        // a File Provider definition this launch couldn't load still has its Space in the domain: removing the domain for the
+        // interrupted removals would take that Space with it. Its folder finishes them once it loads.
+        if (!_keptFileProviderSpaces.value(accountId).isEmpty()) {
+            qCInfo(lcFolderMan) << "Not finishing the interrupted File Provider removals of account" << accountId
+                                << ": it has File Provider folders that could not be loaded";
             continue;
         }
         // cheap when there is nothing to finish; the work goes on without the instance

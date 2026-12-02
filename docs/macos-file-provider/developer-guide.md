@@ -79,8 +79,8 @@ Everything behind the XPC adapter runs on the Qt main thread.
 | Class | Role for File Provider folders |
 |---|---|
 | `Folder` | Never syncs. Pushes `Vfs::setHostState()` from the account state and the pause; maps `Vfs::backendStateChanged()` to its sync state and keeps it as `Folder::backendState()`. |
-| `FolderMan` | Creates and removes the folders, the account-level mode switch, and at startup `Vfs::resumeInterruptedRemovals()` for each account without a File Provider folder. Forwards `Vfs::evictionsFailed()` (`FolderMan::evictionsFailed`) and the changes of the preserved-data list (`FolderMan::preservedUserDataChanged`, from `FileProviderPreservedData::notifier()`: a domain removal often ends after the folders that asked for it are gone). |
-| `AccountFoldersController`, `AccountFoldersView` (`FoldersGui/`) | The account's folder list: the "Use virtual files" / "Stop using virtual files" switch, the System Settings notice and action while the provider is switched off, "Always keep downloaded" and "Free up space" with the availability on a Space's row (`Vfs::setPinState("")`, `Vfs::availability("")`), and a notice per preserved-data location (this account's and removed accounts') with "Show in Finder" and "Dismiss". Exported from `owncloudGui` for `AccountFoldersControllerTest`. |
+| `FolderMan` | Creates and removes the folders, the account-level mode switch, and at startup `Vfs::resumeInterruptedRemovals()` for each account without a File Provider folder, loaded or kept (a kept definition's Space is still in the domain). Forwards `Vfs::evictionsFailed()` (`FolderMan::evictionsFailed`) and the changes of the preserved-data list (`FolderMan::preservedUserDataChanged`, from `FileProviderPreservedData::notifier()`: a domain removal often ends after the folders that asked for it are gone). |
+| `AccountFoldersController`, `AccountFoldersView` (`FoldersGui/`) | The account's folder list: the "Use virtual files" / "Stop using virtual files" switch, the System Settings notice and action while the provider is switched off, "Always keep downloaded" and "Free up space" with the availability on a Space's row (`Vfs::setPinState("")`, `Vfs::availability("")`; the availability walks the Space's items, about 65 ms for 50,000 items in a debug build, so it is cached for 10 s and dropped on the folder's state changes and the pin actions), and a notice per preserved-data location (this account's and removed accounts') with "Show in Finder" and "Dismiss". Exported from `owncloudGui` for `AccountFoldersControllerTest`. |
 
 ### Extension side: `shell_integration/MacOSX/OwnCloudFileProvider`
 
@@ -308,7 +308,7 @@ ctest --test-dir build-dev --output-on-failure -R "SpaceBackend|DomainController
 | `FolderManFileProviderTest` | `test/testfoldermanfileprovider.cpp` | `BUILD_FILE_PROVIDER` | A File Provider folder is never scheduled, watched or registered with the socket API; stub and settings handling; status mapping. |
 | `FileProviderOptInTest` | `test/testfileprovideroptin.cpp` | always | The new-account wizard's virtual-files option. |
 | `FileProviderModeSwitchTest` | `test/testfileprovidermodeswitch.cpp` | always (skips its File Provider cases without the plugin) | Switching an account both ways, including randomised scenarios. |
-| `AccountFoldersControllerTest` | `test/testaccountfolderscontroller.cpp` | always (skips its File Provider cases without the plugin; offscreen) | The account's folder list: the switch offer, the System Settings notice and action, the pin actions with their refusals and eviction failures, the preserved-data notices, the startup resume of interrupted removals. |
+| `AccountFoldersControllerTest` | `test/testaccountfolderscontroller.cpp` | always (skips its File Provider cases without the plugin; offscreen) | The account's folder list: the switch offer, the System Settings notice and action, the pin actions with their refusals and eviction failures (at once, later, and after the system was given the pin change, through the plugin's classes and the loopback host's `setEvictionResult()`), the preserved-data notices, the startup resume of interrupted removals. |
 | `TusUploadJobTest` | `test/testtusuploadjob.cpp` | always | The TUS upload job extracted into libsync. |
 | `StaticBackendTest` | `test/fileprovider/teststaticbackend.cpp` | `BUILD_FILE_PROVIDER` | The probe's static backend. |
 | `FakeServerProbeTest` | `test/fileprovider/testfakeserverprobe.cpp` | `BUILD_FILE_PROVIDER` | The probe's `--fake-server` mode on the loopback host. |
@@ -504,7 +504,8 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
   account left they appear once one is added. Nothing removes the list's entries but "Dismiss"
   (also not removing an account).
 - `resumeInterruptedRemovals()` needs the account: a removal interrupted by a quit while the
-  account itself was being removed is not finished.
+  account itself was being removed is not finished. An account with a File Provider definition
+  that could not be loaded waits until it loads.
 - A recursive delete of a folder nobody has opened lists it inside the delete, up to 200 folders
   and 5,000 entries; a bigger one is rejected.
 - Only new files are resumable uploads; edits (`If-Match`) and small files start over. Downloads

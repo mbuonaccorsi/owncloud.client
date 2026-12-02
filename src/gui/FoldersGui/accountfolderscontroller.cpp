@@ -41,6 +41,8 @@ namespace OCC {
 
 Q_LOGGING_CATEGORY(lcAccountFoldersController, "gui.accountfolders.controller", QtInfoMsg)
 
+std::chrono::milliseconds AccountFoldersController::availabilityCacheTime = std::chrono::seconds(10);
+
 AccountFoldersController::AccountFoldersController(AccountState *state, AccountFoldersView *view, QObject *parent)
     : QObject{parent}
     , _accountState(state)
@@ -71,7 +73,12 @@ AccountFoldersController::AccountFoldersController(AccountState *state, AccountF
     connect(_view, &AccountFoldersView::openProviderSettingsTriggered, this, &AccountFoldersController::onOpenProviderSettingsFromNotice);
     // Folder::backendState() changes come with a sync state change
     connect(folderMan, &FolderMan::folderSyncStateChange, this, [this](Folder *folder) {
-        if (!folder || isAccountFolder(folder)) {
+        if (!folder) {
+            _availabilityCache.clear();
+            updateProviderSettingsNotice();
+        } else if (isAccountFolder(folder)) {
+            // the backend scanned, went offline, ...: what is downloaded may have changed
+            _availabilityCache.remove(folder->id());
             updateProviderSettingsNotice();
         }
     });
@@ -82,6 +89,11 @@ AccountFoldersController::AccountFoldersController(AccountState *state, AccountF
         }
     };
     connect(folderMan, &FolderMan::folderRemoved, this, updateLater);
+    connect(folderMan, &FolderMan::folderRemoved, this, [this](const QUuid &, Folder *folder) {
+        if (folder) {
+            _availabilityCache.remove(folder->id());
+        }
+    });
     connect(folderMan, &FolderMan::folderListChanged, this, updateLater);
     updateProviderSettingsNotice();
 
@@ -329,6 +341,7 @@ void AccountFoldersController::onKeepDownloaded()
     }
 
     qCInfo(lcAccountFoldersController) << "Keeping the files of" << _currentFolder->displayName() << "downloaded";
+    _availabilityCache.remove(_currentFolder->id());
     if (!_currentFolder->vfs().setPinState(QString(), PinState::AlwaysLocal)) {
         showMessage(QMessageBox::Warning, tr("Always keep downloaded"),
             tr("The files of “%1” can't be kept downloaded right now: they are not known yet, or the change could not be recorded. "
@@ -346,6 +359,7 @@ void AccountFoldersController::onFreeUpSpace()
 
     qCInfo(lcAccountFoldersController) << "Freeing up the space of" << _currentFolder->displayName();
     QPointer<Folder> folder = _currentFolder;
+    _availabilityCache.remove(folder->id());
     _freeingUpSpace = folder;
     _evictionsFailedWhileFreeingUp = 0;
     const bool done = folder->vfs().setPinState(QString(), PinState::OnlineOnly);
@@ -371,6 +385,7 @@ void AccountFoldersController::onEvictionsFailed(Folder *folder, const QString &
     if (!isAccountFolder(folder) || count <= 0) {
         return;
     }
+    _availabilityCache.remove(folder->id());
     if (folder == _freeingUpSpace) {
         _evictionsFailedWhileFreeingUp += count;
         return;
@@ -388,6 +403,21 @@ void AccountFoldersController::showEvictionsFailed(Folder *folder, const QString
             nullptr, count)
             .arg(name),
         QStringLiteral("evictionsFailedDialog"));
+}
+
+std::optional<VfsItemAvailability> AccountFoldersController::spaceAvailability(Folder *folder)
+{
+    auto it = _availabilityCache.find(folder->id());
+    if (it != _availabilityCache.end() && it->age.isValid() && it->age.durationElapsed() < availabilityCacheTime) {
+        return it->value;
+    }
+    CachedAvailability cached;
+    if (const auto result = folder->vfs().availability(QString())) {
+        cached.value = *result;
+    }
+    cached.age.start();
+    _availabilityCache.insert(folder->id(), cached);
+    return cached.value;
 }
 
 void AccountFoldersController::showMessage(QMessageBox::Icon icon, const QString &title, const QString &text, const QString &objectName)
@@ -607,9 +637,7 @@ void AccountFoldersController::updateActions()
     std::optional<VfsItemAvailability> availability;
     bool keptDownloaded = false;
     if (isFileProviderFolder) {
-        if (const auto result = _currentFolder->vfs().availability(QString())) {
-            availability = *result;
-        }
+        availability = spaceAvailability(_currentFolder);
         const auto pin = _currentFolder->vfs().pinState(QString());
         keptDownloaded = pin && *pin == PinState::AlwaysLocal;
     }

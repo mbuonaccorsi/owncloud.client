@@ -145,7 +145,17 @@ void LoopbackFileProviderHost::signalEnumerator(const QString &containerId)
 void LoopbackFileProviderHost::evictItem(const QString &id, std::function<void(const Error &error)> completion)
 {
     _calls.append(QStringLiteral("evictItem(%1)").arg(id));
-    completion({});
+    if (_evictionAsync) {
+        QMetaObject::invokeMethod(this, [completion = std::move(completion), error = _evictionError] { completion(error); }, Qt::QueuedConnection);
+        return;
+    }
+    completion(_evictionError);
+}
+
+void LoopbackFileProviderHost::setEvictionResult(const Error &error, bool async)
+{
+    _evictionError = error;
+    _evictionAsync = async;
 }
 
 void LoopbackFileProviderHost::waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion)

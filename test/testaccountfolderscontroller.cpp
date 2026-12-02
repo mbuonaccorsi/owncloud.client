@@ -30,6 +30,16 @@
 
 #include <syncenginetestutils.h>
 
+#ifdef OC_TEST_EXPECTS_FILE_PROVIDER
+// The plugin module has its own copies of these classes: the test reaches the folders' controller through
+// VfsMac::domainController() and uses it only through BackendService's virtual functions, DomainController::host() and the
+// loopback host (as FpIntegrationTest does).
+#include "backendservice.h"
+#include "domaincontroller.h"
+#include "fileproviderhost_loopback.h"
+#include "fptypes.h"
+#endif
+
 using namespace OCC;
 
 namespace {
@@ -90,12 +100,17 @@ void connectAccount(AccountState *accountState)
 }
 
 // a File Provider account whose Spaces each got a started folder; connected, their backends start, too
-void makeFileProviderAccount(AccountStateRaii &accountState, const QStringList &spaceIds, bool refuseSpaces = false, bool connect = false)
+// remoteFiles: paths of files of 10 bytes on the server, below the Spaces' directories ("space-a/a.txt")
+void makeFileProviderAccount(
+    AccountStateRaii &accountState, const QStringList &spaceIds, bool refuseSpaces = false, bool connect = false, const QStringList &remoteFiles = {})
 {
     FolderMan *folderMan = TestUtils::folderMan();
     FileInfo remote;
     for (const auto &spaceId : spaceIds) {
         remote.mkdir(spaceId);
+    }
+    for (const auto &path : remoteFiles) {
+        remote.insert(path, quint64(10));
     }
     accountState = createDummyAccountWithFileSupport(remote);
     Account *account = accountState->account();
@@ -185,6 +200,97 @@ void addPreserved(const QUuid &accountId, const QString &path)
     auto settings = ConfigFile::makeQSettings();
     FileProviderPreservedData::add(settings, accountId, path);
 }
+
+QString expectedStubPath(const QUuid &accountUuid, const QByteArray &folderId)
+{
+    return ConfigFile::configPath() + QStringLiteral("fileprovider/") + accountUuid.toString(QUuid::WithoutBraces) + QLatin1Char('/')
+        + QString::fromUtf8(folderId) + QLatin1Char('/');
+}
+
+void saveDefinition(Account *account, const FolderDefinition &definition)
+{
+    auto settings = ConfigFile::makeQSettings();
+    settings.beginGroup(QStringLiteral("Accounts/%1/Folders/%2").arg(account->groupIndex(), QString::fromUtf8(definition.id())));
+    FolderDefinition::save(settings, definition);
+    settings.endGroup();
+    settings.sync();
+}
+
+#ifdef OC_TEST_EXPECTS_FILE_PROVIDER
+FileProvider::DomainController *domainControllerOf(Folder *folder)
+{
+    QObject *controller = nullptr;
+    if (!QMetaObject::invokeMethod(&folder->vfs(), "domainController", Qt::DirectConnection, qReturnArg(controller))) {
+        return nullptr;
+    }
+    return static_cast<FileProvider::DomainController *>(controller);
+}
+
+FileProvider::LoopbackFileProviderHost *loopbackHostOf(Folder *folder)
+{
+    auto *controller = domainControllerOf(folder);
+    return controller ? static_cast<FileProvider::LoopbackFileProviderHost *>(controller->host()) : nullptr;
+}
+
+int evictionCalls(FileProvider::LoopbackFileProviderHost *host)
+{
+    const auto calls = host->calls();
+    return int(std::count_if(calls.cbegin(), calls.cend(), [](const QString &call) { return call.startsWith(QLatin1String("evictItem(")); }));
+}
+
+/** Plays the extension: lists the Space's root folder, then reports every file in it downloaded (materialised). Returns
+ * their ids; empty on failure.
+ */
+QStringList materializeSpaceFiles(Folder *folder)
+{
+    FileProvider::BackendService *backend = domainControllerOf(folder);
+    if (!backend) {
+        return {};
+    }
+    QString spaceRootId;
+    backend->enumerateItems(FileProvider::rootContainerId(), {}, [&](const FileProvider::Error &, const QList<FileProvider::Item> &items, const QByteArray &) {
+        for (const auto &item : items) {
+            if (item.name == folder->displayName()) {
+                spaceRootId = item.id;
+            }
+        }
+    });
+    if (spaceRootId.isEmpty()) {
+        return {};
+    }
+    bool listed = false;
+    QStringList fileIds;
+    backend->enumerateItems(spaceRootId, {}, [&](const FileProvider::Error &error, const QList<FileProvider::Item> &items, const QByteArray &) {
+        listed = true;
+        for (const auto &item : items) {
+            if (!error && !item.isDir) {
+                fileIds.append(item.id);
+            }
+        }
+    });
+    // a depth-1 listing of the Space's root
+    if (!QTest::qWaitFor([&] { return listed; })) {
+        return {};
+    }
+    backend->materializedItemsChanged(fileIds, /*isLastBatch=*/true, [] { });
+    return fileIds;
+}
+
+/// Plays the system asking for the working set's changes from the current anchor: what was changed so far is delivered
+bool deliverChanges(Folder *folder)
+{
+    FileProvider::BackendService *backend = domainControllerOf(folder);
+    if (!backend) {
+        return false;
+    }
+    QByteArray anchor;
+    backend->currentSyncAnchor(FileProvider::workingSetId(), [&](const FileProvider::Error &, const QByteArray &current) { anchor = current; });
+    bool done = false;
+    backend->enumerateChanges(FileProvider::workingSetId(), anchor, 1000,
+        [&](const FileProvider::Error &error, const QList<FileProvider::Item> &, const QStringList &, const QByteArray &, bool) { done = !error; });
+    return done;
+}
+#endif
 
 // the plugin's report of evictions that failed, as its DomainController emits it
 bool reportEvictionsFailed(Folder *folder, const QString &spaceId, const QString &relPath, int count)
@@ -516,6 +622,106 @@ private Q_SLOTS:
         }
     }
 
+    // "Free up space" whose evictions fail: at once during the call, later from the event loop, or once the system has the
+    // pin change; each time exactly one message with the number of files, never also the refusal
+    void testFreeUpSpaceEvictionFailures()
+    {
+#ifndef OC_TEST_EXPECTS_FILE_PROVIDER
+        QSKIP("the test needs the macOS File Provider plugin's classes (BUILD_FILE_PROVIDER)");
+#else
+        FolderMan *folderMan = TestUtils::folderMan();
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeFileProviderAccount(accountState, {QStringLiteral("space-a")}, /*refuseSpaces=*/false, /*connect=*/true,
+            {QStringLiteral("space-a/a.txt"), QStringLiteral("space-a/b.txt")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
+        QTRY_VERIFY(folder->vfs().availability(QString()));
+        auto *host = loopbackHostOf(folder);
+        QVERIFY(host);
+
+        // the availability is cached: a change behind the controller's back shows once the folder's state changes
+        const auto cacheTime = AccountFoldersController::availabilityCacheTime;
+        AccountFoldersController::availabilityCacheTime = std::chrono::hours(1);
+        auto restoreCacheTime = qScopeGuard([cacheTime] { AccountFoldersController::availabilityCacheTime = cacheTime; });
+        Page page(accountState.get());
+        QVERIFY(page.select(folder));
+        auto *availability = page.action(QStringLiteral("availabilityAction"));
+        QCOMPARE(availability->text(), Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
+        QCOMPARE(materializeSpaceFiles(folder).size(), 2);
+        Q_EMIT page.menu()->aboutToShow();
+        QCOMPARE(availability->text(), Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
+        Q_EMIT folder->syncStateChange();
+        Q_EMIT page.menu()->aboutToShow();
+        QCOMPARE(availability->text(), Utility::enumToDisplayName(*folder->vfs().availability(QString())));
+        QVERIFY(availability->text() != Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
+
+        auto *freeUp = page.action(QStringLiteral("freeUpSpaceAction"));
+        const auto messages = [&page] { return page.view.findChildren<QMessageBox *>(); };
+        const auto expectOneEvictionMessage = [&] {
+            QCOMPARE(messages().size(), 1);
+            QCOMPARE(messages().first()->objectName(), QStringLiteral("evictionsFailedDialog"));
+            QVERIFY2(messages().first()->text().contains(QLatin1String("2 downloaded file")), qPrintable(messages().first()->text()));
+            messages().first()->close();
+            QTRY_VERIFY(messages().isEmpty());
+        };
+        const FileProvider::Error inUse{FileProvider::ErrorCode::CannotSynchronize, QStringLiteral("in use")};
+
+        // nothing pinned: the files are evicted during the call, and fail at once
+        host->setEvictionResult(inUse);
+        int calls = evictionCalls(host);
+        Q_EMIT page.menu()->aboutToShow();
+        QVERIFY(freeUp->isEnabled());
+        freeUp->trigger();
+        QCOMPARE(evictionCalls(host), calls + 2);
+        expectOneEvictionMessage();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // they fail later
+        host->setEvictionResult(inUse, /*async=*/true);
+        calls = evictionCalls(host);
+        freeUp->trigger();
+        QCOMPARE(evictionCalls(host), calls + 2);
+        QVERIFY(messages().isEmpty());
+        QTRY_COMPARE(messages().size(), 1);
+        // and nothing more comes
+        QTest::qWait(50);
+        expectOneEvictionMessage();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // kept downloaded first: freeing up unpins, and the evictions wait until the system has that change
+        page.action(QStringLiteral("alwaysKeepDownloadedAction"))->trigger();
+        QVERIFY(messages().isEmpty());
+        host->setEvictionResult(inUse);
+        calls = evictionCalls(host);
+        freeUp->trigger();
+        QCOMPARE(evictionCalls(host), calls);
+        QVERIFY(messages().isEmpty());
+        QVERIFY(deliverChanges(folder));
+        QTRY_COMPARE(evictionCalls(host), calls + 2);
+        QTRY_COMPARE(messages().size(), 1);
+        expectOneEvictionMessage();
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        // they succeed: no message
+        host->setEvictionResult({});
+        calls = evictionCalls(host);
+        freeUp->trigger();
+        QCOMPARE(evictionCalls(host), calls + 2);
+        QTest::qWait(50);
+        QVERIFY(messages().isEmpty());
+
+        folderMan->removeFolderFromGui(folder);
+#endif
+    }
+
     // at startup, the removals a quit interrupted are finished for an account without a File Provider folder
     void testInterruptedRemovalsResumedAtStartup()
     {
@@ -537,6 +743,32 @@ private Q_SLOTS:
             // nothing to finish them with
             QVERIFY(ConfigFile::makeQSettings().contains(key));
         }
+    }
+
+    // not for an account with a File Provider definition this launch couldn't load: its Space is still in the domain, which
+    // finishing the removals would remove
+    void testInterruptedRemovalsWaitForKeptFolders()
+    {
+        FolderMan *folderMan = TestUtils::folderMan();
+        QVERIFY(folderMan->folders().isEmpty());
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        // no journal path, as if the plugin had been missing at the last launch (as in FolderManFileProviderTest)
+        FolderDefinition kept(account->davUrl(), QStringLiteral("space-kept"), QStringLiteral("Kept"));
+        kept.setVirtualFilesMode(Vfs::MacFileProvider);
+        kept.setLocalPath(expectedStubPath(account->uuid(), kept.id()));
+        saveDefinition(account, kept);
+        const QString key = QStringLiteral("FileProvider/%1/removingSpaces").arg(account->uuid().toString(QUuid::WithoutBraces));
+        {
+            auto settings = ConfigFile::makeQSettings();
+            settings.setValue(key, QStringList{QStringLiteral("space-gone")});
+        }
+
+        QVERIFY(folderMan->setupFoldersFromConfig().has_value());
+        folderMan->setSyncEnabled(true);
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
+        QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
+        QVERIFY(ConfigFile::makeQSettings().contains(key));
     }
 };
 

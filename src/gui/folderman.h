@@ -597,8 +597,9 @@ private:
     /// Ends a pending switch to the File Provider: switches when abortReason is empty, else reports it. Calls its done callback.
     void finishSwitchToFileProvider(const QUuid &accountId, const QString &abortReason);
 
-    /// At startup: for each account without a File Provider folder, finishes the removals of its File Provider data a quit
-    /// interrupted (Vfs::resumeInterruptedRemovals()); a File Provider folder finishes them itself
+    /// At startup: for each account without a File Provider folder, loaded or kept (hasKeptFileProviderDefinition()), finishes
+    /// the removals of its File Provider data a quit interrupted (Vfs::resumeInterruptedRemovals()); a File Provider folder
+    /// finishes them itself
     void resumeInterruptedFileProviderRemovals();
 
     bool isAccountReadyForSync(AccountState *accountState) const;

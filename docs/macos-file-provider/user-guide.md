@@ -5,9 +5,9 @@ account's files in Finder through Apple's File Provider and downloads them when 
 How it is built and tested is in [developer-guide.md](developer-guide.md).
 
 The feature is experimental. It exists only in builds made with `BUILD_FILE_PROVIDER=ON`; in
-other builds nothing on this page appears. This page describes the state after Wave 5 of the
-work. Where something has only been checked with the test server of the live gates, not yet
-against a real server or by hand in Finder, the text says so.
+other builds nothing on this page appears. Where something has only been checked with the
+test server of the client's live tests, not yet against a real server or by hand in Finder,
+the text says so.
 
 ## Contents
 
@@ -228,6 +228,8 @@ Finder shows no pending uploads in the Space before removing it.
 - **Removing the last Space or the account** removes the account's location; the client asks
   macOS to keep the changes that were not uploaded yet in a separate folder.
 - If the client is quit while it removes a Space, it finishes the removal when it starts again.
+  This is not so when the account itself was being removed: its location may then stay in
+  Finder.
 
 ## Changes macOS kept for you
 
@@ -236,7 +238,8 @@ folders, removing the account, removing its last Space, or the fallback above), 
 the changes that were not uploaded yet in a separate folder. The account's page then shows a
 notice for each such folder, with when it happened and where it is:
 
-- **"Show in Finder"** opens that folder (offered while the folder exists). Copy back what you
+- **"Show in Finder"** opens a Finder window with that folder selected (offered while the folder
+  exists). Copy back what you
   need.
 - **"Dismiss"** removes the notice; the folder itself is left as it is.
 

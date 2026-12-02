@@ -104,6 +104,9 @@ if(APPLE AND BUILD_FILE_PROVIDER)
     # with the option the File Provider cases must run, not skip
     add_dependencies(AccountFoldersControllerTest vfs_macfileprovider)
     target_compile_definitions(AccountFoldersControllerTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
+    # plays the extension and the loopback host's evictions through the plugin's classes (see the test); plain signature
+    # as ecm_add_test's
+    target_link_libraries(AccountFoldersControllerTest vfs_plugin_mac_static SQLite::SQLite3)
 endif()
 
 add_subdirectory(modeltests)
