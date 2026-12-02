@@ -500,16 +500,19 @@ private Q_SLOTS:
         {
             auto done = makeFlag();
             __block BOOL ok = NO;
+            __block NSInteger protocolVersion = -1;
             __block NSString *version = nil;
             [backend helloWithProtocolVersion:OCFP_PROTOCOL_VERSION
                              domainIdentifier:@"domain"
-                                        reply:^(BOOL replyOk, NSString *appVersion, NSError *error) {
+                                        reply:^(BOOL replyOk, NSInteger appProtocolVersion, NSString *appVersion, NSError *error) {
                                             ok = replyOk && !error;
+                                            protocolVersion = appProtocolVersion;
                                             version = appVersion;
                                             *done = true;
                                         }];
             QTRY_VERIFY(done->load());
             QVERIFY(ok);
+            QCOMPARE(protocolVersion, static_cast<NSInteger>(OCFP_PROTOCOL_VERSION));
             QCOMPARE(QString::fromNSString(version), QStringLiteral("1.2.3"));
             QCOMPARE(_backend->calls.last(), QStringLiteral("hello(%1, domain)").arg(OCFP_PROTOCOL_VERSION));
         }
@@ -981,6 +984,27 @@ private Q_SLOTS:
                                         *materialized = true;
                                     }];
         QTRY_VERIFY(materialized->load());
+    }
+
+    void testHelloWithoutBackendStillNamesTheAppProtocolVersion()
+    {
+        [_adapter setBackend:nullptr];
+        auto done = makeFlag();
+        __block BOOL ok = YES;
+        __block NSInteger protocolVersion = -1;
+        __block NSError *received = nil;
+        [proxy() helloWithProtocolVersion:OCFP_PROTOCOL_VERSION + 1
+                         domainIdentifier:@"domain"
+                                    reply:^(BOOL replyOk, NSInteger appProtocolVersion, NSString *, NSError *error) {
+                                        ok = replyOk;
+                                        protocolVersion = appProtocolVersion;
+                                        received = error;
+                                        *done = true;
+                                    }];
+        QTRY_VERIFY(done->load());
+        QVERIFY(!ok);
+        QCOMPARE(protocolVersion, static_cast<NSInteger>(OCFP_PROTOCOL_VERSION));
+        QCOMPARE(received.code, static_cast<NSInteger>(OCFPErrorCodeServerUnreachable));
     }
 
     void testDroppedCompletionRepliesServerUnreachable()

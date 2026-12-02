@@ -42,10 +42,9 @@ struct ExtensionConfiguration {
 /// The extension's principal class (NSExtensionPrincipalClass in Info.plist).
 ///
 /// A forwarder: every request goes to the client app's backend over the
-/// connection the app dials in on (ServiceSource, BackendConnection). Read
-/// path only: creating, modifying and deleting fail locally until the write
-/// path forwards them, except a modification of only the fields the backend
-/// discards anyway, which succeeds with the item unchanged.
+/// connection the app dials in on (ServiceSource, BackendConnection), and the
+/// app decides. The one local answer: a modification of only the fields the
+/// backend discards anyway succeeds with the item as the app has it.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     let backend: BackendConnection
@@ -56,8 +55,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     convenience init(domain: NSFileProviderDomain) {
         let configuration = ExtensionConfiguration(bundle: .main)
+        // the system starts the extension again on the next request
+        let terminate: @Sendable (String) -> Void = { _ in exit(0) }
         let backend = BackendConnection(domainIdentifier: domain.identifier.rawValue,
-                                        ring: BackendConnection.bell(named: OCFPBellName(configuration.documentGroup)))
+                                        ring: BackendConnection.bell(named: OCFPBellName(configuration.documentGroup)),
+                                        terminate: terminate)
         self.init(domain: domain, configuration: configuration, backend: backend,
                   temporaryDirectory: {
                       guard let manager = NSFileProviderManager(for: domain) else {
@@ -65,7 +67,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                       }
                       return try manager.temporaryDirectoryURL()
                   },
-                  terminate: { _ in exit(0) })
+                  terminate: terminate)
     }
 
     /// temporaryDirectory: where downloads go; terminate: what the app's terminateWithReason: does after logging.
@@ -141,12 +143,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler()
     }
 
-    // MARK: Writing (not forwarded yet)
-
-    /// The error of every local change until the write path forwards them; the app would refuse them the same way.
-    static var writeRefused: Error {
-        ErrorMapping.fileProviderError(code: .notPermitted)
-    }
+    // MARK: Writing
 
     /// Fields the backend accepts and discards (backendservice.h): local metadata the server doesn't keep.
     /// The system changes them on read-only items too.
@@ -160,8 +157,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     options: NSFileProviderCreateItemOptions = [],
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        completionHandler(nil, [], false, Self.writeRefused)
-        return Progress()
+        transfers.create(itemTemplate, fields: fields, contents: url, options: options, completionHandler: completionHandler)
     }
 
     func modifyItem(_ item: NSFileProviderItem,
@@ -172,8 +168,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         guard Self.discardedFields.isSuperset(of: changedFields) else {
-            completionHandler(nil, [], false, Self.writeRefused)
-            return Progress()
+            return transfers.modify(item, baseVersion: version, changedFields: changedFields, contents: newContents, options: options,
+                                    completionHandler: completionHandler)
         }
         // only discarded fields: done, the item stays as the app has it
         let identifier = item.itemIdentifier
@@ -192,7 +188,28 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     options: NSFileProviderDeleteItemOptions = [],
                     request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
-        completionHandler(Self.writeRefused)
-        return Progress()
+        let baseVersion = Item.dictionary(of: version)
+        let task = Task {
+            do {
+                try await backend.withBackend { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
+                    proxy.deleteItem(withIdentifier: identifier.rawValue, baseVersion: baseVersion, options: options.rawValue) { error in
+                        finish(error.map { .failure($0) } ?? .success(()))
+                    }
+                }
+                completionHandler(nil)
+            } catch let error as NSError where error.domain == OCFPErrorDomain && error.code == OCFPErrorCode.noSuchItem.rawValue {
+                // already gone: done (an error would make the system retry forever)
+                logger.info("deleted an item the app does not know: \(identifier.rawValue, privacy: .private)")
+                completionHandler(nil)
+            } catch {
+                completionHandler(ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
+            }
+        }
+        // no transfer: cancelling only ends a wait for the app
+        let progress = Progress()
+        progress.cancellationHandler = {
+            task.cancel()
+        }
+        return progress
     }
 }

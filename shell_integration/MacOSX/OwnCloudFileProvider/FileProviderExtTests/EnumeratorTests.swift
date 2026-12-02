@@ -181,7 +181,7 @@ final class EnumeratorTests: XCTestCase {
     }
 
     func testEnumerationWithoutTheAppFailsWithServerUnreachable() async throws {
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: Bell().ring)
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: Bell().ring, terminate: { _ in })
 
         let observer = EnumerationObserver(self)
         Enumerator(container: .rootContainer, backend: connection)

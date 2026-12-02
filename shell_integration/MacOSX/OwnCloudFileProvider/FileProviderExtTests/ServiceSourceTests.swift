@@ -14,11 +14,14 @@ final class ServiceSourceTests: XCTestCase {
     private var appConnection: NSXPCConnection?
     private var terminations: [String] = []
     private let lock = NSLock()
+    /// The exits after a refused hello (BackendConnection's terminate).
+    private var helloExits: Terminations!
 
     override func setUp() async throws {
         bell = Bell()
         backend = MockBackend()
-        connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring)
+        helloExits = Terminations()
+        connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: helloExits.terminate)
         let directory = try makeTemporaryDirectory(self)
         extensionUnderTest = FileProviderExtension(
             domain: NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(testDomainIdentifier), displayName: "Test"),
@@ -114,12 +117,19 @@ final class ServiceSourceTests: XCTestCase {
         XCTAssertNil(adHoc.peerRequirement, "ad hoc: no check")
     }
 
+    func testTheServiceIsRestricted() throws {
+        // only reachable through NSFileProviderManager getServiceWithName:, by processes that can manage the domain
+        let source = try serviceSource
+        // through the protocol's optional requirement, as the system asks
+        XCTAssertEqual(source.isRestricted, true)
+    }
+
     // MARK: Over XPC
 
     func testPingNeedsNoHello() async throws {
         // the app never answers hello
         let helloReply = HeldReply<Void>()
-        backend.hello = { _, _, reply in helloReply.hold { reply(true, "1.0", nil) } }
+        backend.hello = { _, _, reply in helloReply.hold { reply(true, myProtocolVersion, "1.0", nil) } }
         let app = try dial()
         await ping(app)
 
@@ -291,7 +301,7 @@ final class ServiceSourceTests: XCTestCase {
     }
 
     func testARefusedHelloClosesTheConnection() async throws {
-        backend.hello = { _, _, reply in reply(false, "9.9", nil) }
+        backend.hello = { _, _, reply in reply(false, myProtocolVersion + 1, "9.9", nil) }
         let closed = expectation(description: "the app's side lost the connection")
         let app = try dial(lost: closed)
         await ping(app)
@@ -301,6 +311,39 @@ final class ServiceSourceTests: XCTestCase {
         assertServerUnreachable(error)
         await fulfillment(of: [closed], timeout: 2)
         XCTAssertEqual(backend.calls, ["hello"])
+        XCTAssertEqual(helloExits.reasons.count, 1, "another protocol version: the extension exits")
+        XCTAssertEqual(lock.withLock { terminations }, [], "on its own, not because the app asked")
+    }
+
+    func testAnOlderAppRefusingStaysUpAndFailsRequestsAtOnce() async throws {
+        backend.hello = { _, _, reply in reply(false, myProtocolVersion - 1, "0.9", nil) }
+        let closed = expectation(description: "the app's side lost the connection")
+        let app = try dial(lost: closed)
+        await ping(app)
+
+        let (_, waited) = await item("x")
+        await fulfillment(of: [closed], timeout: 2)
+        let start = Date()
+        let (_, error) = await item("y")
+
+        assertServerUnreachable(waited)
+        assertServerUnreachable(error)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25, "at once, no wait for a connection")
+        XCTAssertEqual(helloExits.reasons, [], "the extension stays up")
+        XCTAssertEqual(backend.calls, ["hello"])
+    }
+
+    func testAHelloRefusedWithAnErrorDoesNotExit() async throws {
+        backend.hello = { _, _, reply in reply(false, myProtocolVersion, nil, MockBackend.error(.unsupported, "another domain")) }
+        let closed = expectation(description: "the app's side lost the connection")
+        let app = try dial(lost: closed)
+        await ping(app)
+
+        let (_, error) = await item("x")
+
+        assertServerUnreachable(error)
+        await fulfillment(of: [closed], timeout: 2)
+        XCTAssertEqual(helloExits.reasons, [])
     }
 
     func testInvalidatingTheExtensionStopsTheListener() async throws {
