@@ -543,7 +543,11 @@ EOF
         local i=0
         while ! grep -q '^WAITING$' "$d/stdout" 2>/dev/null && [ $i -lt 100 ]; do command sleep 0.1; i=$((i + 1)); done
         kill "-$sig" "$pid" 2>/dev/null
-        wait "$pid"; RC=$?
+        # a gate that doesn't handle the signal must fail this test, not hang it
+        local waited=0
+        while kill -0 "$pid" 2>/dev/null && [ $waited -lt 150 ]; do command sleep 0.1; waited=$((waited + 1)); done
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null; RC=$?
         OUT="$(cat "$d/stdout")"
         assert_line "SIG$sig: the run says it was interrupted" "Interrupted"
         assert_line "SIG$sig: the cleanup ran" "== Cleanup"
