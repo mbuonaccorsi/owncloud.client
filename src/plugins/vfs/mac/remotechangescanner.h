@@ -94,7 +94,7 @@ struct ApplyResult
     QMap<QString, QStringList> withheld;
 };
 
-/** The key under which two names clash on the local file system: NFC, case-folded.
+/** The key under which two names clash on the local file system: NFC, case-folded (ConflictPolicy::clashKey()).
  *
  * The server is case-sensitive and keeps Unicode normalisation; APFS usually is neither.
  */

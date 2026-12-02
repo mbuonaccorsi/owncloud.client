@@ -151,6 +151,11 @@ struct MacFileProviderHostSeam
     std::function<void(const QString &domainId, std::function<void(NSError *error, bool found, bool enabled)> done)> readUserEnabled;
     /// Replaces +[FIFinderSyncController showExtensionManagementInterface].
     std::function<void()> openProviderSettings;
+    /** Tests only: no code-signing requirement on the connection, whatever OC_FP_TEAM_ID says.
+     *
+     * The in-process peer of the tests is the test binary, which a branded build's requirement refuses.
+     */
+    bool skipPeerRequirement = false;
 };
 
 /** Main thread only; applies to calls made afterwards. Pass {} to restore the defaults.

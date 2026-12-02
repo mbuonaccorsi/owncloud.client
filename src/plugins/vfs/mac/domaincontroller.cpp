@@ -3,9 +3,10 @@
 
 #include "domaincontroller.h"
 
+#include "conflictpolicy.h"
 #include "fileproviderhost.h"
 #include "itemconversion.h"
-#include "offlinespaceservice.h"
+#include "spacebackend.h"
 
 #include "account.h"
 #include "common/version.h"
@@ -18,6 +19,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
+#include <QTimer>
 
 #include <limits>
 
@@ -79,12 +81,6 @@ QString domainDisplayName(Account *account)
     return name;
 }
 
-/// The comparison key of folder names: Finder's default volume format ignores case and normalisation.
-QString folderNameKey(const QString &name)
-{
-    return name.normalized(QString::NormalizationForm_C).toCaseFolded();
-}
-
 void closeDescriptor(int fd)
 {
     if (fd >= 0) {
@@ -97,6 +93,12 @@ Error makeError(ErrorCode code, const QString &message)
     return {code, message, {}};
 }
 
+/// NoSuchItem naming missingId as the item that does not exist.
+Error noSuchItem(const QString &missingId)
+{
+    return {ErrorCode::NoSuchItem, DomainController::tr("No such item"), {}, missingId};
+}
+
 } // namespace
 
 DomainController::DomainController(Account *account)
@@ -104,7 +106,11 @@ DomainController::DomainController(Account *account)
     , _account(account)
     , _accountUuid(account->uuid())
     , _domainId(account->uuid().toString(QUuid::WithoutBraces))
+    , _startRetryTimer(new QTimer(this))
 {
+    _startRetryTimer->setSingleShot(true);
+    _startRetryTimer->setInterval(defaultStartRetryInterval);
+    connect(_startRetryTimer, &QTimer::timeout, this, &DomainController::retryStarts);
     if (auto *spaces = account->spacesManager()) {
         connect(spaces, &GraphApi::SpacesManager::spaceChanged, this, &DomainController::onSpaceChanged);
     }
@@ -158,6 +164,16 @@ FileProviderHost *DomainController::host()
     return _host;
 }
 
+std::chrono::milliseconds DomainController::startRetryInterval() const
+{
+    return _startRetryTimer->intervalAsDuration();
+}
+
+void DomainController::setStartRetryInterval(std::chrono::milliseconds interval)
+{
+    _startRetryTimer->setInterval(std::max(interval, std::chrono::milliseconds(1)));
+}
+
 // Attaching
 
 void DomainController::attachSpace(const VfsSetupParams &params, AttachCompletion completion)
@@ -170,7 +186,7 @@ void DomainController::attachSpace(const VfsSetupParams &params, AttachCompletio
         completion(tr("The folder has no Space"), {});
         return;
     }
-    _queue.append({++_nextTicket, params.spaceId, params.baseUrl(), params.folderDisplayName, std::move(completion)});
+    _queue.append({params.spaceId, params.baseUrl(), params.folderDisplayName, std::move(completion)});
     processQueue();
 }
 
@@ -346,11 +362,12 @@ QString DomainController::uniqueFolderName(const QString &displayName, const QSt
     const auto rows = _store.spaces();
     for (const auto &row : rows) {
         if (row.spaceId != spaceId) {
-            taken.insert(folderNameKey(row.folderName));
+            // Finder's default volume format ignores case and normalisation
+            taken.insert(ConflictPolicy::clashKey(row.folderName));
         }
     }
     QString candidate = base;
-    for (int n = 2; taken.contains(folderNameKey(candidate)); ++n) {
+    for (int n = 2; taken.contains(ConflictPolicy::clashKey(candidate)); ++n) {
         candidate = QStringLiteral("%1 (%2)").arg(base).arg(n);
     }
     return candidate;
@@ -378,7 +395,6 @@ QString DomainController::filesystemRootFor(const QString &folderName) const
 
 void DomainController::attachCurrent()
 {
-    const quint64 ticket = _current->ticket;
     const QString spaceId = _current->spaceId;
 
     // Vfs::start() may run again before a previous start finished
@@ -395,7 +411,7 @@ void DomainController::attachCurrent()
     }
 
     const auto &factory = spaceServiceFactory();
-    SpaceService *service = factory ? factory(_account.data(), row, &_store, _host, this) : new OfflineSpaceService(row, this);
+    SpaceService *service = factory ? factory(_account.data(), row, &_store, _host, this) : new SpaceBackend(_account.data(), row, &_store, _host, this);
     if (!service) {
         finishCurrent(tr("Could not create the backend of Space %1").arg(spaceId), {});
         return;
@@ -406,19 +422,38 @@ void DomainController::attachCurrent()
     if (hostState != _hostStates.cend()) {
         service->setHostState(*hostState);
     }
+    _attached.insert(spaceId, {service, row.folderName});
 
-    _starting = service;
+    // in the background: the attach needs no network
+    QPointer<DomainController> guard(this);
+    startSpace(spaceId);
+    if (!guard) {
+        return;
+    }
+    finishCurrent({}, filesystemRootFor(row.folderName));
+}
+
+void DomainController::startSpace(const QString &spaceId)
+{
+    const auto attached = _attached.find(spaceId);
+    if (_shutDown || attached == _attached.end() || attached->started || attached->starting) {
+        return;
+    }
+    if (_hostStates.value(spaceId, Vfs::HostState::Online) != Vfs::HostState::Online) {
+        // it would only fail: setHostState() starts it when the host is back
+        return;
+    }
+    attached->starting = true;
+
+    SpaceService *service = attached->service;
     const qint64 seqBefore = _store.currentSeq();
     const bool rootStoredBefore = hasStoredRoot(spaceId);
-    const QString folderName = row.folderName;
     QPointer<DomainController> guard(this);
     QPointer<SpaceService> serviceGuard(service);
-    service->start([this, guard, serviceGuard, ticket, spaceId, folderName, seqBefore, rootStoredBefore](const Error &error, const Item &) {
+    qCInfo(lcFpDomain) << "Starting Space" << spaceId;
+    service->start([this, guard, serviceGuard, spaceId, seqBefore, rootStoredBefore](const Error &error, const Item &) {
         if (!guard) {
             return;
-        }
-        if (_starting == serviceGuard) {
-            _starting = nullptr;
         }
         // a new root row is a new entry of the root listing, whether or not the start succeeded
         bool signalled = false;
@@ -426,33 +461,55 @@ void DomainController::attachCurrent()
             _host->signalEnumerator(workingSetId());
             signalled = true;
         }
-        const bool isCurrent = _current && _current->ticket == ticket;
-        if (error || !isCurrent || _current->cancelled || _shutDown) {
-            // not deleted here: we are inside its completion
-            if (serviceGuard) {
-                serviceGuard->disconnect(this);
-                serviceGuard->deleteLater();
+        auto attached = _attached.find(spaceId);
+        if (_shutDown || attached == _attached.end() || !serviceGuard || attached->service != serviceGuard) {
+            // detached meanwhile (its stop() answers the start)
+            return;
+        }
+        attached->starting = false;
+
+        if (error) {
+            attached->startFailed = true;
+            const bool offline = error.code == ErrorCode::ServerUnreachable || error.code == ErrorCode::NotAuthenticated;
+            const QString message = error.message.isEmpty() ? tr("Could not start the Space %1").arg(spaceId) : error.message;
+            qCWarning(lcFpDomain) << "Starting Space" << spaceId << "failed:" << message << "- trying again later";
+            if (!_startRetryTimer->isActive()) {
+                _startRetryTimer->start();
             }
-            if (!isCurrent || _shutDown) {
-                return;
-            }
-            if (_current->cancelled) {
-                finishCurrent(tr("The Space %1 was detached").arg(spaceId), {});
-            } else {
-                finishCurrent(error.message.isEmpty() ? tr("Could not start the Space %1").arg(spaceId) : error.message, {});
-            }
+            Q_EMIT spaceStateChanged(spaceId, offline ? Vfs::BackendState::Offline : Vfs::BackendState::Error, message);
             return;
         }
 
-        _attached.insert(spaceId, {serviceGuard.data(), folderName});
+        attached->started = true;
+        const bool recovered = std::exchange(attached->startFailed, false);
+        qCInfo(lcFpDomain) << "Started Space" << spaceId;
         // the Space's rows changed, or the store is new and the system's anchors are foreign
         if (!signalled && (_store.currentSeq() != seqBefore || _freshStorePendingSignal)) {
             _host->signalEnumerator(workingSetId());
         }
         _freshStorePendingSignal = false;
         serviceGuard->requestScan();
-        finishCurrent({}, filesystemRootFor(folderName));
+        if (guard && recovered) {
+            Q_EMIT spaceStateChanged(spaceId, Vfs::BackendState::Idle, {});
+        }
     });
+}
+
+void DomainController::retryStarts()
+{
+    QStringList failed;
+    for (auto it = _attached.cbegin(); it != _attached.cend(); ++it) {
+        if (it->startFailed && !it->starting) {
+            failed.append(it.key());
+        }
+    }
+    QPointer<DomainController> guard(this);
+    for (const auto &spaceId : std::as_const(failed)) {
+        if (!guard) {
+            return;
+        }
+        startSpace(spaceId);
+    }
 }
 
 void DomainController::detachSpace(const QString &spaceId)
@@ -479,12 +536,9 @@ void DomainController::detachSpace(const QString &spaceId)
         qCInfo(lcFpDomain) << "Detached Space" << spaceId;
     }
 
-    if (_current && _current->spaceId == spaceId && !_current->cancelled) {
+    if (_current && _current->spaceId == spaceId) {
+        // waiting for the domain setup: fails when that is done
         _current->cancelled = true;
-        // its start() completes with ServerUnreachable, which finishes the attach
-        if (QPointer<SpaceService> starting = _starting) {
-            starting->stop();
-        }
     }
 
     for (const auto &attach : std::as_const(dropped)) {
@@ -644,13 +698,8 @@ void DomainController::shutdown(bool disconnectDomain)
     _shutDown = true;
     qCInfo(lcFpDomain) << "Shutting down domain" << _domainId;
 
-    const QPointer<SpaceService> starting = std::exchange(_starting, nullptr);
+    _startRetryTimer->stop();
     failAll(tr("The File Provider domain is shut down"));
-    if (starting) {
-        starting->disconnect(this);
-        starting->stop();
-        starting->deleteLater();
-    }
     const auto attached = std::exchange(_attached, {});
     for (const auto &space : attached) {
         space.service->disconnect(this);
@@ -680,13 +729,14 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
     const auto attached = _attached.constFind(spaceId);
     if (attached != _attached.cend()) {
         attached->service->setHostState(state);
-    } else if (_starting && _current && _current->spaceId == spaceId) {
-        _starting->setHostState(state);
     }
 
-    if (state == Vfs::HostState::Online && previous != Vfs::HostState::Online && _host && _domainReady) {
-        _host->reconnectDomain();
-        _host->signalErrorResolved(ErrorCode::ServerUnreachable);
+    if (state == Vfs::HostState::Online && previous != Vfs::HostState::Online) {
+        if (_host && _domainReady) {
+            _host->reconnectDomain();
+            _host->signalErrorResolved(ErrorCode::ServerUnreachable);
+        }
+        startSpace(spaceId);
     }
 }
 
@@ -717,8 +767,14 @@ void DomainController::onSpaceChanged(GraphApi::Space *space)
         return;
     }
     const auto attached = _attached.constFind(space->id());
-    if (attached != _attached.cend()) {
+    if (attached == _attached.cend()) {
+        return;
+    }
+    if (attached->started) {
         attached->service->requestScan();
+    } else {
+        // the server is heard from again: maybe it answers the start now
+        startSpace(space->id());
     }
 }
 
@@ -739,11 +795,14 @@ DomainController::Route DomainController::route(const QString &id)
     }
     const QString spaceId = spaceOf(id);
     if (spaceId.isEmpty()) {
-        return {nullptr, {}, makeError(ErrorCode::NoSuchItem, tr("No such item"))};
+        return {nullptr, {}, noSuchItem(id)};
     }
     const auto attached = _attached.constFind(spaceId);
     if (attached == _attached.cend()) {
         return {nullptr, spaceId, makeError(ErrorCode::ServerUnreachable, tr("The Space is not available"))};
+    }
+    if (!attached->started) {
+        return {nullptr, spaceId, makeError(ErrorCode::ServerUnreachable, tr("The Space is not connected to the server yet"))};
     }
     return {attached->service, spaceId, {}};
 }
@@ -797,9 +856,11 @@ void DomainController::hello(qint64 version, const QString &domainIdentifier, He
     if (version != protocolVersion) {
         qCWarning(lcFpDomain) << "The extension speaks protocol" << version << ", we speak" << protocolVersion;
         completion({}, false, appVersion);
-        if (_host) {
+        // an older extension is replaced once it exits (it also exits by itself); a newer one waits for an updated app:
+        // asking it to exit would only have the system start it again
+        if (version < protocolVersion && _host) {
             _host->requestExtensionTermination(
-                tr("Protocol version %1 of the extension does not match version %2 of the app").arg(version).arg(protocolVersion));
+                tr("Protocol version %1 of the extension is older than version %2 of the app").arg(version).arg(protocolVersion));
         }
         return;
     }
@@ -962,7 +1023,8 @@ void DomainController::modifyItem(
         } else {
             const QString parentSpace = spaceOf(item.parentId);
             if (parentSpace.isEmpty()) {
-                fail(makeError(ErrorCode::NoSuchItem, tr("No such item")));
+                // the new parent is missing, not the item moved
+                fail(noSuchItem(item.parentId));
                 return;
             }
             if (parentSpace != target.spaceId) {

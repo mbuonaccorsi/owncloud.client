@@ -3,6 +3,7 @@
 
 #import "fileproviderhost_mac.h"
 
+#import "OCFileProviderInterfaces.h"
 #import "xpcbackendadapter_mac.h"
 
 #import <FileProvider/FileProvider.h>
@@ -610,14 +611,16 @@ struct MacFileProviderHost::Private
     static void attach(MacFileProviderHost *q, NSXPCConnection *connection)
     {
         auto *d = q->d.get();
-        if (hasTeam) {
+        if (seam().skipPeerRequirement) {
+            qCWarning(lcFpHost) << "The extension's code signature is not checked: test seam";
+        } else if (hasTeam) {
             [connection setCodeSigningRequirement:peerRequirement()];
         } else {
             qCWarning(lcFpHost) << "The extension's code signature is not checked: no development team (ad hoc build)";
         }
-        connection.exportedInterface = Xpc::backendInterface();
+        connection.exportedInterface = OCFPBackendInterface();
         connection.exportedObject = d->adapter;
-        connection.remoteObjectInterface = Xpc::extensionInterface();
+        connection.remoteObjectInterface = OCFPExtensionInterface();
 
         QPointer<MacFileProviderHost> host(q);
         const quint64 generation = d->generation;

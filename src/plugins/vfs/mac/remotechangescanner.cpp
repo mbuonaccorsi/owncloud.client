@@ -3,6 +3,8 @@
 
 #include "remotechangescanner.h"
 
+#include "conflictpolicy.h"
+
 #include "account.h"
 
 #include <QHash>
@@ -84,7 +86,7 @@ namespace OCC::FileProvider {
 
 QString clashKey(const QString &name)
 {
-    return name.normalized(QString::NormalizationForm_C).toCaseFolded();
+    return ConflictPolicy::clashKey(name);
 }
 
 ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<DirectoryListing> &listings, const ApplyOptions &options)
