@@ -4,8 +4,8 @@ if(APPLE)
     # this directory is processed with src/, before test/ defines owncloud_add_test
     include("${CMAKE_SOURCE_DIR}/test/owncloud_add_test.cmake")
 
-    # The planned tests, test<name>.cpp or test<name>.mm, added as they land.
-    set(_vfs_mac_planned_tests
+    # an explicit list: test<name>.cpp each, and XpcAdapter's Objective-C++ test below
+    set(_vfs_mac_tests
         VfsMac
         ItemConversion
         ItemStore
@@ -15,27 +15,24 @@ if(APPLE)
         RemoteChangeScanner
         SpaceBackend
         DomainController
-        XpcAdapter
         FpIntegration
     )
-    foreach(_test IN LISTS _vfs_mac_planned_tests)
-        string(TOLOWER "${_test}" _test_lower)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test${_test_lower}.cpp")
-            owncloud_add_test(${_test})
-        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test${_test_lower}.mm")
-            # owncloud_add_test only knows .cpp: the same, for Objective-C++
-            set_source_files_properties(test${_test_lower}.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-            ecm_add_test(test${_test_lower}.mm
-                TEST_NAME "${_test}Test"
-                LINK_LIBRARIES
-                owncloudGui syncenginetestutils testutilsloader Qt::Test
-            )
-            apply_common_target_settings(${_test}Test)
-            target_compile_definitions(${_test}Test PRIVATE SOURCEDIR="${PROJECT_SOURCE_DIR}" QT_FORCE_ASSERTS)
-            target_include_directories(${_test}Test PRIVATE "${CMAKE_SOURCE_DIR}/test/")
-        else()
-            continue()
-        endif()
+    foreach(_test IN LISTS _vfs_mac_tests)
+        owncloud_add_test(${_test})
+    endforeach()
+
+    # owncloud_add_test only knows .cpp: the same, for Objective-C++
+    set_source_files_properties(testxpcadapter.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    ecm_add_test(testxpcadapter.mm
+        TEST_NAME XpcAdapterTest
+        LINK_LIBRARIES
+        owncloudGui syncenginetestutils testutilsloader Qt::Test
+    )
+    apply_common_target_settings(XpcAdapterTest)
+    target_compile_definitions(XpcAdapterTest PRIVATE SOURCEDIR="${PROJECT_SOURCE_DIR}" QT_FORCE_ASSERTS)
+    target_include_directories(XpcAdapterTest PRIVATE "${CMAKE_SOURCE_DIR}/test/")
+
+    foreach(_test IN LISTS _vfs_mac_tests ITEMS XpcAdapter)
         # ecm_add_test links with the plain signature, and CMake allows no mix on one target
         target_link_libraries(${_test}Test vfs_plugin_mac_static SQLite::SQLite3)
         add_dependencies(${_test}Test vfs_macfileprovider)

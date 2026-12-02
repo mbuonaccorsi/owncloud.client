@@ -78,8 +78,9 @@ class ProbeSpaceBackend;
  *                                          [uploaded=<hex>]: sha1 is what the server serves, uploaded the SHA1 of the
  *                                          bytes of the last PUT (when the last change was a PUT)
  *   list <space> [<dir>]                   the server's directory (default the Space root): LIST space=<space> path=<dir|/>
- *                                          count=<n> entries=<entry>|<entry>|...; entry <d|f>/<size>/<sha1|->/<uploaded|->/<name>,
- *                                          sorted by name (names may contain spaces: entries= is the last field)
+ *                                          count=<n> entries=<entry>|<entry>|...; entry <d|f>/<size>/<sha1|->/<uploaded|->/<id>/<name>
+ *                                          (id as in info), sorted by name (names may contain spaces: entries= is the
+ *                                          last field)
  *   withheld [<space>]                     WITHHELD space=<space> count=<n> names=<a|b|...> (SpaceBackend::withheldNames())
  *   stall                                  STALL max_gap_ms=<n> window_ms=<n> ticks=<n>: the longest gap between two
  *                                          main-thread heartbeats (every 20 ms) since the last stall, then resets
