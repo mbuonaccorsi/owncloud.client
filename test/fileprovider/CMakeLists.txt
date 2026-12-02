@@ -53,3 +53,6 @@ owncloud_add_test(FakeServerProbe ${_fpprobe_fake_server_sources})
 target_include_directories(FakeServerProbeTest PRIVATE probe)
 # ecm_add_test links with the plain signature, and CMake allows no mix on one target
 target_link_libraries(FakeServerProbeTest vfs_plugin_mac_static SQLite::SQLite3)
+# the tests of the quit sequence and the usage run the built probe on the loopback host, never on the system
+add_dependencies(FakeServerProbeTest owncloud-fpprobe)
+target_compile_definitions(FakeServerProbeTest PRIVATE FPPROBE_BINARY="$<TARGET_FILE:owncloud-fpprobe>")
