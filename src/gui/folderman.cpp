@@ -19,6 +19,7 @@
 #include "accountmanager.h"
 #include "accountstate.h"
 #include "common/asserts.h"
+#include "commonstrings.h"
 #include "configfile.h"
 #include "folder.h"
 #include "foldermanagement/folderbuilder.h"
@@ -195,6 +196,7 @@ void FolderMan::shutdown()
     _folders.clear();
     _unsyncedSpaces.clear();
     _keptFileProviderSpaces.clear();
+    _backendDisabledByUserFolders.clear();
     Q_ASSERT(_folders.isEmpty());
 }
 
@@ -418,8 +420,9 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         setSyncEnabled(true);
         _scheduler->connectSpacesManager(spacesMgr);
         // initial load is complete, now we just wait for spaces to be added or removed incrementally
-        connect(spacesMgr, &GraphApi::SpacesManager::spacesAdded, this, &FolderMan::onSpacesAdded);
-        connect(spacesMgr, &GraphApi::SpacesManager::spacesRemoved, this, &FolderMan::onSpacesRemoved);
+        // (unique: a virtual files switch runs this again for an account that is already connected)
+        connect(spacesMgr, &GraphApi::SpacesManager::spacesAdded, this, &FolderMan::onSpacesAdded, Qt::UniqueConnection);
+        connect(spacesMgr, &GraphApi::SpacesManager::spacesRemoved, this, &FolderMan::onSpacesRemoved, Qt::UniqueConnection);
 
         QUuid id = accountState->account()->uuid();
         emit folderListChanged(id, _folders[id].values());
@@ -893,6 +896,14 @@ void FolderMan::connectFolder(Folder *folder)
             connect(folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
 
             registerFolderWithSocketApi(folder);
+        } else {
+            connect(&folder->vfs(), &Vfs::backendStateChanged, this, [folder, this](Vfs::BackendState state) {
+                if (state == Vfs::BackendState::DisabledByUser) {
+                    _backendDisabledByUserFolders.insert(folder);
+                } else {
+                    _backendDisabledByUserFolders.remove(folder);
+                }
+            });
         }
     }
 }
@@ -920,6 +931,8 @@ void FolderMan::disconnectFolder(Folder *folder)
         if (usesSocketApi) {
             disconnect(
                 folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
+        } else {
+            disconnect(&folder->vfs(), &Vfs::backendStateChanged, this, nullptr);
         }
         disconnect(folder, nullptr, folder->syncEngine(), nullptr);
     }
@@ -1035,6 +1048,7 @@ void FolderMan::deleteFolderSync(Folder *f)
     _folders[f->accountState()->account()->uuid()].remove(f->spaceId());
 
     disconnectFolder(f);
+    _backendDisabledByUserFolders.remove(f);
 
     f->deleteLater();
 }
@@ -1335,6 +1349,153 @@ bool FolderMan::hasKeptFileProviderDefinition(const QUuid &accountId, const QStr
     return _keptFileProviderSpaces.value(accountId).contains(spaceId);
 }
 
+FolderMan::VirtualFilesSwitch FolderMan::virtualFilesSwitch(const QUuid &accountId) const
+{
+    if (accountUsesFileProvider(accountId)) {
+        return VirtualFilesSwitch::ToClassic;
+    }
+    if (VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider) {
+        return VirtualFilesSwitch::ToFileProvider;
+    }
+    return VirtualFilesSwitch::None;
+}
+
+QString FolderMan::switchToFileProviderBlocker(const QUuid &accountId) const
+{
+    // the classic folders are removed: whatever they haven't synced yet would stay behind in the unsynced copy
+    const auto accountFolders = _folders.value(accountId);
+    for (Folder *f : accountFolders) {
+        const auto status = f->syncResult().status();
+        if (f->isSyncRunning() || status == SyncResult::SyncPrepare || status == SyncResult::SyncRunning || status == SyncResult::SyncAbortRequested) {
+            return tr("The folder %1 is being synchronized. Wait until it has finished, then try again.").arg(f->displayName());
+        }
+        if (status != SyncResult::Success) {
+            return tr("The folder %1 is not fully synchronized. Every folder of the account must be synchronized without errors before "
+                      "switching to virtual files: synchronize it, or remove it, then try again.")
+                .arg(f->displayName());
+        }
+    }
+    return {};
+}
+
+FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToFileProvider(AccountState *accountState)
+{
+    if (!accountState || !accountState->account() || !accountState->account()->spacesManager()) {
+        return {tr("The account is not available."), {}, {}};
+    }
+    const QUuid accountId = accountState->account()->uuid();
+    if (virtualFilesSwitch(accountId) != VirtualFilesSwitch::ToFileProvider) {
+        return {tr("Virtual files are not available for this account."), {}, {}};
+    }
+    if (!accountState->account()->spacesManager()->isReady()) {
+        return {tr("The account's %1 are not known yet. Try again once the account is connected.").arg(CommonStrings::spaces()), {}, {}};
+    }
+    const QString blocker = switchToFileProviderBlocker(accountId);
+    if (!blocker.isEmpty()) {
+        return {blocker, {}, {}};
+    }
+
+    qCInfo(lcFolderMan) << "Switching account" << accountId << "to the File Provider";
+    VirtualFilesSwitchResult result;
+    for (Folder *f : foldersForAccount(accountId)) {
+        result.unsyncedLocalPaths.append(QDir::toNativeSeparators(f->cleanPath()));
+        // keeps the local files, removes the journal
+        removeFolderFromGui(f);
+    }
+    setAccountUsesFileProvider(accountState, true);
+    loadSpacesAndCreateFolders(accountState, true);
+    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState);
+    return result;
+}
+
+FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToClassic(AccountState *accountState)
+{
+    if (!accountState || !accountState->account() || !accountState->account()->spacesManager()) {
+        return {tr("The account is not available."), {}, {}};
+    }
+    Account *account = accountState->account();
+    const QUuid accountId = account->uuid();
+    if (virtualFilesSwitch(accountId) != VirtualFilesSwitch::ToClassic) {
+        return {tr("The account does not use virtual files."), {}, {}};
+    }
+    if (!account->spacesManager()->isReady()) {
+        return {tr("The account's %1 are not known yet. Try again once the account is connected.").arg(CommonStrings::spaces()), {}, {}};
+    }
+
+    // the classic folders go below the account's sync root, which a File Provider account may never have had
+    if (!account->hasDefaultSyncRoot()) {
+        const QString syncRoot = suggestSyncFolder(NewFolderType::SpacesSyncRoot, accountId);
+        if (!FolderManagementUtils::prepareFolder(syncRoot)) {
+            return {tr("The folder %1 could not be created.").arg(QDir::toNativeSeparators(syncRoot)), {}, {}};
+        }
+        qCInfo(lcFolderMan) << "Account" << accountId << "gets the sync root" << syncRoot;
+        account->setDefaultSyncRoot(syncRoot);
+        Utility::markDirectoryAsSyncRoot(syncRoot, accountId);
+        AccountManager::instance()->saveAccount(account);
+    } else if (!FolderManagementUtils::prepareFolder(account->defaultSyncRoot())) {
+        return {tr("The folder %1 could not be created.").arg(QDir::toNativeSeparators(account->defaultSyncRoot())), {}, {}};
+    }
+
+    qCInfo(lcFolderMan) << "Switching account" << accountId << "from the File Provider to classic folders";
+    for (Folder *f : foldersForAccount(accountId)) {
+        // the last one removes the domain, unsynced edits are preserved by the system
+        removeFolderFromGui(f);
+    }
+
+    // the definitions kept for spaces whose File Provider folder could not be loaded (their stubs stay, as on account removal)
+    if (_keptFileProviderSpaces.contains(accountId)) {
+        auto settings = ConfigFile::makeQSettings();
+        settings.beginGroup(QStringLiteral("Accounts/%1").arg(account->groupIndex()));
+        settings.beginGroup(QStringLiteral("Folders"));
+        QList<QByteArray> keptIds;
+        for (const auto &folderAlias : settings.childGroups()) {
+            settings.beginGroup(folderAlias);
+            if (FolderDefinition::load(settings, folderAlias.toUtf8()).virtualFilesMode() == Vfs::MacFileProvider) {
+                keptIds.append(folderAlias.toUtf8());
+            }
+            settings.endGroup();
+        }
+        settings.endGroup(); // Folders
+        for (const auto &folderId : std::as_const(keptIds)) {
+            qCInfo(lcFolderMan) << "Removing the kept File Provider folder definition" << folderId;
+            removeFolderSettings(folderId, settings);
+        }
+        _keptFileProviderSpaces.remove(accountId);
+    }
+
+    setAccountUsesFileProvider(accountState, false);
+    loadSpacesAndCreateFolders(accountState, false);
+
+    VirtualFilesSwitchResult result;
+    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState);
+    return result;
+}
+
+QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountState)
+{
+    GraphApi::SpacesManager *spacesMgr = accountState->account()->spacesManager();
+    const QUuid accountId = accountState->account()->uuid();
+
+    QStringList failed;
+    auto &unsynced = _unsyncedSpaces[accountId];
+    for (auto *space : spacesMgr->spaces()) {
+        if (folder(accountId, space->id())) {
+            unsynced.remove(space->id());
+        } else {
+            qCWarning(lcFolderMan) << "Switching virtual files: no folder could be added for space" << space->displayName();
+            unsynced.insert(space->id(), space);
+            failed.append(space->displayName());
+        }
+    }
+    emit unsyncedSpaceCountChanged(accountId, unsynced.count(), spacesMgr->spacesCount());
+    return failed;
+}
+
+bool FolderMan::isBackendDisabledByUser(Folder *folder) const
+{
+    return _backendDisabledByUserFolders.contains(folder);
+}
+
 Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefinition &&folderDefinition, bool useVfs)
 {
     // the mode is decided first: it decides the local path
@@ -1367,6 +1528,13 @@ Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefini
     }
 
     auto newFolder = addFolder(accountState, folderDefinition);
+
+    // a File Provider stub that no folder uses (this one failed, or the space already had a folder) is not left behind
+    if (folderDefinition.virtualFilesMode() == Vfs::MacFileProvider && (!newFolder || newFolder->id() != folderDefinition.id())
+        && FolderManagementUtils::isFileProviderStubPath(folderDefinition.localPath(), accountState->account()->uuid(), folderDefinition.id())) {
+        qCInfo(lcFolderMan) << "Removing the unused File Provider stub" << folderDefinition.localPath();
+        QDir(folderDefinition.localPath()).removeRecursively();
+    }
 
     if (newFolder) {
         // no favorite link to the stub of a folder whose vfs doesn't use the sync engine

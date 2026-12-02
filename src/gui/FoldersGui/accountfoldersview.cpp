@@ -74,7 +74,16 @@ void AccountFoldersView::buildView()
     _addFolderButton->setObjectName("addFolderSyncButton");
     _addFolderButton->setFocusPolicy(Qt::StrongFocus);
     connect(_addFolderButton, &QPushButton::clicked, this, &AccountFoldersView::addFolderTriggered);
+
+    // the text is set by the controller, when the switch is offered
+    _virtualFilesSwitchButton = new QPushButton(this);
+    _virtualFilesSwitchButton->setObjectName("virtualFilesSwitchButton");
+    _virtualFilesSwitchButton->setFocusPolicy(Qt::StrongFocus);
+    _virtualFilesSwitchButton->setVisible(false);
+    connect(_virtualFilesSwitchButton, &QPushButton::clicked, this, &AccountFoldersView::virtualFilesSwitchTriggered);
+
     buttonLineLayout->addStretch(1);
+    buttonLineLayout->addWidget(_virtualFilesSwitchButton, 0, Qt::AlignRight);
     buttonLineLayout->addWidget(_addFolderButton, 0, Qt::AlignRight);
     mainLayout->addLayout(buttonLineLayout);
 
@@ -263,6 +272,12 @@ void AccountFoldersView::setSyncedFolderCount(int synced, int total)
 void AccountFoldersView::enableAddFolder(bool enableAdd)
 {
     _addFolderButton->setEnabled(enableAdd);
+}
+
+void AccountFoldersView::setVirtualFilesSwitch(const QString &text)
+{
+    _virtualFilesSwitchButton->setText(text);
+    _virtualFilesSwitchButton->setVisible(!text.isEmpty());
 }
 
 void AccountFoldersView::setFolderActions(QList<QAction *> actions)

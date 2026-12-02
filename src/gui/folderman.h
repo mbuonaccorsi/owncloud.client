@@ -228,6 +228,53 @@ public:
     /// Persists the account's choice, see accountUsesFileProvider(). Without it the account is a classic one.
     void setAccountUsesFileProvider(AccountState *accountState, bool uses);
 
+    /// The account's "virtual files" switch, see switchAccountToFileProvider() and switchAccountToClassic()
+    enum class VirtualFilesSwitch {
+        /// not offered: the account is a classic one and the macOS File Provider is not available
+        None,
+        /// "Use virtual files for this account": a classic account, and the File Provider is available
+        ToFileProvider,
+        /// "Stop using virtual files": the account uses the File Provider, offered even when this build can't load it
+        ToClassic
+    };
+    VirtualFilesSwitch virtualFilesSwitch(const QUuid &accountId) const;
+
+    /// Why the account can't switch to the File Provider now: one of its folders isn't idle and fully synced. Empty if it can.
+    QString switchToFileProviderBlocker(const QUuid &accountId) const;
+
+    struct VirtualFilesSwitchResult
+    {
+        /// set when the switch was refused: then nothing changed
+        QString error;
+        /// classic -> File Provider: the local folders of the removed classic folders, whose files stay where they are, unsynced
+        QStringList unsyncedLocalPaths;
+        /// display names of the spaces that got no folder in the new mode: they are offered as unsynced spaces
+        QStringList failedSpaces;
+    };
+
+    /**
+     * Switches a classic account to the File Provider: every folder must be idle and fully synced (switchToFileProviderBlocker()).
+     *
+     * Removes each classic folder, keeping its files on disk, marks the account as a File Provider account and adds a File Provider
+     * folder for each of its spaces through the initial-folder path.
+     */
+    VirtualFilesSwitchResult switchAccountToFileProvider(AccountState *accountState);
+
+    /**
+     * Switches a File Provider account back to classic folders.
+     *
+     * Removes every File Provider folder (the plugin removes the domain with the last one, preserving unsynced edits) and the
+     * definitions kept for spaces that could not be loaded, unmarks the account and adds a classic folder for each of its spaces
+     * under the account's default sync root through the initial-folder path. An account without a sync root gets the suggested one.
+     */
+    VirtualFilesSwitchResult switchAccountToClassic(AccountState *accountState);
+
+    /**
+     * Whether the folder's vfs last reported Vfs::BackendState::DisabledByUser: the user switched the provider off in the system
+     * settings, see Vfs::openProviderSettings(). Tracked from Vfs::backendStateChanged for folders whose vfs doesn't use the sync engine.
+     */
+    bool isBackendDisabledByUser(Folder *folder) const;
+
 
     /**
      * Returns the folder which the file or directory stored in path is in
@@ -480,6 +527,10 @@ private:
     /// Such a space must not get another folder, nor be offered as unsynced.
     bool hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const;
 
+    /// After a virtual files switch added the account's folders: spaces with a folder are no longer unsynced, those without one
+    /// are. Returns the display names of the latter.
+    QStringList settleUnsyncedSpacesAfterSwitch(AccountState *accountState);
+
     // finds all folder configuration files
     // and create the folders
     QString getBackupName(QString fullPathName) const;
@@ -535,6 +586,9 @@ private:
     // File Provider folder definitions kept in the settings although addFolder failed (eg the plugin is missing):
     // account id -> space ids. Cleared with the account's folders and on shutdown.
     QHash<QUuid, QSet<QString>> _keptFileProviderSpaces;
+
+    // folders whose vfs last reported Vfs::BackendState::DisabledByUser, see isBackendDisabledByUser()
+    QSet<Folder *> _backendDisabledByUserFolders;
 
     // as far as I can tell these are paused folders, not to be confused with folders whose space is disabled. We add and remove folders to this
     // set when they are paused/resumed but aside from that we don't really do anything with it.

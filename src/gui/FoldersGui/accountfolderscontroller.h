@@ -46,6 +46,7 @@ signals:
 protected:
     void onUnsyncedSpaceCountChanged(const QUuid &accountId, int unsyncedSpaceCount, int totalSpaceCount);
     void onAddFolder();
+    void onVirtualFilesSwitch();
 
 private:
     QPointer<AccountState> _accountState;
@@ -57,6 +58,7 @@ private:
     void buildMenuActions();
 
     void updateActions();
+    void updateVirtualFilesSwitch();
 
     // menu actions:
     QAction *_showInSystemFolder = nullptr;
@@ -66,6 +68,7 @@ private:
     QAction *_removeSync = nullptr;
     QAction *_chooseSync = nullptr;
     QAction *_enableVfs = nullptr;
+    QAction *_openProviderSettings = nullptr;
 
     void onFolderChanged(OCC::Folder *folder);
 
@@ -76,5 +79,6 @@ private:
     void onRemoveSync();
     void onChooseSync();
     void onEnableVfs();
+    void onOpenProviderSettings();
 };
 }
