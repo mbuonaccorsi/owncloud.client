@@ -369,6 +369,8 @@ struct TransferManager::Transfer
     // uploads
     qint64 mtime = 0;
     std::optional<QString> ifMatchEtag;
+    /// If-None-Match: * (create only)
+    bool ifNoneMatchAny = false;
     UploadCompletion uploadCompletion;
     /// owns the descriptor until the PUTFileJob takes it
     std::unique_ptr<UploadFile> source;
@@ -446,7 +448,21 @@ void TransferManager::download(Account *account, const QUrl &davUrl, const QStri
 void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
     const QString &transferId, UploadCompletion completion)
 {
+    upload(account, davUrl, relPath, fd, mtime, std::move(ifMatchEtag), false, transferId, std::move(completion));
+}
+
+void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
+    bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion)
+{
     Q_ASSERT(completion);
+    if (ifNoneMatchAny && ifMatchEtag && !ifMatchEtag->isEmpty()) {
+        qCWarning(lcFpTransfers) << "Upload" << transferId << relPath << "asked for both If-Match and If-None-Match";
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        completion({ErrorCode::CannotSynchronize, tr("The upload's conditions contradict each other"), {}}, {}, {}, 0);
+        return;
+    }
     auto file = std::make_unique<UploadFile>();
     QString problem;
     struct stat info = {};
@@ -485,6 +501,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
     if (ifMatchEtag && !ifMatchEtag->isEmpty()) {
         upload->ifMatchEtag = ifMatchEtag;
     }
+    upload->ifNoneMatchAny = ifNoneMatchAny;
     upload->uploadCompletion = std::move(completion);
     upload->source = std::move(file);
     enqueue(std::move(upload));
@@ -719,6 +736,10 @@ void TransferManager::startPut(Transfer *upload)
         const QString etag = Utility::normalizeEtag(*upload->ifMatchEtag);
         // quoted, as the server sends its etags
         headers[QByteArrayLiteral("If-Match")] = etag == QLatin1String("*") ? QByteArrayLiteral("*") : QStringLiteral("\"%1\"").arg(etag).toUtf8();
+    }
+    if (upload->ifNoneMatchAny) {
+        // only if nothing has the name: never overwrites
+        headers[QByteArrayLiteral("If-None-Match")] = QByteArrayLiteral("*");
     }
     if (!upload->checksumHeader.isEmpty()) {
         headers[checkSumHeaderC] = upload->checksumHeader;

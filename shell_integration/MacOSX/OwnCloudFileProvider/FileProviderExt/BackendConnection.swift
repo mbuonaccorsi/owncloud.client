@@ -67,6 +67,20 @@ final class BackendLink: @unchecked Sendable {
     }
 }
 
+/// The handlers BackendConnection.onConnected registered; called on no particular thread.
+private final class ConnectedHandlers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [@Sendable () -> Void] = []
+
+    func add(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { handlers.append(handler) }
+    }
+
+    func callAll() {
+        lock.withLock { handlers }.forEach { $0() }
+    }
+}
+
 /// Resumes a continuation once; later results are dropped.
 private final class OnceContinuation<T>: @unchecked Sendable {
     private let lock = NSLock()
@@ -122,6 +136,7 @@ actor BackendConnection {
     private let ring: @Sendable () -> Void
     private let terminate: @Sendable (String) -> Void
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "backend")
+    private let connectedHandlers = ConnectedHandlers()
 
     /// The greeted connection calls go to.
     private var link: BackendLink?
@@ -169,6 +184,27 @@ actor BackendConnection {
     func withBackend<T>(_ call: @escaping (OCFPBackendProtocol, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
         let link = try await connectedLink()
         return try await perform(on: link, call)
+    }
+
+    /// Waits for a greeted connection as withBackend does, and returns it: for a series of calls that must all
+    /// reach the same connection (withBackend(on:)).
+    func greetedLink() async throws -> BackendLink {
+        try await connectedLink()
+    }
+
+    /// Calls the backend on link only: fails with serverUnreachable, without calling, once link is no longer
+    /// the greeted connection (lost, or replaced by a newer one).
+    func withBackend<T>(on link: BackendLink, _ call: @escaping (OCFPBackendProtocol, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
+        guard self.link === link, !link.isFailed else {
+            throw Self.unreachable("the connection changed")
+        }
+        return try await perform(on: link, call)
+    }
+
+    /// handler runs after every hello the app accepted, i.e. for every new greeted connection, on no
+    /// particular thread. Registered handlers stay for the connection's lifetime.
+    nonisolated func onConnected(_ handler: @escaping @Sendable () -> Void) {
+        connectedHandlers.add(handler)
     }
 
     /// Calls the backend only if a greeted connection exists now; for messages without a reply (cancelTransfer).
@@ -362,6 +398,7 @@ actor BackendConnection {
             lastOutdatedAppRing = nil
             logger.info("connected to the app, version \(appVersion ?? "unknown", privacy: .public); \(self.waiters.count) request(s) were waiting")
             endAllWaits(.success(candidate))
+            connectedHandlers.callAll()
         case .refused(let reason):
             logger.error("the app refused the connection: \(reason, privacy: .public)")
             drop(candidate)

@@ -6,7 +6,12 @@
 #include "backendservice.h"
 #include "fileproviderhost.h"
 
+#include <QHash>
+#include <QMap>
+
+#include <chrono>
 #include <functional>
+#include <memory>
 
 namespace OCC::FileProvider {
 
@@ -31,6 +36,7 @@ namespace OCC::FileProvider {
  *   CANCEL transfer=<id>
  *   MATERIALIZED count=<n> last=<0|1>
  *   ACTION action=<id> items=<n> error=<code>
+ *   HELD call=<create|modify|delete> id=<id or parent/name> ms=<n>   (at the call, when setHold() delays it)
  * <code> is an ErrorCode name (None on success); an empty anchor is "-".
  */
 class RecordingBackend : public BackendService
@@ -40,10 +46,18 @@ public:
 
     /// extensionDomainId: the domain the extension names in hello(); backendDomainId: the one target expects.
     RecordingBackend(const QString &extensionDomainId, const QString &backendDomainId, Report report);
+    /// Completes every held call with ServerUnreachable (closing its descriptor).
+    ~RecordingBackend() override;
 
     /// The backend calls go to; nullptr: every call fails with ServerUnreachable.
     void setTarget(BackendService *target);
     BackendService *target() const;
+
+    /** Delays every later call of one kind ("create", "modify" or "delete") by delay before it is forwarded
+     * (and reported); zero: no delay. A gate makes a call wait while it changes the server, e.g. to have a
+     * deletion reach the backend after a scan saw a newer version. Calls already held keep their delay.
+     */
+    void setHold(const QString &call, std::chrono::milliseconds delay);
 
     static QString errorName(const Error &error);
 
@@ -62,10 +76,19 @@ public:
     void performAction(const QString &actionId, const QStringList &itemIds, ErrorCompletion completion) override;
 
 private:
+    /// Runs forward now, or after the hold of call (reporting HELD); abort completes it if the backend goes first.
+    void forwardOrHold(const QString &call, const QString &what, std::function<void()> forward, std::function<void()> abort);
+
     QString _extensionDomainId;
     QString _backendDomainId;
     Report _report;
     BackendService *_target = nullptr;
+    QHash<QString, std::chrono::milliseconds> _holds;
+    /// the held calls' aborts, by a running number
+    QMap<quint64, std::function<void()>> _held;
+    quint64 _nextHeld = 0;
+    /// the context of the hold timers: they die with it
+    std::unique_ptr<QObject> _timers = std::make_unique<QObject>();
 };
 
 /** The host of `owncloud-fpprobe --fake-server`: the real host of domain "fpprobe-fake" (or the loopback

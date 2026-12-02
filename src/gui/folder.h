@@ -295,6 +295,15 @@ public:
 
     bool hasSetupError() const { return _syncResult.status() == SyncResult::SetupError; }
 
+    /**
+     * What the backend of a folder whose vfs doesn't use the sync engine reported last (Vfs::backendStateChanged()).
+     *
+     * Idle until it reports, and always for folders using the sync engine. syncStateChange() is emitted whenever it
+     * changes, also when the sync result doesn't (a paused folder, Busy after Idle). DisabledByUser means the user
+     * switched the plugin's provider off in the system settings: vfs().openProviderSettings() shows where to switch it on.
+     */
+    Vfs::BackendState backendState() const { return _backendState; }
+
     void prepareToSync() { setSyncState(SyncResult::NotYetStarted); }
 
     /** True if the folder is currently synchronizing */
@@ -557,10 +566,23 @@ private:
 
     /** Sets the sync state of a folder whose vfs doesn't use the sync engine.
      *
-     * Such a folder never syncs, so its state is derived from its conditions alone: Paused if paused, Unavailable if its
-     * space is gone, Success once the vfs has started, NotYetStarted before. A setup error is kept.
+     * Such a folder never syncs, so its state is derived from its conditions and its vfs backend's state, in this order of
+     * precedence: a setup error is kept; Paused if paused; Unavailable if its space is gone; NotYetStarted before the vfs
+     * has started; then by backendState(): Idle and Busy are Success, Offline is Offline, Error is Error, DisabledByUser
+     * is Error ("Switched off in System Settings"); the backend's message, if any, is the error string of Offline and Error.
+     *
+     * Returns whether syncStateChange() was emitted.
      */
-    void updateEngineLessSyncState();
+    bool updateEngineLessSyncState();
+
+    /** Tells a vfs that doesn't use the sync engine about the account and the pause (Vfs::setHostState()).
+     *
+     * Paused when paused; else SignedOut when the account is signed out or asking for credentials, Online when it is
+     * connected, Offline in every other state (also Connecting: at launch, behind a captive portal, paused when metered).
+     */
+    void pushHostState();
+
+    void onBackendStateChanged(Vfs::BackendState state);
 
     QPointer<AccountState> _accountState;
     FolderDefinition _definition;
@@ -603,6 +625,10 @@ private:
     // does the folder have a corresponding space on the server? folderman will update the value based on info we get
     // from spaces manager.
     bool _available = true;
+
+    /// For a vfs that doesn't use the sync engine: what its backend reported last, and why (see backendState())
+    Vfs::BackendState _backendState = Vfs::BackendState::Idle;
+    QString _backendStateMessage;
 
     /**
      * Watches this folder's local directory for changes.

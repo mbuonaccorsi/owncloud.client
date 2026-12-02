@@ -15,26 +15,23 @@
 #pragma once
 
 #include "propagateuploadfile.h"
-#include "uploaddevice.h"
 
 namespace OCC {
 Q_DECLARE_LOGGING_CATEGORY(lcPropagateUploadTUS)
+
+class TusUploadJob;
 
 class PropagateUploadFileTUS : public PropagateUploadCommon
 {
     Q_OBJECT
 
 private:
-    SimpleNetworkJob *makeCreationWithUploadJob(QNetworkRequest *request, UploadDevice *device);
-    QNetworkRequest prepareRequest(const quint64 &chunkSize);
-    UploadDevice *prepareDevice(const quint64 &chunkSize);
-
-    void startNextChunk();
-    void slotChunkFinished();
+    void recordRequest(AbstractNetworkJob *job);
+    void slotOffsetConfirmed(qint64 offset);
+    void slotUploadFinished();
     void finalize(const QString &etag, const QByteArray &fileId);
 
-    quint64 _currentOffset = 0;
-    QUrl _location;
+    TusUploadJob *_tusJob = nullptr;
 
 public:
     PropagateUploadFileTUS(OwncloudPropagator *propagator, const SyncFileItemPtr &item);
