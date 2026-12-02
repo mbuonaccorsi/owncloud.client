@@ -14,10 +14,16 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
     private var _calls: [String] = []
     private var _helloArguments: [(Int, String)] = []
     private var _cancelledTransfers: [String] = []
+    private var _actions: [(String, [String])] = []
+    private var _materializedBatches: [([String], Bool)] = []
 
     var calls: [String] { lock.withLock { _calls } }
     var helloArguments: [(Int, String)] { lock.withLock { _helloArguments } }
     var cancelledTransfers: [String] { lock.withLock { _cancelledTransfers } }
+    /// The arguments of every performAction.
+    var actions: [(identifier: String, items: [String])] { lock.withLock { _actions } }
+    /// The arguments of every materializedItemsChanged.
+    var materializedBatches: [(identifiers: [String], isLast: Bool)] { lock.withLock { _materializedBatches } }
     var helloCount: Int { calls.filter { $0 == "hello" }.count }
 
     /// Called after a call was recorded (any thread).
@@ -47,6 +53,10 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
         reply(MockBackend.file(item[OCFPItemIdKey] as? String ?? "?"), 0, false, nil)
     }
     var deleteItem: (String, [AnyHashable: Any], UInt, @escaping (Error?) -> Void) -> Void = { _, _, _, reply in reply(nil) }
+    /// Default: done.
+    var performAction: (String, [String], @escaping (Error?) -> Void) -> Void = { _, _, reply in reply(nil) }
+    /// Default: received.
+    var materializedItemsChanged: ([String], Bool, @escaping () -> Void) -> Void = { _, _, reply in reply() }
 
     private func record(_ call: String) {
         lock.withLock { _calls.append(call) }
@@ -137,13 +147,15 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
     }
 
     func materializedItemsChanged(_ identifiers: [String], isLastBatch: Bool, reply: @escaping () -> Void) {
+        lock.withLock { _materializedBatches.append((identifiers, isLastBatch)) }
         record("materializedItemsChanged")
-        reply()
+        materializedItemsChanged(identifiers, isLastBatch, reply)
     }
 
     func performAction(withIdentifier actionIdentifier: String, onItemsWithIdentifiers itemIdentifiers: [String], reply: @escaping (Error?) -> Void) {
+        lock.withLock { _actions.append((actionIdentifier, itemIdentifiers)) }
         record("performAction")
-        reply(nil)
+        performAction(actionIdentifier, itemIdentifiers, reply)
     }
 }
 

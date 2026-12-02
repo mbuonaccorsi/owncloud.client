@@ -8,8 +8,10 @@ import UniformTypeIdentifiers
 /// OCFileProviderKeys.h.
 ///
 /// Capabilities and content policy are the SDK's raw values and pass through
-/// unchanged; the versions are the app's opaque blobs.
-final class Item: NSObject, NSFileProviderItem {
+/// unchanged; the versions are the app's opaque blobs. A pinned item ("always keep
+/// downloaded") carries the pinned badge, and says so in its userInfo for the
+/// activation rules of the Finder actions (CustomAction, Info.plist).
+final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
     let itemIdentifier: NSFileProviderItemIdentifier
     let parentItemIdentifier: NSFileProviderItemIdentifier
     let filename: String
@@ -21,7 +23,7 @@ final class Item: NSObject, NSFileProviderItem {
     let contentModificationDate: Date?
     let isShared: Bool
     let contentPolicy: NSFileProviderContentPolicy
-    /// "Always keep downloaded"; surfaced by the decorations (later).
+    /// "Always keep downloaded": the pinned badge, and userInfo[pinnedUserInfoKey].
     let isPinned: Bool
     let isDirectory: Bool
 
@@ -52,6 +54,25 @@ final class Item: NSObject, NSFileProviderItem {
         contentPolicy = Self.contentPolicy(rawValue: (dictionary[OCFPItemContentPolicyKey] as? NSNumber)?.intValue)
         isPinned = (dictionary[OCFPItemPinnedKey] as? NSNumber)?.boolValue ?? false
         super.init()
+    }
+
+    // MARK: Pinning
+
+    /// The identifier of the pinned badge is "<extension bundle id>" + this (Info.plist NSFileProviderDecorations).
+    static let pinnedDecorationSuffix = ".pinned"
+    /// The pinned badge of this extension.
+    static let pinnedDecoration = NSFileProviderItemDecorationIdentifier(rawValue: (Bundle.main.bundleIdentifier ?? "") + pinnedDecorationSuffix)
+    /// The userInfo key the actions' activation rules read ($fileproviderItem.userInfo.pinned).
+    static let pinnedUserInfoKey = "pinned"
+
+    /// The pinned badge for a pinned item, none otherwise.
+    var decorations: [NSFileProviderItemDecorationIdentifier]? {
+        isPinned ? [Self.pinnedDecoration] : nil
+    }
+
+    /// Always carries pinnedUserInfoKey, so that a rule can tell "not pinned" from "unknown".
+    var userInfo: [AnyHashable: Any]? {
+        [Self.pinnedUserInfoKey: isPinned]
     }
 
     /// An item of the system (a createItem template, a modifyItem item) as an item dictionary for the app,
