@@ -119,6 +119,29 @@ bool validRelativePath(const QString &path)
     return true;
 }
 
+/// The HTTP verb of a request to the fake server.
+QByteArray requestVerb(QNetworkAccessManager::Operation op, const QNetworkRequest &request)
+{
+    const auto custom = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+    if (!custom.isEmpty()) {
+        return custom.toUpper();
+    }
+    switch (op) {
+    case QNetworkAccessManager::HeadOperation:
+        return QByteArrayLiteral("HEAD");
+    case QNetworkAccessManager::GetOperation:
+        return QByteArrayLiteral("GET");
+    case QNetworkAccessManager::PutOperation:
+        return QByteArrayLiteral("PUT");
+    case QNetworkAccessManager::PostOperation:
+        return QByteArrayLiteral("POST");
+    case QNetworkAccessManager::DeleteOperation:
+        return QByteArrayLiteral("DELETE");
+    default:
+        return {};
+    }
+}
+
 char nextLetter(char c)
 {
     if (c >= 'a' && c < 'z') {
@@ -284,16 +307,30 @@ FakeServerProbe::FakeServerProbe(const QUuid &accountUuid, Report report, QObjec
 
 QNetworkReply *FakeServerProbe::serve(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *outgoingData)
 {
-    const auto verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+    const auto verb = requestVerb(op, request);
     const QString path = getFilePathFromUrl(request.url());
     FileInfo &root = _fakeAm->currentRemoteState();
-    // FakeAM's own reply: an injected error (fail), or the 412 of an If-Match on an old etag
+    // FakeAM's own reply: an injected error for every verb (fail), or the 412 of an If-Match on an old etag
     if (path.isEmpty() || _fakeAm->errorPaths().contains(path)) {
         return nullptr;
     }
+    const auto failure = _verbFailures.constFind(path);
+    if (failure != _verbFailures.cend() && failure->first == verb) {
+        return new FakeErrorReply(op, request, _fakeAm, failure->second);
+    }
+    // If-Match on an existing item with that etag ("*": any existing item)
+    const auto ifMatchHolds = [&request](const FileInfo *existing) {
+        const QString ifMatch = QString::fromUtf8(request.rawHeader("If-Match")).trimmed();
+        return existing && (ifMatch == QLatin1String("*") || Utility::normalizeEtag(ifMatch) == Utility::normalizeEtag(QString::fromUtf8(existing->etag)));
+    };
+
+    // FakeDeleteReply ignores If-Match
+    if (verb == QByteArrayLiteral("DELETE") && request.hasRawHeader("If-Match") && !ifMatchHolds(root.find(path))) {
+        return new FakeErrorReply(op, request, _fakeAm, 412);
+    }
 
     // the checksum of every download, as a server sends it (FakeGetReply sends none)
-    if ((op == QNetworkAccessManager::GetOperation || verb == QByteArrayLiteral("GET")) && !request.hasRawHeader("Range")) {
+    if (verb == QByteArrayLiteral("GET") && !request.hasRawHeader("Range")) {
         const FileInfo *file = root.find(path);
         if (!file || file->isDir) {
             return nullptr;
@@ -304,14 +341,10 @@ QNetworkReply *FakeServerProbe::serve(QNetworkAccessManager::Operation op, const
     }
 
     // a PUT: the SHA1 of the bytes it carried, the checksum of what will be served, and empty files
-    if ((op == QNetworkAccessManager::PutOperation || verb == QByteArrayLiteral("PUT")) && outgoingData) {
+    if (verb == QByteArrayLiteral("PUT") && outgoingData) {
         const FileInfo *existing = root.find(path);
-        if (request.hasRawHeader("If-Match")) {
-            const QString ifMatch = QString::fromUtf8(request.rawHeader("If-Match")).trimmed();
-            if (!existing
-                || (ifMatch != QLatin1String("*") && Utility::normalizeEtag(ifMatch) != Utility::normalizeEtag(QString::fromUtf8(existing->etag)))) {
-                return nullptr;
-            }
+        if (request.hasRawHeader("If-Match") && !ifMatchHolds(existing)) {
+            return nullptr;
         }
         const FileInfo *parent = root.find(parentOf(path));
         if (!parent || !parent->isDir || (existing && existing->isDir)) {
@@ -880,13 +913,20 @@ void FakeServerProbe::fail(const QStringList &args)
     if (!target(verb, args, 0, &t)) {
         return;
     }
-    if (args.size() != 3) {
-        commandError(verb, QStringLiteral("expected <space> <path> <status|off>"));
+    if (args.size() != 3 && args.size() != 4) {
+        commandError(verb, QStringLiteral("expected <space> <path> <status|off> [<verb>]"));
+        return;
+    }
+    static const QRegularExpression httpVerb(QStringLiteral("^[A-Za-z]+$"));
+    const QByteArray only = args.size() == 4 ? args.at(3).toUpper().toLatin1() : QByteArray();
+    if (args.size() == 4 && !httpVerb.match(args.at(3)).hasMatch()) {
+        commandError(verb, QStringLiteral("not an HTTP verb: %1").arg(args.at(3)));
         return;
     }
     if (args.at(2).toLower() == QLatin1String("off")) {
         _fakeAm->errorPaths().remove(t.fullPath);
-        report(QStringLiteral("FAIL space=%1 path=%2 status=off").arg(t.key, t.path));
+        _verbFailures.remove(t.fullPath);
+        report(QStringLiteral("FAIL space=%1 path=%2 status=off verb=*").arg(t.key, t.path));
         return;
     }
     bool ok = false;
@@ -895,8 +935,17 @@ void FakeServerProbe::fail(const QStringList &args)
         commandError(verb, QStringLiteral("not an HTTP error status: %1").arg(args.at(2)));
         return;
     }
-    _fakeAm->errorPaths().insert(t.fullPath, status);
-    report(QStringLiteral("FAIL space=%1 path=%2 status=%3").arg(t.key, t.path).arg(status));
+    if (only.isEmpty()) {
+        _verbFailures.remove(t.fullPath);
+        _fakeAm->errorPaths().insert(t.fullPath, status);
+    } else {
+        _fakeAm->errorPaths().remove(t.fullPath);
+        _verbFailures.insert(t.fullPath, {only, status});
+    }
+    report(QStringLiteral("FAIL space=%1 path=%2 status=%3 verb=%4")
+               .arg(t.key, t.path)
+               .arg(status)
+               .arg(only.isEmpty() ? QStringLiteral("*") : QString::fromLatin1(only)));
 }
 
 void FakeServerProbe::hold(const QStringList &args)

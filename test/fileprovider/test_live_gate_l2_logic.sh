@@ -12,9 +12,10 @@
 #   - the step numbers: 1-17, each begun once, in order; the constants the gate shares with the probe and
 #     the extension (the action ids, the marker of the L2 commands) are theirs
 #   - the guard's L2 checks: a probe without the L2 commands, an extension without the pin action
+#   - step 1: the Space paths must be inside the domain root (the gate writes and deletes under them)
 #   - the helpers of the write steps: content, wait_server (polling the probe), server_entries,
-#     entry_names and entry_with_bytes (names with spaces), settle (failed writes, writes while idle),
-#     materialized_has and wait_materialized
+#     entry_names and entry_with_bytes (names with spaces), settle (failed writes, ExcludedFromSync is
+#     none, writes while idle), materialized_has and wait_materialized; step 5 settles before it asks
 #   - step 2: a domain that refuses the folder is read-only and steps 3-8 are skipped
 #   - step 4 (Q2): the conflict copy found by its bytes, the mode (app-made or VersionConflict), no copy
 #   - step 7 (Q5): DeletionRejected passes, a deletion that went through fails, a deletion never held
@@ -177,6 +178,10 @@ test_structure() {
         bash -n <(printf '%s\n' "$(step_block "$n")") 2>/dev/null && pass || fail "step $n's block parses on its own"
     done
 
+    # a full quota refuses the upload, not the listing before it (a real server answers the PROPFIND)
+    assert_eq "step 6 makes the server fail only the PUT of quota.bin" "1" \
+        "$(step_block 6 | grep -cE 'cmd_reply "fail alpha l2/quota\.bin 507 PUT"')"
+
     local pin unpin
     pin="$(sed -n 's/^PIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"; unpin="$(sed -n 's/^UNPIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"
     local plist="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/Info.plist"
@@ -284,6 +289,17 @@ EOF
     assert_contains "settle: ... naming it" "$OUT" "failed: MODIFY id=a fields=1 error=CannotSynchronize"
     settle_case retried "''" "'CREATE parent=p name=a error=None'"
     assert_line "settle: a write while idle is something pending" "STEP_OK=0 IDLE=1"
+    settle_case excluded "'CREATE parent=p name=.DS_Store error=ExcludedFromSync' 'CREATE parent=p name=~\$doc.docx error=ExcludedFromSync'" "''"
+    assert_line "settle: ExcludedFromSync (a .DS_Store, an Office lock file staying local) is no failed write" "STEP_OK=1 IDLE=0"
+
+    section "step 5: the gate's saves settle before the user is asked"
+    local block settle_at ask_at
+    block="$(step_block 5)"
+    settle_at="$(printf '%s\n' "$block" | grep -n '^settle "\$mark5"' | cut -d: -f1)"
+    ask_at="$(printf '%s\n' "$block" | grep -n '^ask Q3 ' | cut -d: -f1)"
+    assert_eq "settle (line ${settle_at:-none}) comes before the Q3 prompt (line ${ask_at:-none})" "before" \
+        "$([ -n "$settle_at" ] && [ -n "$ask_at" ] && [ "$settle_at" -lt "$ask_at" ] && echo before || echo after)"
+    assert_eq "step 5 settles once" "1" "$(printf '%s\n' "$block" | grep -c '^settle ')"
 
     section "helpers: materialized"
     runcase helpers-materialized <<EOF
@@ -315,6 +331,26 @@ quit_probe >/dev/null 2>&1
 EOF
     assert_eq "switched off: steps 2-16 are skipped" "STEPS: $(seq 1 16 | tr '\n' ' ' | sed 's/ $//')" "$(printf '%s\n' "$OUT" | grep '^STEPS:')"
     assert_contains "... with the reason" "$OUT" "-- Step 16: SKIP - the provider is switched off"
+
+    # the gate writes and deletes under the Space paths: they must be inside the domain root
+    step1_paths() { # <name> <alpha path> <beta path>
+        runcase "s1-paths-$1" <<EOF
+root="\$CASE_DIR/root"; mkdir -p "\$root/Alpha" "\$root/Beta" "\$CASE_DIR/elsewhere"
+printf 'ROOT_PATH=%s/\nDOMAIN_USER_ENABLED\nATTACHED space=alpha id=a path=%s/\nATTACHED space=beta id=b path=%s/\nREADY\n' "\$root" "$2" "$3" > "\$CASE_DIR/events"
+export FAKE_EVENTS="\$CASE_DIR/events"
+root=""
+$(step_block 1)
+echo "READY_FLAG=\$ready"
+quit_probe >/dev/null 2>&1
+EOF
+    }
+    step1_paths inside '$root/Alpha' '$root/Beta'
+    assert_line "Space paths inside the root: PASS" "-- Step 1: PASS"
+    step1_paths outside '$CASE_DIR/elsewhere' '$root/Beta'
+    assert_line "Alpha outside the root: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path is missing or not inside the root"
+    assert_line "... and not ready" "READY_FLAG=0"
+    step1_paths prefix '$root-other/Alpha' '$root/Beta'
+    assert_line "a sibling dir that only starts with the root's name: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path"
 
     finish_case() { # <name> <results> <domain_removed>
         runcase "f-$1" <<EOF

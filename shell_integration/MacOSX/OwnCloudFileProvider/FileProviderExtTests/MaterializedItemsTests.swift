@@ -54,6 +54,35 @@ final class FakeMaterializedEnumerator: NSObject, NSFileProviderEnumerator, @unc
     }
 }
 
+/// Replies a backend holds back until the test releases them.
+final class HeldReplies: @unchecked Sendable {
+    private let lock = NSLock()
+    private var replies: [() -> Void] = []
+    private var passThrough = false
+
+    func hold(_ reply: @escaping () -> Void) {
+        let now: Bool = lock.withLock {
+            if !passThrough {
+                replies.append(reply)
+            }
+            return passThrough
+        }
+        if now {
+            reply()
+        }
+    }
+
+    /// Sends the held replies; with andFromNowOn later ones go out at once.
+    func releaseAll(andFromNowOn: Bool) {
+        let held: [() -> Void] = lock.withLock {
+            passThrough = andFromNowOn
+            defer { replies.removeAll() }
+            return replies
+        }
+        held.forEach { $0() }
+    }
+}
+
 final class MaterializedItemsTests: XCTestCase {
     /// Runs one update; true when its completion was called.
     private func update(_ items: MaterializedItems, timeout: TimeInterval = 3) async -> Bool {
@@ -131,29 +160,147 @@ final class MaterializedItemsTests: XCTestCase {
         XCTAssertGreaterThan(bell.rings, 0)
     }
 
-    func testUpdatesRunOneAtATime() async throws {
+    func testUpdatesRunOneAtATimeAndThoseWaitingAreMerged() async throws {
         let backend = MockBackend()
-        // every batch is answered a little later, so that two updates would interleave if they could
-        backend.materializedItemsChanged = { _, _, reply in
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { reply() }
-        }
+        let replies = HeldReplies()
+        backend.materializedItemsChanged = { _, _, reply in replies.hold(reply) }
         let (connection, _, _, _) = await makeConnectedBackend(backend)
-        let first = FakeMaterializedEnumerator(count: 1001, pageSize: 1001)
-        let second = FakeMaterializedEnumerator(pages: [["x"]])
-        var enumerators = [first, second]
         let lock = NSLock()
-        let items = MaterializedItems(backend: connection, enumerator: { lock.withLock { enumerators.removeFirst() } })
+        var enumerators = [FakeMaterializedEnumerator(count: 1001, pageSize: 1001), FakeMaterializedEnumerator(pages: [["x"]])]
+        var reads = 0
+        let items = MaterializedItems(backend: connection, enumerator: {
+            lock.withLock {
+                reads += 1
+                return enumerators.removeFirst()
+            }
+        })
 
-        let done = expectation(description: "both updates completed")
-        done.expectedFulfillmentCount = 2
+        let done = expectation(description: "every update completed")
+        done.expectedFulfillmentCount = 3
         nonisolated(unsafe) var order: [Int] = []
         items.update { lock.withLock { order.append(1) }; done.fulfill() }
+        let firstBatchSent = await waitUntil { backend.materializedBatches.count == 1 }
+        XCTAssertTrue(firstBatchSent)
+        // while the first one is under way: one update for both
         items.update { lock.withLock { order.append(2) }; done.fulfill() }
+        items.update { lock.withLock { order.append(3) }; done.fulfill() }
+        replies.releaseAll(andFromNowOn: true)
         await fulfillment(of: [done], timeout: 5)
 
-        XCTAssertEqual(batches(backend), ["500", "500", "1/last", "1/last"], "the second set after the whole first one")
+        XCTAssertEqual(batches(backend), ["500", "500", "1/last", "1/last"], "the second set after the whole first one, once")
         XCTAssertEqual(backend.materializedBatches.last?.identifiers, ["x"])
-        XCTAssertEqual(order, [1, 2])
+        XCTAssertEqual(lock.withLock { reads }, 2, "the merged update read the set once")
+        XCTAssertEqual(order, [1, 2, 3])
+    }
+
+    func testAnUpdateStopsWhenTheConnectionChanges() async throws {
+        let first = MockBackend()
+        let replies = HeldReplies()
+        first.materializedItemsChanged = { _, _, reply in replies.hold(reply) }
+        let (connection, _, _, _) = await makeConnectedBackend(first)
+        let items = MaterializedItems(backend: connection, enumerator: { FakeMaterializedEnumerator(count: 501) })
+
+        let done = expectation(description: "update completed")
+        items.update { done.fulfill() }
+        let firstBatchSent = await waitUntil { first.materializedBatches.count == 1 }
+        XCTAssertTrue(firstBatchSent)
+        // a new connection from the app replaces the one the update is sending on
+        let second = MockBackend()
+        await connection.attach(BackendLink(channel: MockChannel(backend: second)))
+        let replaced = await waitUntil { second.helloCount == 1 }
+        XCTAssertTrue(replaced)
+        await fulfillment(of: [done], timeout: 3)
+        replies.releaseAll(andFromNowOn: true)
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(batches(first), ["500"], "the old connection got the first batch only")
+        XCTAssertEqual(second.materializedBatches.count, 0, "the rest never goes to the new connection: it would take the tail for the whole set")
+    }
+
+    func testACallPinnedToAReplacedConnectionNeverReachesTheNewOne() async throws {
+        // what keeps an update's batches on one connection (the window between two batches can't be forced here)
+        let first = MockBackend()
+        let (connection, _, _, _) = await makeConnectedBackend(first)
+        let link = try await connection.greetedLink()
+        let pinned: Void? = try? await connection.withBackend(on: link) { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
+            proxy.materializedItemsChanged(["a"], isLastBatch: false) { finish(.success(())) }
+        }
+        XCTAssertNotNil(pinned, "the greeted connection takes the call")
+
+        let second = MockBackend()
+        await connection.attach(BackendLink(channel: MockChannel(backend: second)))
+        let replaced = await waitUntil { second.helloCount == 1 }
+        XCTAssertTrue(replaced)
+        do {
+            try await connection.withBackend(on: link) { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
+                proxy.materializedItemsChanged(["b"], isLastBatch: true) { finish(.success(())) }
+            }
+            XCTFail("a call pinned to the replaced connection must fail")
+        } catch {
+            assertServerUnreachable(error)
+        }
+        XCTAssertEqual(batches(first), ["1"])
+        XCTAssertEqual(second.materializedBatches.count, 0)
+        XCTAssertFalse(second.calls.contains("materializedItemsChanged"))
+    }
+
+    func testTheExtensionSendsTheWholeSetToEveryNewConnection() async throws {
+        let bell = Bell()
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: { XCTFail("terminated: \($0)") })
+        let directory = try makeTemporaryDirectory(self)
+        let lock = NSLock()
+        var count = 501
+        let ext = FileProviderExtension(domain: NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(testDomainIdentifier), displayName: "Test"),
+                                        configuration: makeConfiguration(), backend: connection, temporaryDirectory: { directory },
+                                        terminate: { _ in XCTFail("terminated") },
+                                        materializedEnumerator: { FakeMaterializedEnumerator(count: lock.withLock { count }) })
+
+        // a change while the app is away: the update gives up after the wait
+        let failed = expectation(description: "the update without the app completed")
+        ext.materializedItemsDidChange { failed.fulfill() }
+        await fulfillment(of: [failed], timeout: 3)
+
+        // the app connects: it gets the whole set, the change included
+        let first = MockBackend()
+        await connection.attach(BackendLink(channel: MockChannel(backend: first)))
+        let sentToFirst = await waitUntil { first.materializedBatches.last?.isLast == true }
+        XCTAssertTrue(sentToFirst)
+        XCTAssertEqual(batches(first), ["500", "1/last"])
+        XCTAssertEqual(first.calls, ["hello", "materializedItemsChanged", "materializedItemsChanged"])
+
+        // a later connection (the app restarted) gets it again, as it is then
+        lock.withLock { count = 2 }
+        let second = MockBackend()
+        await connection.attach(BackendLink(channel: MockChannel(backend: second)))
+        let sentToSecond = await waitUntil { second.materializedBatches.last?.isLast == true }
+        XCTAssertTrue(sentToSecond)
+        XCTAssertEqual(batches(second), ["2/last"])
+        XCTAssertEqual(batches(first), ["500", "1/last"], "nothing more to the old connection")
+    }
+
+    func testAConnectionChangeMidUpdateEndsWithTheWholeSetOnTheNewConnection() async throws {
+        let first = MockBackend()
+        let replies = HeldReplies()
+        first.materializedItemsChanged = { _, _, reply in replies.hold(reply) }
+        let (connection, _, _, _) = await makeConnectedBackend(first)
+        let directory = try makeTemporaryDirectory(self)
+        let ext = FileProviderExtension(domain: NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(testDomainIdentifier), displayName: "Test"),
+                                        configuration: makeConfiguration(), backend: connection, temporaryDirectory: { directory },
+                                        terminate: { _ in XCTFail("terminated") }, materializedEnumerator: { FakeMaterializedEnumerator(count: 501) })
+
+        let done = expectation(description: "materializedItemsDidChange completed")
+        ext.materializedItemsDidChange { done.fulfill() }
+        let firstBatchSent = await waitUntil { first.materializedBatches.count == 1 }
+        XCTAssertTrue(firstBatchSent)
+        let second = MockBackend()
+        await connection.attach(BackendLink(channel: MockChannel(backend: second)))
+        await fulfillment(of: [done], timeout: 3)
+        let sentToSecond = await waitUntil { second.materializedBatches.last?.isLast == true }
+        replies.releaseAll(andFromNowOn: true)
+
+        XCTAssertTrue(sentToSecond)
+        XCTAssertEqual(batches(first), ["500"])
+        XCTAssertEqual(batches(second), ["500", "1/last"], "the new connection has the whole set")
     }
 
     func testTheExtensionSendsTheSetWhenTheSystemSaysItChanged() async throws {

@@ -58,7 +58,7 @@ class ProbeSpaceBackend;
  * The probe records the SHA1 of the bytes each PUT carried (INFO and LIST show it as uploaded=), so a
  * gate can tell whether an upload was byte-exact; write files of one repeated byte, and what is served
  * is what was uploaded too. An empty PUT makes an empty file. The server honours If-Match on PUT
- * (FakeAM::setHonourIfMatch): an edit based on an old etag gets 412.
+ * (FakeAM::setHonourIfMatch) and on DELETE: a change based on an old etag gets 412.
  *
  * Commands (one per line; <space> is alpha or beta; paths are Space-relative, without spaces;
  * a reply line for every command, ERROR command <verb>: <reason> when it can't be done):
@@ -83,9 +83,10 @@ class ProbeSpaceBackend;
  *   withheld [<space>]                     WITHHELD space=<space> count=<n> names=<a|b|...> (SpaceBackend::withheldNames())
  *   stall                                  STALL max_gap_ms=<n> window_ms=<n> ticks=<n>: the longest gap between two
  *                                          main-thread heartbeats (every 20 ms) since the last stall, then resets
- *   fail <space> <path> <status|off>       every request for that path (it need not exist) gets that HTTP status
- *                                          (FakeAM::errorPaths(), e.g. 507 for a full quota): FAIL space=<space> path=<path>
- *                                          status=<n|off>
+ *   fail <space> <path> <status|off> [<verb>]
+ *                                          the requests for that path (it need not exist) get that HTTP status: every
+ *                                          request, or only those with that verb (e.g. 507 on PUT, as for a full quota);
+ *                                          off ends both: FAIL space=<space> path=<path> status=<n|off> verb=<VERB|*>
  *   hold <create|modify|delete> <ms>       RecordingBackend::setHold(): the extension's calls of that kind wait <ms>
  *                                          (0: no more) before they reach DomainController: HOLD call=<call> ms=<n>
  *
@@ -221,6 +222,8 @@ private:
 
     /// fileId -> SHA1 (hex) of the bytes of its last PUT
     QHash<QByteArray, QByteArray> _uploads;
+    /// fail with a verb: path -> (verb, status); fail without one uses FakeAM::errorPaths()
+    QHash<QString, std::pair<QByteArray, int>> _verbFailures;
 
     QTimer _heartbeat;
     QElapsedTimer _sinceTick;

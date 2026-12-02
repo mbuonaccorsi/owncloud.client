@@ -844,21 +844,52 @@ private Q_SLOTS:
         QCOMPARE(command(QStringLiteral("list gamma")).left(28), QStringLiteral("ERROR command list: no Space"));
     }
 
-    void testFail_aStatusForOnePath()
+    void testFail_aStatusForOnePathAndOptionallyOneVerb()
     {
         startProbe();
-        QCOMPARE(command(QStringLiteral("fail alpha full.bin 507")), QStringLiteral("FAIL space=alpha path=full.bin status=507"));
+        // every verb
+        QCOMPARE(command(QStringLiteral("fail alpha full.bin 507")), QStringLiteral("FAIL space=alpha path=full.bin status=507 verb=*"));
         QCOMPARE(http("PUT", QStringLiteral("alpha/full.bin"), QByteArray(4, 'f')).status, 507);
+        QCOMPARE(http("PROPFIND", QStringLiteral("alpha/full.bin")).status, 507);
         QVERIFY(!_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/full.bin")));
         QCOMPARE(http("PUT", QStringLiteral("alpha/other.bin"), QByteArray(4, 'f')).status, 200);
-        QCOMPARE(command(QStringLiteral("fail alpha full.bin OFF")), QStringLiteral("FAIL space=alpha path=full.bin status=off"));
+
+        // only PUT, as a full quota does: the PROPFIND before it is answered as usual
+        QCOMPARE(command(QStringLiteral("fail alpha full.bin 507 put")), QStringLiteral("FAIL space=alpha path=full.bin status=507 verb=PUT"));
+        QVERIFY(http("PROPFIND", QStringLiteral("alpha/full.bin")).status != 507);
+        QCOMPARE(http("PUT", QStringLiteral("alpha/full.bin"), QByteArray(4, 'f')).status, 507);
+        QVERIFY(!_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/full.bin")));
+        QVERIFY2(_probe->fakeAm()->errorPaths().isEmpty(), "one verb replaces the every-verb failure");
+        QCOMPARE(command(QStringLiteral("fail alpha other.bin 403 DELETE")), QStringLiteral("FAIL space=alpha path=other.bin status=403 verb=DELETE"));
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/other.bin")).status, 403);
+        QVERIFY(_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/other.bin")));
+        QCOMPARE(http("GET", QStringLiteral("alpha/other.bin")).status, 200);
+
+        // off ends either kind
+        QCOMPARE(command(QStringLiteral("fail alpha full.bin OFF")), QStringLiteral("FAIL space=alpha path=full.bin status=off verb=*"));
+        QCOMPARE(command(QStringLiteral("fail alpha other.bin off")), QStringLiteral("FAIL space=alpha path=other.bin status=off verb=*"));
         QCOMPARE(http("PUT", QStringLiteral("alpha/full.bin"), QByteArray(4, 'f')).status, 200);
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/other.bin")).status, 204);
 
         for (const auto &bad : {QStringLiteral("fail alpha x.bin 200"), QStringLiteral("fail alpha x.bin 600"), QStringLiteral("fail alpha x.bin abc"),
-                 QStringLiteral("fail alpha x.bin")}) {
+                 QStringLiteral("fail alpha x.bin"), QStringLiteral("fail alpha x.bin 507 P-UT"), QStringLiteral("fail alpha x.bin 507 PUT extra")}) {
             QVERIFY2(command(bad).startsWith(QStringLiteral("ERROR command fail: ")), qPrintable(bad));
         }
         QVERIFY(_probe->fakeAm()->errorPaths().isEmpty());
+    }
+
+    void testDelete_honoursIfMatch()
+    {
+        startProbe();
+        const FileInfo *notes = _probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/docs/notes.txt"));
+        const QByteArray etag = "\"" + notes->etag + "\"";
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs/notes.txt"), {}, "\"stale\"").status, 412);
+        QVERIFY(_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/docs/notes.txt")));
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs/gone.txt"), {}, "*").status, 412);
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs/notes.txt"), {}, etag).status, 204);
+        QVERIFY(!_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/docs/notes.txt")));
+        // without If-Match, as before
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs/report.txt")).status, 204);
     }
 
     void testHold_delaysOneKindOfWriteCall()

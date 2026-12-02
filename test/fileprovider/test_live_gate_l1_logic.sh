@@ -12,6 +12,7 @@
 #     "ERROR adding the domain", DOMAIN_USER_DISABLED (and the skipped steps), a missing
 #     DOMAIN_USER_ENABLED, a missing root directory
 #   - step 9 (Q8) without the file's id: no claim, a failed check
+#   - step 10 (Q7): OBSERVE only when no way to evict was available; a probe that answered with an error fails
 #   - quit_probe: quit, SIGTERM, SIGKILL, an already exited probe, a failing exit status
 #   - remove_domain: the retries, DOMAIN_NOT_FOUND with and without an addDomain still pending, a
 #     removal that exits non-zero or times out, a hung --remove
@@ -165,7 +166,7 @@ assert_no_line() { if has_line "$2"; then fail "$1" "unexpected '$2' in: $OUT"; 
 
 build_prelude
 make_fake_app
-for needed in '^begin 1 ' '^begin 9 ' '^trap finish EXIT'; do
+for needed in '^begin 1 ' '^begin 9 ' '^begin 10 ' '^trap finish EXIT'; do
     grep -qE "$needed" "$gate" || { echo "the gate has no line matching '$needed': this test needs updating" >&2; exit 100; }
 done
 bash -n "$work/prelude.sh" || { echo "the cut-out prelude doesn't parse" >&2; exit 100; }
@@ -329,6 +330,43 @@ ITEM id=fpOTHER error=None ms=1
 ITEM id=fpOTHER error=None ms=1
 ITEM id=fpREPORT2 error=None ms=1'
     assert_line "ITEM calls of other files (and of an id with the same prefix) don't count" "-- Step 9: INFO - xattr kept: "
+}
+
+# ---------------------------------------------------------------------------------------------
+# step 10 (Q7): which way evicted, and when not evicting is no finding
+# ---------------------------------------------------------------------------------------------
+
+# step10 <name> <probe reply to evict> <fileproviderctl exit> <evicts: 1|0>: the step's block with made-up replies;
+# ls -lO reports the file dataless once something evicted it (the probe when evicts is 1, fileproviderctl when it exits 0)
+step10() {
+    runcase "s10-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; target="\$alpha/docs/report.txt"; mkdir -p "\$alpha/docs"; echo data > "\$target"
+probe_out="\$out/probe-1.out"; : > "\$probe_out"; report_sha=abc
+mkdir -p "\$CASE_DIR/bin"
+printf '#!/bin/sh\n[ %s = 0 ] && touch "%s/evicted"\nexit %s\n' "$3" "\$CASE_DIR" "$3" > "\$CASE_DIR/bin/fileproviderctl"
+chmod +x "\$CASE_DIR/bin/fileproviderctl"; PATH="\$CASE_DIR/bin:\$PATH"
+cmd_reply() { LINE='$2'; case "\$LINE" in "EVICT "*) [ "$4" = 1 ] && touch "\$CASE_DIR/evicted" ;; esac; [ -n "\$LINE" ]; }
+ls() { if [ -e "\$CASE_DIR/evicted" ]; then echo "-rw-r--r-- 1 u s dataless 4096 report.txt"; else echo "-rw-r--r-- 1 u s - 4096 report.txt"; fi; }
+cat_check() { echo "FETCH id=R" >> "\$probe_out"; RC=0; return 0; }
+step_ok=1
+$(step_block 10)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+}
+
+test_step10() {
+    section "step 10 (Q7): the eviction"
+    step10 probe-error 'EVICT space=alpha path=docs/report.txt id=R error=CannotSynchronize message=boom' 64 0
+    assert_line "the probe answered with an error, not evicted, not interactive: FAIL, never OBSERVE" "-- Step 10: FAIL - not evicted"
+    assert_no_line "... no OBSERVE" "-- Step 10: OBSERVE"
+    step10 no-way 'ERROR command evict: unknown command (add, edit)' 64 0
+    assert_line "an older probe and fileproviderctl without evict: OBSERVE" "-- Step 10: OBSERVE - fileproviderctl evict could not evict and nobody was asked to"
+    step10 fpctl-evicts 'ERROR command evict: unknown command (add, edit)' 0 0
+    assert_line "an older probe, fileproviderctl evicts: PASS" "-- Step 10: PASS"
+    assert_contains "... by fileproviderctl" "$OUT" "evicted by fileproviderctl evict"
+    step10 probe-evicts 'EVICT space=alpha path=docs/report.txt id=R error=None message=' 64 1
+    assert_line "the probe evicts: PASS" "-- Step 10: PASS"
+    assert_contains "... by the probe" "$OUT" "evicted by the probe's evict (NSFileProviderManager), re-fetched"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -653,6 +691,7 @@ EOF
 
 test_step1
 test_step9
+test_step10
 test_quit_probe
 test_remove_domain
 test_finish

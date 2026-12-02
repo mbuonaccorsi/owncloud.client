@@ -87,6 +87,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         self.backend = backend
         transfers = Transfers(backend: backend, temporaryDirectory: temporaryDirectory)
         materializedItems = MaterializedItems(backend: backend, enumerator: materializedEnumerator)
+        // a change while the app was away, or a set the app dropped with a lost connection: every new
+        // connection gets the whole set
+        backend.onConnected { [weak materializedItems] in
+            materializedItems?.update {}
+        }
         serviceSource = ServiceSource(configuration: configuration, backend: backend, transfers: transfers, terminate: terminate)
         super.init()
         if configuration.teamIdentifier.isEmpty {

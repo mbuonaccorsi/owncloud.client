@@ -4,13 +4,19 @@
 import FileProvider
 import os
 
-/// Tells the app which items the system holds the contents of (materializedItemsDidChange).
+/// Tells the app which items the system holds the contents of (materializedItemsDidChange, and every
+/// new connection from the app: see FileProviderExtension).
 ///
 /// The whole set is read from the system's enumerator of materialised items first, then sent in
 /// batches of batchSize identifiers, the last one with isLastBatch: the app replaces its set with the
-/// batches it received up to the last one. A set that cannot be read completely is not sent at all,
-/// so the app's set stays as it was; an empty set is one empty last batch. Updates run one at a time:
-/// a change while one is sent is read and sent after it.
+/// batches it received up to the last one. Every batch of an update goes to the same connection: when
+/// it is lost or replaced part-way, the update stops (the app drops a set it got only part of when its
+/// connection changes, and the new connection gets the whole set from its own update). A set that cannot
+/// be read completely is not sent at all, so the app's set stays as it was; an empty set is one empty
+/// last batch.
+///
+/// Updates run one at a time. Requests while one runs are merged into a single update after it, which
+/// reads the set then; each request's completion runs when the update that covered it is done.
 final class MaterializedItems: @unchecked Sendable {
     static let batchSize = 500
 
@@ -19,7 +25,10 @@ final class MaterializedItems: @unchecked Sendable {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "materialized")
 
     private let lock = NSLock()
+    /// The update running or queued last.
     private var last: Task<Void, Never>?
+    /// The completions of the queued update that hasn't started yet; nil when none is queued.
+    private var queued: [() -> Void]?
 
     /// enumerator: a new enumerator of the materialised items (NSFileProviderManager.enumeratorForMaterializedItems()).
     init(backend: BackendConnection, enumerator: @escaping () throws -> NSFileProviderEnumerator) {
@@ -30,11 +39,21 @@ final class MaterializedItems: @unchecked Sendable {
     /// Reads the set and sends it, after any update still running; then calls completionHandler.
     func update(completionHandler: @escaping () -> Void) {
         lock.withLock {
+            if queued != nil {
+                // the queued update hasn't read the set yet: it covers this request too
+                queued?.append(completionHandler)
+                return
+            }
+            queued = [completionHandler]
             let previous = last
             last = Task { [self] in
                 await previous?.value
+                let completions: [() -> Void] = lock.withLock {
+                    defer { queued = nil }
+                    return queued ?? []
+                }
                 await send()
-                completionHandler()
+                completions.forEach { $0() }
             }
         }
     }
@@ -83,8 +102,9 @@ final class MaterializedItems: @unchecked Sendable {
         }
         let batches = Self.batches(of: identifiers)
         do {
+            let link = try await backend.greetedLink()
             for batch in batches {
-                try await backend.withBackend { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
+                try await backend.withBackend(on: link) { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
                     proxy.materializedItemsChanged(batch.identifiers, isLastBatch: batch.isLast) {
                         finish(.success(()))
                     }

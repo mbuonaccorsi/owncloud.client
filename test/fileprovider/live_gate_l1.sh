@@ -983,10 +983,14 @@ check "docs/report.txt is downloaded (not dataless) before" "$(dataless; [ $? !=
 fetches_before="$(grep -cE '^FETCH id=' "$probe_out" | tr -d ' ')"
 # the probe's evict (NSFileProviderManager evictItemWithIdentifier), as the app evicts; fileproviderctl
 # has no evict command on every macOS (27: exit 64), and an older probe has no evict command
+# evict_way: the way that was available (probe: it answered, whatever it answered; fileproviderctl: it
+# evicted), none when neither was: only then is an eviction that didn't happen no finding
 evicted_by="the probe's evict (NSFileProviderManager)"
 evict_rc=127
+evict_way=none
 if cmd_reply "evict alpha docs/report.txt" '^(EVICT space=alpha |ERROR command evict)' "$T_EVICT" && [ "${LINE#EVICT }" != "$LINE" ]; then
     note "probe: $LINE"
+    evict_way=probe
     case "$LINE" in *" error=None "*) evict_rc=0 ;; *) evict_rc=1 ;; esac
 else
     note "the probe did not evict: ${LINE:-no reply within ${T_EVICT}s}"
@@ -995,6 +999,7 @@ else
     if [ -x "$fpctl" ]; then
         run_timed "$T_EVICT" q7-evict "$fpctl" evict "$target"
         evict_rc="$RC"
+        [ "$evict_rc" != 0 ] || evict_way=fileproviderctl
         note "fileproviderctl evict: exit $evict_rc $(head -2 "$out/q7-evict.txt" | tr '\n' ' ')"
     else
         note "no fileproviderctl"
@@ -1010,8 +1015,8 @@ if ! dataless && [ "$interactive" = 1 ]; then
     while ! dataless && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
 fi
 note "after: $(ls -lO "$target" 2>&1)"
-if ! dataless && [ "$evict_rc" != 0 ] && [ "$interactive" = 0 ]; then
-    # neither way of evicting was available: not a finding about the backend
+if ! dataless && [ "$evict_way" = none ] && [ "$interactive" = 0 ]; then
+    # no way of evicting was available: not a finding about the backend (a probe that answered with an error is one)
     answer Q7 "OBSERVE: not evicted ($evicted_by: exit $evict_rc, see the notes of step 10); evict by hand in Finder (Remove Download), then cat it"
     result OBSERVE "$evicted_by could not evict and nobody was asked to"
 elif ! dataless; then

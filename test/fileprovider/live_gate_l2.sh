@@ -637,11 +637,12 @@ if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROO
         beta="$(grep -m1 '^ATTACHED space=beta ' "$probe_out" | sed 's/.* path=//')"; beta="${beta%/}"
         note "Alpha: $alpha"
         note "Beta:  $beta"
-        if [ -d "$root" ] && [ -n "$alpha" ] && [ -n "$beta" ]; then
+        # the gate writes and deletes under these: both must be inside the domain root
+        if [ -d "$root" ] && [ -n "$alpha" ] && [ -n "$beta" ] && [ "${alpha#"$root"/}" != "$alpha" ] && [ "${beta#"$root"/}" != "$beta" ]; then
             ready=1
             result PASS "both Spaces attached and started after about $((SECONDS - probe_started))s"
         else
-            result FAIL "READY, but the root or a Space path is missing (root '$root', Alpha '$alpha', Beta '$beta')"
+            result FAIL "READY, but the root or a Space path is missing or not inside the root (root '$root', Alpha '$alpha', Beta '$beta')"
         fi
     else
         # the attach completes before the Space's first listing; a failed start is retried in the background
@@ -724,8 +725,8 @@ entry_with_bytes() {
 
 # write_calls <mark> [regex]: the CREATE, MODIFY and DELETE events after mark (matching regex)
 write_calls() { since "$1" '^(CREATE|MODIFY|DELETE) ' | grep -E -- "${2:-.}"; }
-# failed_writes <mark>: those with an error
-failed_writes() { write_calls "$1" | grep -v ' error=None$'; }
+# failed_writes <mark>: those with an error; ExcludedFromSync is none (a .DS_Store or an Office lock file staying local)
+failed_writes() { write_calls "$1" | grep -vE ' error=(None|ExcludedFromSync)$'; }
 
 # settle <mark> <label>: waits T_SETTLE, then counts the write calls of a second, idle T_SETTLE window:
 # IDLE_WRITES; checks that nothing failed since mark and nothing was retried while idle
@@ -938,8 +939,14 @@ if [ "$with_apps" = 1 ]; then
 else
     note "TextEdit: SKIP (run with --apps to save a document with TextEdit)"
 fi
-ask Q3 "If Pages, Numbers, Keynote or Word is installed: save a new document into \"$l2\" with it, edit and save it once more, close it, then answer (which app? any error?)"
+# the gate's own saves settle first: what a user does while asked is not counted
 settle "$mark5" "safe-save"
+mark5b="$(lines_of "$probe_out")"
+ask Q3 "If Pages, Numbers, Keynote or Word is installed: save a new document into \"$l2\" with it, edit and save it once more, close it, then answer (which app? any error?)"
+if [ "$interactive" = 1 ]; then
+    sleep "$T_SETTLE"
+    note "write calls while asked: $(write_calls "$mark5b" | awk '{print $1, $NF}' | sort | uniq -c | sed 's/^ *//' | tr '\n' ';')"
+fi
 server_entries alpha l2 q3-l2
 attach "the server's Alpha/l2 after the safe-saves" "$out/q3-l2.entries"
 temps="$(entry_names q3-l2 | grep -E -- "$TEMP_NAMES" | tr '\n' ';')"
@@ -977,7 +984,8 @@ mark6b="$(lines_of "$probe_out")"
 content q4-dsstore 64 x
 local_write q4-dsstore "create l2/.DS_Store" cp "$CONTENT" "$l2/.DS_Store"
 content q4-quota 100 q
-cmd_reply "fail alpha l2/quota.bin 507" '^(FAIL |ERROR command )'; check "the server answers 507 for l2/quota.bin: $LINE" "$([ "${LINE#FAIL }" != "$LINE" ]; echo $?)"
+# only the PUT, as a full quota does: the listing before it is answered as usual
+cmd_reply "fail alpha l2/quota.bin 507 PUT" '^(FAIL |ERROR command )'; check "the server answers 507 to a PUT of l2/quota.bin: $LINE" "$([ "${LINE#FAIL }" != "$LINE" ]; echo $?)"
 local_write q4-quota "create l2/quota.bin" cp "$CONTENT" "$l2/quota.bin"
 sleep "$T_SETTLE"
 ds_calls="$(write_calls "$mark6b" '^CREATE .* name=\.DS_Store ')"
