@@ -309,6 +309,25 @@ private Q_SLOTS:
         QVERIFY(waitEvent(QStringLiteral("^SCAN_DONE space=beta n=\\d+ error=None$")) >= 0);
     }
 
+    void testStart_readyOnlyAfterBothSpacesStarted()
+    {
+        // the server can't list Alpha: its attach completes, its start fails, no READY
+        _probe->fakeAm()->errorPaths().insert(QStringLiteral("alpha"), 503);
+        _probe->start();
+        QVERIFY(waitEvent(QStringLiteral("^SPACE_START_FAILED space=alpha ")) >= 0);
+        QVERIFY(waitEvent(QStringLiteral("^SPACE_STARTED space=beta ")) >= 0);
+        QCOMPARE(count(QStringLiteral("^READY$")), 0);
+        QCOMPARE(count(QStringLiteral("^SPACE_STARTED space=alpha ")), 0);
+
+        // the server is back; going online again restarts the Space
+        _probe->fakeAm()->errorPaths().clear();
+        command(QStringLiteral("offline alpha"));
+        command(QStringLiteral("online alpha"));
+        QVERIFY(waitEvent(QStringLiteral("^SPACE_STARTED space=alpha root=fp")) >= 0);
+        QVERIFY(waitEvent(QStringLiteral("^READY$")) >= 0);
+        QCOMPARE(names(enumerate(rootContainerId())->items), (QStringList{QStringLiteral("Alpha"), QStringLiteral("Beta")}));
+    }
+
     void testHello_theProbeDomainIsAccepted()
     {
         startProbe();

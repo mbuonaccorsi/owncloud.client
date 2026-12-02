@@ -593,6 +593,8 @@ if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROO
             result FAIL "READY, but the root or a Space path is missing (root '$root', Alpha '$alpha', Beta '$beta')"
         fi
     else
+        # the attach completes before the Space's first listing; a failed start is retried in the background
+        note "Space starts: $(grep -E '^(ATTACHED|SPACE_STARTED|SPACE_START_FAILED|SPACE_STATE) ' "$probe_out" | tr '\n' ';')"
         result FAIL "not READY within ${T_READY}s: ${LINE:-$(tail -1 "$probe_out" 2>/dev/null)}$(running || echo ' (the probe exited)')"
     fi
 else

@@ -69,7 +69,9 @@ class ProbeSpaceBackend;
  * Other events: ATTACHED space=<space> id=<spaceId> path=<filesystem root>, ERROR attaching space=<space>: <text>,
  * SPACE_STARTED space=<space> root=<id>, SPACE_START_FAILED space=<space> error=<code> message=<text>,
  * SPACE_STATE space=<space> state=<BackendState> message=<text>, READY (both Spaces attached and started),
- * and ProbeHost's and RecordingBackend's (probehost.h).
+ * and ProbeHost's and RecordingBackend's (probehost.h). An attach completes before its Space's start()
+ * has listed the server; only a started Space is in the root listing, and DomainController retries a
+ * failed start (going online again, spaceChanged, a timer): READY waits for both SPACE_STARTED.
  */
 class FakeServerProbe : public QObject
 {
