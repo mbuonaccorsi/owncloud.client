@@ -2877,6 +2877,103 @@ private Q_SLOTS:
         }
     }
 
+    /// A Space detached while it was the only one signed out: the domain stays "Signed out" until the account is heard from again,
+    /// then the next Space going Online reconnects it (the server's return, as the sign-out left the server unreachable).
+    void testDetachingTheSignedOutSpace()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Paused);
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+
+        // the signed-out folder goes (Vfs::stop()); the account signs in; the other folder is resumed
+        controller->detachSpace(QStringLiteral("space-a"));
+        QCOMPARE(_host->calls.size(), 1);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(1),
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+    }
+
+    /** The sign-out disconnection ends with the domain's reconnection by the server's return, however it came about (here after the
+     * signed-out Space was detached): the next sign-out disconnects the domain again.
+     *
+     * DEFECT, pinned as an expected failure: _signedOutDisconnected is only cleared when a Space leaves SignedOut, so after the repair
+     * above it stays set and disconnectForSignOut() does nothing: the domain stays connected, serving a signed-out account.
+     */
+    void testSignOutAfterTheDetachedSignedOutSpace()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Paused);
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.last(), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable)));
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2); // the setup's and the repair
+
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::SignedOut);
+        QEXPECT_FAIL("", "DEFECT: no disconnection for the second sign-out", Continue);
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+    }
+
+    /** The domain stays disconnected "Signed out of <host>" when the only signed-out Space is detached and attached again (a folder's
+     * vfs restarting) and then reports Online, the state it had before the sign-out: no Space is signed out and the account is
+     * connected, but only a transition reconnects.
+     *
+     * DEFECT, pinned as an expected failure (same cause as testSignOutAfterTheDetachedSignedOutSpace: detachSpace() forgets the
+     * Space's state without looking at the domain).
+     */
+    void testSignedOutSpaceDetachedAndAttachedAgain()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        QCOMPARE(_host->calls.last(), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"));
+        controller->detachSpace(QStringLiteral("space-a"));
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+
+        QStringList connection;
+        for (const auto &call : std::as_const(_host->calls)) {
+            if (call == QStringLiteral("reconnectDomain()") || call.startsWith(QLatin1String("disconnectDomain("))) {
+                connection.append(call);
+            }
+        }
+        QEXPECT_FAIL("", "DEFECT: the domain stays disconnected for a sign-out that is over", Continue);
+        QCOMPARE(connection.last(), QStringLiteral("reconnectDomain()"));
+    }
+
+    /// Random sequences of host states, the user's switch, attaches, detaches, domain removals and a quit over three Spaces, checked
+    /// against a model of plan §4.8 after every step. OCFP_MODEL_SEEDS (default 200) seeds from OCFP_MODEL_SEED_BASE (default 1).
+    void testHostStateModelSequences()
+    {
+        bool okSeeds = false;
+        bool okBase = false;
+        const int seeds = std::max(1, qEnvironmentVariable("OCFP_MODEL_SEEDS", QStringLiteral("200")).toInt(&okSeeds));
+        const quint32 base = qEnvironmentVariable("OCFP_MODEL_SEED_BASE", QStringLiteral("1")).toUInt(&okBase);
+        QVERIFY(okSeeds && okBase);
+        for (quint32 seed = base; seed < base + static_cast<quint32>(seeds); ++seed) {
+            runModelSequence(seed);
+            if (QTest::currentTestFailed()) {
+                qWarning() << "failed with seed" << seed << "(OCFP_MODEL_SEEDS=1 OCFP_MODEL_SEED_BASE=" << seed << ")";
+                return;
+            }
+            cleanup();
+            init();
+        }
+    }
+
     void testWorkingSetPageBoundaries()
     {
         auto accountState = createDummyAccount();
@@ -3386,6 +3483,435 @@ private:
             QVERIFY2(filesExist().isEmpty(), qPrintable(context + QStringLiteral(": ") + filesExist().join(QLatin1Char(' '))));
         } else {
             QVERIFY2(QFileInfo::exists(db), qPrintable(context + QStringLiteral(": the domain exists without items.db")));
+        }
+        processDeferredDeletes();
+    }
+
+    /// The calls of the host that say something about the domain's connection and its resolved errors.
+    static QStringList connectionCalls(const QStringList &calls)
+    {
+        QStringList result;
+        for (const auto &call : calls) {
+            if (call == QLatin1String("reconnectDomain()") || call.startsWith(QLatin1String("disconnectDomain(")) || call.startsWith(QLatin1String("signalErrorResolved("))) {
+                result.append(call);
+            }
+        }
+        return result;
+    }
+
+    void runModelSequence(quint32 seed)
+    {
+        using HS = Vfs::HostState;
+        using BS = Vfs::BackendState;
+        QRandomGenerator rng(seed);
+        const QString context = QStringLiteral("seed %1").arg(seed);
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        // (the previous seed's host is not this account's: a quit also shuts down the controllers that earlier seeds left)
+        _host = nullptr;
+        const QStringList spaces = {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")};
+        const QString R = QStringLiteral("reconnectDomain()");
+        const QString D = QStringLiteral("disconnectDomain(Signed out of localhost, temporary)");
+        const QString A = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated));
+        const QString U = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable));
+        const QString quitCall = QStringLiteral("disconnectDomain(%1 is not running, temporary)").arg(Theme::instance()->appNameGUI());
+        const HS hostStates[] = {HS::Online, HS::Offline, HS::SignedOut, HS::Paused};
+
+        // --- the model: plan §4.8 and the header of domaincontroller.h, per Space and per domain
+        QHash<QString, HS> hs; // the last state pushed per Space since it was last detached (Online when none)
+        QSet<QString> attached;
+        QHash<QString, BS> reported; // the last state a service reported
+        bool up = false; // the domain is set up
+        bool off = false; // switched off in System Settings
+        bool cfgEnabled = true; // what the system answers (the host's setting; a new host starts switched on)
+        bool signOutOpen = false; // the domain is disconnected for a sign-out
+        bool unreach = false; // a Space went Offline or SignedOut and no resolution came due since
+        bool reconWhileUnreach = false; // the sign-in reconnected: the server's return only resolves
+        bool scanOwed = false; // a sign-in happened: every Space scans once the server is reachable
+        bool heldAuth = false; // resolutions that came due while switched off
+        bool heldUnreach = false;
+        bool connected = true; // what the host's log says of the domain's connection
+        const bool strict = qEnvironmentVariableIntValue("OCFP_MODEL_STRICT") == 1;
+        int staleSignOuts = 0;
+
+        const auto anySignedOut = [&] { return std::any_of(hs.cbegin(), hs.cend(), [](HS state) { return state == HS::SignedOut; }); };
+        const auto reachable = [&] { return std::none_of(hs.cbegin(), hs.cend(), [](HS state) { return state == HS::Offline || state == HS::SignedOut; }); };
+        // the controller is gone or its domain was removed: what the next domain starts with
+        const auto domainGone = [&](bool keepsUnreach) {
+            hs.clear();
+            attached.clear();
+            reported.clear();
+            up = false;
+            off = false;
+            signOutOpen = false;
+            reconWhileUnreach = false;
+            scanOwed = false;
+            heldAuth = false;
+            heldUnreach = false;
+            if (!keepsUnreach) {
+                unreach = false;
+            }
+        };
+        // the host state of a Space: what the host hears (appended to expected), and whether every Space scans
+        const auto pushed = [&](const QString &spaceId, HS state, QStringList *expected) {
+            const HS previous = hs.value(spaceId, HS::Online);
+            hs.insert(spaceId, state);
+            if (state == HS::Offline || state == HS::SignedOut) {
+                unreach = true;
+            }
+            if (state == previous) {
+                return false;
+            }
+            if (state == HS::SignedOut) {
+                if (up && !signOutOpen) {
+                    signOutOpen = true;
+                    *expected << D;
+                }
+                return false;
+            }
+            bool reconnected = false;
+            if (previous == HS::SignedOut && signOutOpen && !anySignedOut()) {
+                // the last signed-out Space left that state, whatever it is now
+                signOutOpen = false;
+                scanOwed = true;
+                if (up && off) {
+                    heldAuth = true;
+                } else if (up) {
+                    *expected << R << A;
+                    reconnected = true;
+                }
+                reconWhileUnreach = reconnected;
+            }
+            if (state == HS::Online && unreach && reachable()) {
+                unreach = false;
+                // (as implemented: the flag is only consumed when the sign-in did not reconnect in this very step)
+                const bool reconnect = !reconnected && !std::exchange(reconWhileUnreach, false);
+                if (up && off) {
+                    heldUnreach = true;
+                } else if (up) {
+                    if (reconnect) {
+                        *expected << R;
+                    }
+                    *expected << U;
+                }
+                return std::exchange(scanOwed, false);
+            }
+            if (previous == HS::Paused && state == HS::Online) {
+                if (up && off) {
+                    heldUnreach = true;
+                } else if (up) {
+                    *expected << U;
+                }
+            }
+            return false;
+        };
+
+        QStringList trace;
+        QString problem;
+        const auto fail = [&](const QString &what) {
+            if (problem.isEmpty()) {
+                problem = what;
+            }
+        };
+
+        QPointer<DomainController> watched;
+        using Emitted = QList<std::pair<QString, BS>>;
+        Emitted emitted;
+        const auto controllerNow = [&] {
+            DomainController *controller = DomainController::forAccount(account);
+            if (controller != watched.data()) {
+                watched = controller;
+                connect(controller, &DomainController::spaceStateChanged, this,
+                    [&emitted](const QString &spaceId, Vfs::BackendState state, const QString &) { emitted.append({spaceId, state}); });
+            }
+            return controller;
+        };
+        const auto sorted = [](Emitted list) {
+            std::sort(list.begin(), list.end(), [](const auto &l, const auto &r) { return std::pair(l.first, static_cast<int>(l.second)) < std::pair(r.first, static_cast<int>(r.second)); });
+            return list;
+        };
+        const auto describe = [](const Emitted &list) {
+            QStringList parts;
+            for (const auto &[id, state] : list) {
+                parts.append(id + QLatin1Char('=') + QString::number(static_cast<int>(state)));
+            }
+            return parts.join(QLatin1Char(' '));
+        };
+
+        const int steps = qEnvironmentVariableIntValue("OCFP_MODEL_STEPS") > 0 ? qEnvironmentVariableIntValue("OCFP_MODEL_STEPS") : 60;
+        // a quarter of the seeds end with the quit, the others when the steps are done
+        const bool quitAtEnd = seed % 4 == 0;
+        for (int step = 0; step <= steps && problem.isEmpty(); ++step) {
+            DomainController *controller = controllerNow();
+            QPointer<FakeHost> host = _host;
+            const int hostsBefore = _hostsCreated;
+            const qsizetype callsBefore = host ? host->calls.size() : 0;
+            struct ServiceSnapshot
+            {
+                FakeSpaceService *service;
+                int scans;
+                int starts;
+            };
+            QHash<QString, ServiceSnapshot> snapshot;
+            for (const auto &id : std::as_const(attached)) {
+                if (auto *s = service(id)) {
+                    snapshot.insert(id, {s, s->scans, static_cast<int>(s->calls.count(QStringLiteral("start")))});
+                }
+            }
+            emitted.clear();
+
+            QStringList expected; // the connection calls the host must hear, in order
+            Emitted expectedEmitted;
+            int expectedScansEach = 0; // of every Space that stayed attached and was not started in this step
+            bool checkScans = true;
+            bool domainSetupStep = false;
+            bool quit = false;
+            bool backOnline = false; // a Space went Online and no Space is Offline or signed out
+            const bool signOutOpenBefore = signOutOpen;
+
+            // -1: the quit that ends the sequence; -2: the end
+            const int dice = step == steps ? (quitAtEnd ? -1 : -2) : static_cast<int>(rng.bounded(100));
+            const QString spaceId = spaces.at(rng.bounded(spaces.size()));
+            const HS state = hostStates[rng.bounded(4)];
+            const BS reportedState = static_cast<BS>(rng.bounded(4)); // Idle, Busy, Offline, Error
+            const bool reattach = rng.bounded(2) == 1;
+            const bool quitNow = dice == -1 || (dice >= 82 && dice < 86 && up && rng.bounded(4) == 0);
+            if (dice == -2) {
+                break;
+            }
+
+            if (quitNow) {
+                trace.append(QStringLiteral("%1: quit").arg(step));
+                quit = true;
+                checkScans = false;
+                if (up) {
+                    expected << quitCall;
+                }
+                QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+            } else if (dice >= 0 && dice < 40) {
+                trace.append(QStringLiteral("%1: %2 pushed %3").arg(step).arg(spaceId).arg(static_cast<int>(state)));
+                expectedScansEach = pushed(spaceId, state, &expected) ? 1 : 0;
+                backOnline = state == HS::Online && reachable();
+                controller->setHostState(spaceId, state);
+            } else if (dice >= 40 && dice < 54) {
+                // the user's switch in System Settings
+                const bool enable = dice >= 47;
+                trace.append(QStringLiteral("%1: switch %2%3").arg(step).arg(enable ? QStringLiteral("on") : QStringLiteral("off"), up ? QString() : QStringLiteral(" (no domain)")));
+                if (up) {
+                    cfgEnabled = enable;
+                    if (enable == off) {
+                        off = !enable;
+                        if (off) {
+                            for (const auto &id : std::as_const(attached)) {
+                                expectedEmitted.append({id, BS::DisabledByUser});
+                            }
+                        } else {
+                            if (!signOutOpen) {
+                                expected << R;
+                            }
+                            if (std::exchange(heldAuth, false) && !anySignedOut()) {
+                                expected << A;
+                            }
+                            if (std::exchange(heldUnreach, false) && !unreach) {
+                                expected << U;
+                            }
+                            expectedScansEach = 1;
+                            for (const auto &id : std::as_const(attached)) {
+                                expectedEmitted.append({id, reported.value(id, BS::Idle)});
+                            }
+                        }
+                    }
+                    host->switchByUser(enable);
+                }
+            } else if (dice >= 54 && dice < 64) {
+                trace.append(QStringLiteral("%1: attach %2").arg(step).arg(spaceId));
+                checkScans = false;
+                if (!attached.contains(spaceId)) {
+                    if (!up) {
+                        domainSetupStep = true;
+                        up = true;
+                        off = !cfgEnabled;
+                        if (anySignedOut()) {
+                            signOutOpen = true;
+                            expected << D;
+                        } else {
+                            expected << R;
+                        }
+                    }
+                    attached.insert(spaceId);
+                    if (off) {
+                        expectedEmitted.append({spaceId, BS::DisabledByUser});
+                    }
+                }
+                const auto result = attach(controller, account, spaceId, spaceId);
+                if (!result->ok()) {
+                    fail(QStringLiteral("attach of %1 failed: %2").arg(spaceId, result->error));
+                }
+            } else if (dice >= 64 && dice < 72) {
+                trace.append(QStringLiteral("%1: detach %2").arg(step).arg(spaceId));
+                hs.remove(spaceId);
+                attached.remove(spaceId);
+                reported.remove(spaceId);
+                controller->detachSpace(spaceId);
+            } else if (dice >= 72 && dice < 82) {
+                // a service reports its state
+                if (attached.contains(spaceId) && service(spaceId)) {
+                    trace.append(QStringLiteral("%1: %2 reports %3").arg(step).arg(spaceId).arg(static_cast<int>(reportedState)));
+                    reported.insert(spaceId, reportedState);
+                    if (!off) {
+                        expectedEmitted.append({spaceId, reportedState});
+                    }
+                    Q_EMIT service(spaceId)->stateChanged(reportedState, QStringLiteral("m"));
+                } else {
+                    trace.append(QStringLiteral("%1: report (not attached)").arg(step));
+                }
+            } else if (dice >= 82 && dice < 86) {
+                // the domain is removed with the last Space; an attach and pushes may arrive while the removal runs
+                trace.append(QStringLiteral("%1: removeDomain%2%3").arg(step).arg(reattach ? QStringLiteral(" + attach") : QString(), up ? QString() : QStringLiteral(" (no domain)")));
+                if (up) {
+                    checkScans = false;
+                    host->config.deferred = true;
+                    for (const auto &id : spaces) {
+                        controller->removeSpace(id, {});
+                    }
+                    domainGone(true);
+                    for (int i = rng.bounded(3); i > 0; --i) {
+                        const QString id = spaces.at(rng.bounded(spaces.size()));
+                        const HS during = hostStates[rng.bounded(4)];
+                        trace.append(QStringLiteral("  while removing: %1 pushed %2").arg(id).arg(static_cast<int>(during)));
+                        QStringList none;
+                        pushed(id, during, &none); // no domain: nothing reaches the host
+                        controller->setHostState(id, during);
+                    }
+                    std::shared_ptr<AttachResult> result;
+                    const QString again = spaces.at(rng.bounded(spaces.size()));
+                    if (reattach) {
+                        result = attach(controller, account, again, again);
+                    }
+                    host->releaseAll();
+                    host->config.deferred = false;
+                    if (reattach) {
+                        if (!result->ok()) {
+                            fail(QStringLiteral("attach during the removal failed: %1").arg(result->error));
+                        }
+                        // the same controller sets the domain up again: the host is asked for the user's switch again
+                        domainSetupStep = true;
+                        up = true;
+                        off = !cfgEnabled;
+                        attached.insert(again);
+                        if (anySignedOut()) {
+                            signOutOpen = true;
+                            expected << D;
+                        } else {
+                            expected << R;
+                        }
+                        if (off) {
+                            expectedEmitted.append({again, BS::DisabledByUser});
+                        }
+                    } else {
+                        domainGone(false);
+                        cfgEnabled = true;
+                    }
+                }
+            } else {
+                trace.append(QStringLiteral("%1: nothing").arg(step));
+            }
+
+            // --- what the host heard
+            QPointer<FakeHost> hostAfter = quit ? host : _host;
+            const bool newHost = !quit && (hostsBefore != _hostsCreated || hostAfter != host);
+            if (newHost) {
+                connected = true;
+            }
+            const QStringList delta = hostAfter ? hostAfter->calls.mid(newHost ? 0 : callsBefore) : QStringList();
+            const QStringList heard = connectionCalls(delta);
+            if (heard != expected) {
+                fail(QStringLiteral("step %1: the host heard [%2], expected [%3]").arg(step).arg(heard.join(QStringLiteral(", ")), expected.join(QStringLiteral(", "))));
+                break;
+            }
+            for (const auto &call : {R, D, A, U}) {
+                if (heard.count(call) > 1) {
+                    fail(QStringLiteral("step %1: %2 more than once").arg(step).arg(call));
+                }
+            }
+            if (heard.contains(D) && signOutOpenBefore && !domainSetupStep) {
+                fail(QStringLiteral("step %1: a second sign-out disconnection with no sign-in between").arg(step));
+            }
+            for (const auto &call : delta) {
+                if (call == R) {
+                    connected = true;
+                } else if (call.startsWith(QLatin1String("disconnectDomain("))) {
+                    connected = false;
+                }
+            }
+            if (quit) {
+                if (up && !delta.contains(QStringLiteral("connectBackend(nullptr)"))) {
+                    fail(QStringLiteral("quit: the backend was not disconnected"));
+                }
+                break;
+            }
+            if (up) {
+                if (delta.contains(R) && !domainSetupStep && (anySignedOut() || off)) {
+                    fail(QStringLiteral("step %1: reconnected while %2").arg(step).arg(anySignedOut() ? QStringLiteral("a Space is signed out") : QStringLiteral("switched off")));
+                }
+                // DEFECT (testSignOutAfterTheDetachedSignedOutSpace): the controller keeps its sign-out disconnection "open" after the server's
+                // return reconnected the domain; the next sign-out then does not disconnect it. Counted, a failure with OCFP_MODEL_STRICT=1.
+                const bool staleSignOut = signOutOpen && connected;
+                const bool staleDisconnectNow = signOutOpen && !connected && !anySignedOut() && !off;
+                if (staleSignOut) {
+                    ++staleSignOuts;
+                }
+                if (anySignedOut() && connected && !(staleSignOut && !strict)) {
+                    fail(QStringLiteral("step %1: the domain is connected while a Space is signed out").arg(step));
+                }
+                if (anySignedOut() && !signOutOpen) {
+                    fail(QStringLiteral("step %1: a Space is signed out and the domain was not disconnected for it").arg(step));
+                }
+                if (!off && !connected && !signOutOpen) {
+                    fail(QStringLiteral("step %1: the domain is disconnected and no sign-out disconnection is open").arg(step));
+                }
+                if (strict && (staleSignOut || staleDisconnectNow)) {
+                    fail(QStringLiteral("step %1: the sign-out disconnection is open and %2").arg(step).arg(staleSignOut ? QStringLiteral("the domain is connected") : QStringLiteral("no Space is signed out")));
+                }
+                // whatever came before: the account is reachable and nobody is signed out, so the domain is back
+                // (DEFECT, second symptom: testSignedOutSpaceDetachedAndAttachedAgain)
+                const bool staleDisconnect = signOutOpen && !connected && !anySignedOut() && !off;
+                if (staleDisconnect) {
+                    ++staleSignOuts;
+                }
+                if (backOnline && !off && !connected && !(staleDisconnect && !strict)) {
+                    fail(QStringLiteral("step %1: every Space is reachable and the domain is still disconnected").arg(step));
+                }
+                if (controller->isUserDisabled() != off) {
+                    fail(QStringLiteral("step %1: isUserDisabled() is %2").arg(step).arg(controller->isUserDisabled()));
+                }
+            }
+
+            // --- the Spaces scan once, and only when owed
+            if (checkScans) {
+                for (auto it = snapshot.cbegin(); it != snapshot.cend(); ++it) {
+                    FakeSpaceService *current = attached.contains(it.key()) ? service(it.key()) : nullptr;
+                    if (current != it->service || static_cast<int>(current->calls.count(QStringLiteral("start"))) != it->starts) {
+                        continue; // detached, replaced, or started in this step (its start scans too)
+                    }
+                    if (current->scans - it->scans != expectedScansEach) {
+                        fail(QStringLiteral("step %1: %2 scanned %3 times, expected %4").arg(step).arg(it.key()).arg(current->scans - it->scans).arg(expectedScansEach));
+                    }
+                }
+            }
+            // --- what the Folder is told
+            if (sorted(emitted) != sorted(expectedEmitted)) {
+                fail(QStringLiteral("step %1: reported [%2], expected [%3]").arg(step).arg(describe(sorted(emitted)), describe(sorted(expectedEmitted))));
+            }
+        }
+        if (staleSignOuts > 0) {
+            qWarning() << context << ": the known defect (stale sign-out disconnection) was in effect for" << staleSignOuts << "steps";
+        }
+        if (!problem.isEmpty()) {
+            const QStringList tail = trace.mid(std::max<qsizetype>(0, trace.size() - (qEnvironmentVariableIntValue("OCFP_MODEL_TRACE") > 0 ? qEnvironmentVariableIntValue("OCFP_MODEL_TRACE") : 14)));
+            const QStringList heardLast = _host ? connectionCalls(_host->calls).mid(std::max<qsizetype>(0, connectionCalls(_host->calls).size() - 8)) : QStringList();
+            QFAIL(qPrintable(context + QStringLiteral(": ") + problem + QStringLiteral("\n  ") + tail.join(QStringLiteral("\n  ")) + QStringLiteral("\n  host: ")
+                + heardLast.join(QStringLiteral(" | "))));
         }
         processDeferredDeletes();
     }

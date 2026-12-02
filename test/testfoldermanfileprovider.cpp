@@ -903,6 +903,244 @@ private Q_SLOTS:
         QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
     }
 
+    /// A classic folder next to a File Provider one: the account's states, a pause and the other folder's backend states leave its
+    /// sync result and signals alone, and it has no backend state of its own.
+    void testClassicFolderIsNotDrivenByTheAccount()
+    {
+        auto accountState = createDummyAccount();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        Folder *classic = folderMan->addFolder(accountState.get(), TestUtils::createDummyFolderDefinition(accountState->account(), dir.path()));
+        QVERIFY(classic);
+        QTRY_VERIFY(classic->isReady());
+        Folder *fileProvider = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(fileProvider);
+        QTRY_VERIFY(fileProvider->isReady());
+
+        const auto status = classic->syncResult().status();
+        const auto errors = classic->syncResult().errorStrings();
+        QSignalSpy classicChanged(classic, &Folder::syncStateChange);
+        QSignalSpy fileProviderChanged(fileProvider, &Folder::syncStateChange);
+        for (const auto result : {ConnectionValidator::Connected, ConnectionValidator::StatusNotFound, ConnectionValidator::CaptivePortal, ConnectionValidator::Connected}) {
+            validated(accountState.get(), result);
+        }
+        QVERIFY(reportBackendState(fileProvider, Vfs::BackendState::DisabledByUser, {}));
+        QCOMPARE(fileProvider->syncResult().status(), SyncResult::Error);
+        QCOMPARE(fileProviderChanged.count(), 1);
+
+        QCOMPARE(classic->syncResult().status(), status);
+        QCOMPARE(classic->syncResult().errorStrings(), errors);
+        QCOMPARE(classic->backendState(), Vfs::BackendState::Idle);
+        QCOMPARE(classicChanged.count(), 0);
+        // the other folder's pause is its own
+        fileProvider->setSyncPaused(true);
+        QCOMPARE(classic->syncResult().status(), status);
+        QVERIFY(!classic->syncPaused());
+    }
+
+    /// Every row of the folder's state: a setup error, pause, unavailability, the vfs not started, then the backend's state, in this order of precedence.
+    void testSyncResultMapping_data()
+    {
+        QTest::addColumn<bool>("paused");
+        QTest::addColumn<bool>("available");
+        QTest::addColumn<int>("backend");
+        QTest::addColumn<QString>("message");
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QStringList>("errors");
+
+        using BS = Vfs::BackendState;
+        const QString unavailable = QStringLiteral("The folder has been disabled or removed from the server");
+        const auto row = [](const char *name, bool paused, bool available, BS backend, const QString &message, SyncResult::Status status, const QStringList &errors) {
+            QTest::newRow(name) << paused << available << static_cast<int>(backend) << message << static_cast<int>(status) << errors;
+        };
+        row("idle", false, true, BS::Idle, {}, SyncResult::Success, {});
+        row("busy", false, true, BS::Busy, {}, SyncResult::Success, {});
+        row("offline with message", false, true, BS::Offline, QStringLiteral("no route"), SyncResult::Offline, {QStringLiteral("no route")});
+        row("offline without message", false, true, BS::Offline, {}, SyncResult::Offline, {QStringLiteral("The server is not reachable")});
+        row("error with message", false, true, BS::Error, QStringLiteral("broken"), SyncResult::Error, {QStringLiteral("broken")});
+        row("error without message", false, true, BS::Error, {}, SyncResult::Error, {QStringLiteral("The folder's files can't be served")});
+        // the plugin's own text is not shown: the folder says where it was switched off
+        row("disabled by user", false, true, BS::DisabledByUser, QStringLiteral("plugin text"), SyncResult::Error, {QStringLiteral("Switched off in System Settings")});
+        for (const auto &[name, backend] : {std::pair{"idle", BS::Idle}, std::pair{"busy", BS::Busy}, std::pair{"offline", BS::Offline}, std::pair{"error", BS::Error},
+                 std::pair{"disabled", BS::DisabledByUser}}) {
+            // (the name is kept alive by the static strings of this table)
+            static QList<QByteArray> names;
+            names.append(QByteArray("paused, ") + name);
+            row(names.last().constData(), true, true, backend, QStringLiteral("x"), SyncResult::Paused, {});
+            names.append(QByteArray("unavailable, ") + name);
+            row(names.last().constData(), false, false, backend, QStringLiteral("x"), SyncResult::Unavailable, {unavailable});
+            names.append(QByteArray("paused and unavailable, ") + name);
+            row(names.last().constData(), true, false, backend, QStringLiteral("x"), SyncResult::Paused, {});
+        }
+    }
+
+    void testSyncResultMapping()
+    {
+        QFETCH(bool, paused);
+        QFETCH(bool, available);
+        QFETCH(int, backend);
+        QFETCH(QString, message);
+        QFETCH(int, status);
+        QFETCH(QStringList, errors);
+
+        auto accountState = createDummyAccount();
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        // in either order, the same: the backend's state comes first or last
+        if (paused) {
+            folder->setSyncPaused(true);
+        }
+        QVERIFY(reportBackendState(folder, static_cast<Vfs::BackendState>(backend), message));
+        if (!available) {
+            folder->setAvailable(false);
+        }
+        QCOMPARE(folder->backendState(), static_cast<Vfs::BackendState>(backend));
+        QCOMPARE(static_cast<int>(folder->syncResult().status()), status);
+        QCOMPARE(folder->syncResult().errorStrings(), errors);
+    }
+
+    /// The vfs not having started outranks what its backend reports; the report is not lost.
+    void testBackendStateBeforeTheVfsStarted()
+    {
+        auto accountState = createDummyAccount();
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QVERIFY(!folder->isReady());
+        QCOMPARE(folder->syncResult().status(), SyncResult::NotYetStarted);
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Error);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Error);
+        QCOMPARE(folder->syncResult().status(), SyncResult::NotYetStarted);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Error);
+    }
+
+    /// syncStateChange() is emitted once per change of what the folder shows (or of backendState()), never for the same state again,
+    /// and not for the host state it pushes.
+    void testSyncStateChangeOnlyOnRealChange()
+    {
+        auto accountState = createDummyAccount();
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QSignalSpy stateChanged(folder, &Folder::syncStateChange);
+        int expected = 0;
+        const auto step = [&](const char *what, int emitted) {
+            expected += emitted;
+            if (stateChanged.count() != expected) {
+                qWarning() << what << ": syncStateChange emitted" << stateChanged.count() << "times in all, expected" << expected;
+            }
+            QCOMPARE(stateChanged.count(), expected);
+        };
+        const auto report = [&](Vfs::BackendState state, const QString &message) { QVERIFY(reportBackendState(folder, state, message)); };
+
+        // the host state follows the account; the folder's state doesn't
+        for (const auto status : {ConnectionValidator::Connected, ConnectionValidator::StatusNotFound, ConnectionValidator::CaptivePortal, ConnectionValidator::Connected}) {
+            validated(accountState.get(), status);
+        }
+        step("account states", 0);
+        report(Vfs::BackendState::Idle, {});
+        step("Idle again", 0);
+        report(Vfs::BackendState::Offline, QStringLiteral("a"));
+        step("Offline", 1);
+        report(Vfs::BackendState::Offline, QStringLiteral("a"));
+        step("Offline, same message", 0);
+        report(Vfs::BackendState::Offline, QStringLiteral("b"));
+        step("Offline, other message", 1);
+        report(Vfs::BackendState::Error, QStringLiteral("b"));
+        step("Error", 1);
+        report(Vfs::BackendState::DisabledByUser, QStringLiteral("b"));
+        step("DisabledByUser", 1);
+        // the message of DisabledByUser is not shown: a new one changes nothing
+        report(Vfs::BackendState::DisabledByUser, QStringLiteral("c"));
+        step("DisabledByUser, other message", 0);
+
+        // pause: one change each way, none for pausing a paused folder
+        folder->setSyncPaused(true);
+        step("paused", 1);
+        folder->setSyncPaused(true);
+        step("paused again", 0);
+        // underneath: the backend state changes without the shown state changing, announced once; the same again is not
+        report(Vfs::BackendState::Busy, {});
+        step("Busy while paused", 1);
+        report(Vfs::BackendState::Busy, {});
+        step("Busy again while paused", 0);
+        // (a message alone, while paused, changes nothing shown)
+        report(Vfs::BackendState::Error, QStringLiteral("x"));
+        step("Error while paused", 1);
+        report(Vfs::BackendState::Error, QStringLiteral("y"));
+        step("Error, other message, while paused", 0);
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        step("account state while paused", 0);
+        folder->setSyncPaused(false);
+        step("resumed", 1);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Error);
+    }
+
+    /// Pause-when-metered takes the account to Connecting like a captive portal does: Offline for the host, and Online again when the
+    /// metered connection ends.
+    void testHostStateOnAMeteredConnection()
+    {
+        ConfigFile().setPauseSyncWhenMetered(true);
+        auto restore = qScopeGuard([] { ConfigFile().setPauseSyncWhenMetered(false); });
+        auto accountState = createDummyAccount();
+        connectAccount(accountState.get());
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+
+        Q_EMIT NetworkInformation::instance()->isMeteredChanged(true);
+        QCOMPARE(accountState->state(), AccountState::Connecting);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+        Q_EMIT NetworkInformation::instance()->isMeteredChanged(false);
+        QCOMPARE(accountState->state(), AccountState::Connected);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+    }
+
+    /// A launch: the account is Connecting while the folder starts, then Connected. The Space is started once, when the account is
+    /// connected, and not again when the account comes and goes afterwards. Seen from the server: one PROPFIND of the Space's root.
+    void testLaunchStartsTheSpaceOnce()
+    {
+        auto accountState = createDummyAccount();
+        auto *am = dynamic_cast<FakeAM *>(accountState->account()->accessManager());
+        QVERIFY(am);
+        int rootRequests = 0;
+        am->setOverride([&rootRequests](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PROPFIND") && request.rawHeader("Depth") == QByteArrayLiteral("0")) {
+                ++rootRequests;
+            }
+            return nullptr;
+        });
+
+        QCOMPARE(accountState->state(), AccountState::Connecting);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        // not for an account that can't be reached
+        QTest::qWait(100);
+        QCOMPARE(rootRequests, 0);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+
+        connectAccount(accountState.get());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+        QTRY_COMPARE(rootRequests, 1);
+        QTest::qWait(100);
+        QCOMPARE(rootRequests, 1);
+
+        // the connection comes and goes: the Space is started
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        connectAccount(accountState.get());
+        validated(accountState.get(), ConnectionValidator::CaptivePortal);
+        connectAccount(accountState.get());
+        QTest::qWait(100);
+        QCOMPARE(rootRequests, 1);
+    }
+
     void testSetupErrorIsKept()
     {
         auto accountState = createDummyAccount();
