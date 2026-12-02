@@ -8,6 +8,7 @@
 #include "csync_exclude.h"
 
 #include <QFile>
+#include <QRegularExpression>
 #include <QtTest>
 
 using namespace OCC;
@@ -355,6 +356,222 @@ private Q_SLOTS:
         // no clashes, nothing withheld
         QCOMPARE(withheldNames({QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c")}), QStringList());
         QCOMPARE(withheldNames({}), QStringList());
+    }
+
+    // plan §4.7 row 1: the copy's name must be recognisable, stable, unique per (name, mtime) and
+    // must give the original name back when its marker is cut out
+    void testConflictFileNameInvariants_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::newRow("extension") << QStringLiteral("a.txt");
+        QTest::newRow("multi-dot") << QStringLiteral("archive.tar.gz");
+        QTest::newRow("many dots") << QStringLiteral("a.b.c.d.e");
+        QTest::newRow("no extension") << QStringLiteral("Makefile");
+        QTest::newRow("dotfile") << QStringLiteral(".profile");
+        QTest::newRow("dotfile with extension") << QStringLiteral(".config.json");
+        QTest::newRow("trailing dot") << QStringLiteral("a.");
+        QTest::newRow("double dot") << QStringLiteral("a..b");
+        QTest::newRow("only dots") << QStringLiteral("..");
+        QTest::newRow("spaces") << QStringLiteral("my file (1).txt");
+        QTest::newRow("Unicode NFC") << QStringLiteral("Caf\u00e9 \U0001F370.txt");
+        QTest::newRow("Unicode NFD") << QStringLiteral("Cafe\u0301.txt");
+        QTest::newRow("CJK") << QStringLiteral("日本語.docx");
+        QTest::newRow("path") << QStringLiteral("d/e.f/g.txt");
+        QTest::newRow("path, dotted dir, no extension") << QStringLiteral("d.e/g");
+        QTest::newRow("path, dotfile") << QStringLiteral("d/.hidden");
+        QTest::newRow("path, dotfile with extension") << QStringLiteral("d/.hidden.txt");
+        QTest::newRow("a conflict copy itself") << QStringLiteral("a (conflicted copy 2023-11-14 221320).txt");
+    }
+
+    void testConflictFileNameInvariants()
+    {
+        QFETCH(QString, name);
+        const QRegularExpression marker(QStringLiteral(R"( \(conflicted copy \d{4}-\d{2}-\d{2} \d{6}\))"));
+        // mtimes a second, a minute and an hour apart, away from a DST change
+        const QList<qint64> mtimes = {1700000000, 1700000001, 1700000060, 1700003600};
+        QStringList results;
+        for (const qint64 mtime : mtimes) {
+            const QString result = conflictFileName(name, mtime);
+            QCOMPARE(conflictFileName(name, mtime), result); // stable
+            QVERIFY(Utility::isConflictFile(result));
+
+            // exactly one more marker than the name had, and cutting it out restores the name
+            QCOMPARE(result.count(marker), name.count(marker) + 1);
+            // the new marker is the last one: before the extension
+            QRegularExpressionMatch match;
+            for (auto it = marker.globalMatch(result); it.hasNext();) {
+                match = it.next();
+            }
+            QVERIFY(match.hasMatch());
+            QString restored = result;
+            restored.remove(match.capturedStart(), match.capturedLength());
+            QCOMPARE(restored, name);
+
+            // the directory is untouched, no separator comes from the marker
+            const int slash = name.lastIndexOf(QLatin1Char('/')) + 1;
+            QCOMPARE(result.left(slash), name.left(slash));
+            QVERIFY(!result.mid(slash).contains(QLatin1Char('/')));
+            QVERIFY(result != name);
+            QVERIFY(!results.contains(result));
+            results.append(result);
+        }
+    }
+
+    // two different names never get the same copy name, a copy of a copy differs from the copy
+    void testConflictFileNameUniqueness()
+    {
+        const QStringList names = {QStringLiteral("a.txt"), QStringLiteral("a"), QStringLiteral("a."), QStringLiteral("a .txt"), QStringLiteral("a.txt "),
+            QStringLiteral(".a"), QStringLiteral("A.txt"), QStringLiteral("d/a.txt"), QStringLiteral("d.a.txt"), QStringLiteral("a.b.txt"),
+            QStringLiteral("Caf\u00e9.txt"), QStringLiteral("Cafe\u0301.txt")};
+        QSet<QString> seen;
+        for (const auto &name : names) {
+            const QString copy = conflictFileName(name, 1700000000);
+            QVERIFY2(!seen.contains(copy), qPrintable(copy));
+            seen.insert(copy);
+            // the copy of the copy
+            const QString twice = conflictFileName(copy, 1700000500);
+            QVERIFY(twice != copy);
+            QVERIFY(!seen.contains(twice));
+            seen.insert(twice);
+            QVERIFY(Utility::isConflictFile(twice));
+        }
+    }
+
+    // The marker adds 36 bytes and nothing shortens the name, as in the classic client
+    // (OwncloudPropagator::createConflict). The server and APFS take 255 bytes: a copy of a name of
+    // more than 219 bytes can't be created. Pinned as is, see the report.
+    void testConflictFileNameLength()
+    {
+        const int markerBytes = conflictFileName(QStringLiteral("a"), 1700000000).toUtf8().size() - 1;
+        QCOMPARE(markerBytes, 36);
+
+        const QString atLimit = QString(215, QLatin1Char('n')) + QStringLiteral(".txt"); // 219 bytes
+        QCOMPARE(atLimit.toUtf8().size(), 219);
+        QCOMPARE(conflictFileName(atLimit, 1700000000).toUtf8().size(), 255);
+
+        const QString tooLong = QString(216, QLatin1Char('n')) + QStringLiteral(".txt"); // 220 bytes: a valid file name
+        QCOMPARE(conflictFileName(tooLong, 1700000000).toUtf8().size(), 256);
+        const QString maxName = QString(251, QLatin1Char('n')) + QStringLiteral(".txt"); // 255 bytes
+        const QString copy = conflictFileName(maxName, 1700000000);
+        QCOMPARE(copy.toUtf8().size(), 255 + markerBytes);
+        // still the same name once the marker is gone, nothing was cut or hashed
+        QVERIFY(copy.endsWith(QLatin1String(").txt")));
+        QVERIFY(copy.startsWith(QString(251, QLatin1Char('n'))));
+        // and the client would keep such a copy local
+        const auto excludes = createDefaultExcludes();
+        QVERIFY(isExcludedName(*excludes, maxName, false));
+    }
+
+    // Drift guard: isExcludedName() must agree with the classic client's ExcludedFiles
+    // (isExcludedRemote(): the full-path matcher discovery uses), except for the documented cases.
+    // The documented differences: .DS_Store and Office lock files are always local, and a
+    // conflict copy is only judged by the patterns that match once its marker is defused.
+    void testExcludedNamesAgreeWithTheClassicClient_data()
+    {
+        QTest::addColumn<QString>("name");
+        const char *const literals[] = {
+            // plain
+            "a.txt", "Makefile", "a b.txt", "Café 🍰.txt", "日本語.docx", "a:b", "a<b>", "a?b", "a|b", "a\"b", "a\\b", "trailing ", "trailing.", " leading",
+            // patterns of the system list and their near misses
+            "x~", "~", "~x", "a~b", "~$", "~$a.docx", "~a$", "~x.tmp", "x.tmp", "~x.tmpx", "x.~y", ".~", ".~x", ".~lock.a#", "~lock", "._a", "_.a", "._",
+            ".a.swp", ".a.swo", ".a.b.swp", "a.swp", ".swp", ".a.b.swo", "Icon\r", "Icon\rx", "Icon", "icon\r", ".DS_Store", ".ds_store", ".Ds_Store", ".DS_Store.bak",
+            "DS_Store", "Thumbs.db", "thumbs.db", "Thumbs.db.x", ".TemporaryItems", ".temporaryitems", ".Trashes", ".Trash-1000", ".Trash", ".fseventd", ".apdisk",
+            ".DocumentRevisions-V100", ".directory", "a.part", ".part", "a.filepart", "a.crdownload", "a.kate-swp", "a.gnucash.tmp-1", "a.gnucash.tmp", ".synkron.a",
+            ".sync.ffs_db", ".symform", ".symform-store", ".fuse_hidden0001", "a.unison", ".nfs0001", ".space", "space", "a.psec", "My Saved Places.", "My Saved Places",
+            // the client's own files
+            ".sync_abc123.db", ".sync_abc123.db-wal", "._sync_abc.db", ".owncloudsync.log", ".owncloudsync.log.1", ".csync_journal.db", "foo.db.ctmp",
+            // hidden files in general sync
+            ".gitignore", ".git", ".env", ".htaccess", ".hidden.txt",
+            // conflict copies and their editor leftovers
+            "a (conflicted copy 2026-12-01 101500).txt", "a (conflicted copy 2026-12-01 101500)", "a (conflicted copy 2026-12-01 101500).txt~",
+            "a (conflicted copy 2026-12-01 101500).part", ".a (conflicted copy 2026-12-01 101500).txt.swp", "._a (conflicted copy 2026-12-01 101500).txt",
+            "a_conflict-20261201-101500.txt", "a_conflict-20261201-101500.txt~", "a_conflict-20261201-101500.part", "~$a (conflicted copy 2026-12-01 101500).docx",
+        };
+        QStringList names;
+        for (const char *name : literals) {
+            names.append(QString::fromUtf8(name));
+        }
+        // lengths: 254, 255 and 256 characters, and Unicode names of 254, 255 and 256 bytes
+        names << QString(254, QLatin1Char('n')) << QString(255, QLatin1Char('n')) << QString(256, QLatin1Char('n')) << QString(127, QChar(0xe9))
+              << QString(126, QChar(0xe9)) + QStringLiteral("abc") << QString(128, QChar(0xe9));
+        for (const auto &name : names) {
+            QTest::addRow("%d chars: %s", int(name.size()), qPrintable(QString(name.left(40)).replace(QLatin1Char('\r'), QLatin1String("\\r")))) << name;
+        }
+    }
+
+    void testExcludedNamesAgreeWithTheClassicClient()
+    {
+        QFETCH(QString, name);
+        const auto excludes = createDefaultExcludes();
+        for (const bool isDir : {false, true}) {
+            const ItemType type = isDir ? ItemTypeDirectory : ItemTypeFile;
+            const auto classic = [&](const QString &n) { return excludes->isExcludedRemote(QString(QLatin1Char(0x2f) + n), QStringLiteral("/"), false, type); };
+            const bool fixed = name.compare(QLatin1String(".DS_Store"), Qt::CaseInsensitive) == 0 || name.startsWith(QLatin1String("~$"))
+                || name.startsWith(QLatin1String(".~lock."));
+            bool expected = classic(name) || fixed;
+            if (Utility::isConflictFile(name)) {
+                // the classic client excludes every conflict copy; here only what the patterns say about the name without the marker
+                QString defused = name;
+                defused.replace(QLatin1String("(conflicted copy"), QLatin1String("(conflicted-copy"));
+                defused.replace(QLatin1String("_conflict-"), QLatin1String("_conflict_"));
+                QVERIFY2(classic(name), "the classic client no longer excludes conflict copies: revisit isExcludedName()");
+                expected = classic(defused) || fixed;
+            }
+            QVERIFY2(isExcludedName(*excludes, name, isDir) == expected,
+                qPrintable(QStringLiteral("%1 (%2): isExcludedName=%3, classic=%4")
+                               .arg(name, isDir ? QStringLiteral("dir") : QStringLiteral("file"))
+                               .arg(isExcludedName(*excludes, name, isDir))
+                               .arg(classic(name))));
+        }
+    }
+
+    // Every pattern of sync-exclude.lst, turned into a name it matches, is local: a new line in the
+    // list is picked up, and a pattern the policy could not honour is found here.
+    void testEverySystemPatternKeepsItsNamesLocal()
+    {
+        QFile list(ConfigFile::excludeFileFromSystem());
+        QVERIFY2(list.open(QIODevice::ReadOnly), qPrintable(list.fileName()));
+        const auto excludes = createDefaultExcludes();
+        int patterns = 0;
+        for (QByteArray line : list.readAll().split('\n')) {
+            line = line.trimmed();
+            if (line.isEmpty() || line.startsWith('#')) {
+                continue;
+            }
+            const bool dirOnly = line.endsWith('/');
+            if (line.startsWith(']')) {
+                line.remove(0, 1);
+            }
+            if (dirOnly) {
+                line.chop(1);
+            }
+            QString name = QString::fromUtf8(line);
+            name.replace(QLatin1String("\\r"), QLatin1String("\r"));
+            name.replace(QLatin1Char('*'), QLatin1String("x")).replace(QLatin1Char('?'), QLatin1String("y"));
+            QVERIFY2(!name.contains(QLatin1Char('[')), qPrintable(name));
+            ++patterns;
+            QVERIFY2(isExcludedName(*excludes, name, true), qPrintable(QStringLiteral("dir %1 (from %2)").arg(name, QString::fromUtf8(line))));
+            if (!dirOnly) {
+                QVERIFY2(isExcludedName(*excludes, name, false), qPrintable(QStringLiteral("file %1 (from %2)").arg(name, QString::fromUtf8(line))));
+            }
+        }
+        // the list shipped with the client has dozens of lines: reading nothing proves nothing
+        QVERIFY2(patterns > 20, qPrintable(QString::number(patterns)));
+    }
+
+    // ExcludedFiles counts a name's length in UTF-16 units (csync_exclude.cpp), the server and
+    // ext4-like file systems in bytes: a name of 128 two-byte characters is 256 bytes and is not
+    // kept local. Pinned as is, see the report.
+    void testNameLengthIsCountedInCharactersNotBytes()
+    {
+        const auto excludes = createDefaultExcludes();
+        const QString accents(127, QChar(0xe9)); // 254 bytes
+        const QString tooManyBytes(128, QChar(0xe9)); // 256 bytes, 128 characters
+        QCOMPARE(tooManyBytes.toUtf8().size(), 256);
+        QVERIFY(!isExcludedName(*excludes, accents, false));
+        QVERIFY(!isExcludedName(*excludes, tooManyBytes, false));
+        // 255 characters is the limit
+        QVERIFY(isExcludedName(*excludes, QString(255, QChar(0xe9)), false));
     }
 };
 

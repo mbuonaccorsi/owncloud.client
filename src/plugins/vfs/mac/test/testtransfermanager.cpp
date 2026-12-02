@@ -2505,6 +2505,310 @@ private Q_SLOTS:
         QVERIFY(puts.first().body == content);
         QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
     }
+
+    // W3-E review: a parked PUT that the credential refresh releases is resent from the same
+    // descriptor. If the file grew in between, the body is longer than what was hashed.
+    // Invariant that must hold on the wire: the OC-Checksum header describes the bytes sent, or
+    // the transfer fails. Today the stale header is sent with the longer body, and only the
+    // server's own check (400) would catch it: see the QEXPECT_FAIL.
+    void testFileAppendedWhileParkedIsNotSentWithStaleChecksum()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        JobQueueGuard guard(account->jobQueue());
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            if (puts.size() == 1) {
+                guard.block();
+                if (body) {
+                    body->readAll();
+                }
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            // a server that accepts anything: what the client reports is what we see
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e\""}});
+        });
+
+        const QByteArray content = pseudoRandom(50000);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(puts.size(), 1);
+        // first attempt: header and body agree
+        QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
+        QCOMPARE(puts.first().body, content);
+
+        // the writer appends while the request is parked
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+        QVERIFY(file.write("appended") == 8);
+        file.close();
+
+        guard.unblock();
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(puts.size(), 2);
+
+        const QByteArray header = puts.last().request.rawHeader("OC-Checksum");
+        const bool headerMatchesBody = header == "SHA1:" + checksumOf(puts.last().body, CheckSums::Algorithm::SHA1);
+        const bool uploadFailed = bool(outcome.error);
+        // what is sent is whatever the file holds at the resend; pinned so that a change is noticed
+        QCOMPARE(puts.last().body, content + "appended");
+        QEXPECT_FAIL("", "DEFECT: the resend after a credential refresh sends the grown file with the checksum of the old content", Continue);
+        QVERIFY2(headerMatchesBody || uploadFailed, "a mismatching checksum was sent and the upload was reported as successful");
+    }
+
+    // Randomised interleavings of uploads and downloads with cancel(), abortAll(), a blocked
+    // JobQueue with failed credential refreshes and the watchdog, under every cap from 1 to 4.
+    // Invariants: every completion runs exactly once with its descriptor closed; the number of live
+    // requests never exceeds the cap; when nothing is parked, exactly the first (cap) live transfers
+    // in submission order run (FIFO); everything ends.
+    void testRandomInterleavings_data()
+    {
+        QTest::addColumn<uint>("seed");
+        QTest::addColumn<int>("cap");
+        QTest::addColumn<bool>("withWatchdog");
+        for (uint seed = 1; seed <= 8; ++seed) {
+            QTest::addRow("seed %u cap %u", seed, (seed - 1) % 4 + 1) << seed << int((seed - 1) % 4 + 1) << (seed % 3 == 0);
+        }
+        QTest::newRow("seed 101 cap 1") << 101u << 1 << false;
+        QTest::newRow("seed 202 cap 2") << 202u << 2 << false;
+        QTest::newRow("seed 303 cap 3") << 303u << 3 << false;
+        QTest::newRow("seed 404 cap 4") << 404u << 4 << false;
+    }
+
+    void testRandomInterleavings()
+    {
+        QFETCH(uint, seed);
+        QFETCH(int, cap);
+        QFETCH(bool, withWatchdog);
+
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        auto credentials = account->credentials();
+        JobQueueGuard guard(account->jobQueue());
+        bool blocked = false;
+
+        constexpr int count = 28;
+        // linear congruential, so that the sequence doesn't depend on the standard library
+        quint32 state = seed * 2654435761u + 12345u;
+        const auto random = [&state](int bound) {
+            state = state * 1664525u + 1013904223u;
+            return static_cast<int>((state >> 8) % static_cast<quint32>(bound));
+        };
+
+        struct Entry
+        {
+            bool upload = false;
+            int fd = -1;
+            int calls = 0;
+            bool fdClosed = true;
+            ErrorCode code = ErrorCode::None;
+        };
+        std::array<Entry, count> entries;
+        QList<QPointer<GatedReply>> replies; // parallel to replyOwner
+        QList<int> replyOwner;
+        int overCap = 0;
+        const auto idOf = [](const QUrl &url) { return url.path().section(QLatin1Char('x'), -1).toInt(); };
+        const auto liveReplies = [&] {
+            int n = 0;
+            for (const auto &reply : replies) {
+                if (reply && !reply->isFinished()) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        {
+            // a first upload and download open the process's lazily created descriptors: measure the leak after them
+            TransferManager warmUp;
+            UploadOutcome up;
+            Outcome down;
+            const int upFd = newSource("warm").first;
+            warmUp.upload(account, account->davUrl(), QStringLiteral("warm"), upFd, 1, std::nullopt, QStringLiteral("up"), uploadRecorder(up, upFd));
+            QTRY_COMPARE_WITH_TIMEOUT(up.calls, 1, 10000);
+            const int downFd = newDestination().first;
+            warmUp.download(account, account->davUrl(), QStringLiteral("warm"), downFd, {}, QStringLiteral("down"), recorder(down, downFd));
+            QTRY_COMPARE_WITH_TIMEOUT(down.calls, 1, 10000);
+            QVERIFY2(!up.error && !down.error, "the warm-up transfers failed");
+        }
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new GatedReply(op, request, fakeAm(account));
+            replies.append(reply);
+            replyOwner.append(idOf(request.url()));
+            if (liveReplies() > cap) {
+                ++overCap;
+            }
+            return reply;
+        });
+
+        const int openBefore = openDescriptors();
+        TransferManager manager;
+        manager.setMaxConcurrent(cap);
+        int submitted = 0;
+        QList<int> completionOrder;
+
+        const auto submit = [&] {
+            const int i = submitted++;
+            auto &entry = entries[i];
+            entry.upload = random(2) == 0;
+            const QString id = QStringLiteral("t%1").arg(i);
+            const QString rel = QStringLiteral("x%1").arg(i);
+            if (entry.upload) {
+                entry.fd = newSource("content " + QByteArray::number(i)).first;
+            } else {
+                entry.fd = newDestination().first;
+            }
+            entry.fdClosed = false;
+            const int fd = entry.fd;
+            const auto done = [&entries, &completionOrder, i, fd](ErrorCode code) {
+                auto &e = entries[i];
+                ++e.calls;
+                e.code = code;
+                e.fdClosed = isClosed(fd);
+                completionOrder.append(i);
+            };
+            if (entry.upload) {
+                manager.upload(account, account->davUrl(), rel, fd, 1, std::nullopt, id,
+                    [done](const Error &error, const QString &, const QString &, int) { done(error.code); });
+            } else {
+                manager.download(account, account->davUrl(), rel, fd, {}, id,
+                    [done](const Error &error, const QString &, qint64, qint64, const QByteArray &) { done(error.code); });
+            }
+        };
+
+        const auto live = [&] {
+            QList<int> result;
+            for (int i = 0; i < submitted; ++i) {
+                if (entries[i].calls == 0) {
+                    result.append(i);
+                }
+            }
+            return result;
+        };
+        // FIFO and cap: once nothing is parked, the first `cap` live transfers run and the rest wait
+        const auto checkStructure = [&](bool strict) {
+            const int liveCount = live().size();
+            QVERIFY2(manager.runningCount() <= cap, "more transfers running than the cap");
+            QCOMPARE(manager.runningCount() + manager.queuedCount(), liveCount);
+            QVERIFY2(overCap == 0, "more live requests than the cap");
+            if (!strict) {
+                return;
+            }
+            const QList<int> expected = live().mid(0, cap);
+            const auto seen = [&] {
+                QList<int> result;
+                for (int r = 0; r < replies.size(); ++r) {
+                    if (replies[r] && !replies[r]->isFinished() && entries[replyOwner[r]].calls == 0) {
+                        result.append(replyOwner[r]);
+                    }
+                }
+                std::sort(result.begin(), result.end());
+                return result;
+            };
+            QTRY_VERIFY2_WITH_TIMEOUT(manager.runningCount() == expected.size() && seen() == expected,
+                qPrintable(QStringLiteral("running %1 (want %2), requests %3, want %4")
+                               .arg(manager.runningCount()).arg(expected.size()).arg(QDebug::toString(seen()), QDebug::toString(expected))),
+                5000);
+        };
+
+        for (int step = 0; step < 160; ++step) {
+            if (withWatchdog && step == 70) {
+                // transfers started from now on end by themselves when left idle
+                manager.setTimeout(1s);
+            }
+            const int roll = random(20);
+            if (roll < 6) {
+                if (submitted < count) {
+                    submit();
+                }
+            } else if (roll < 11) {
+                // finish a live request
+                QList<GatedReply *> open;
+                for (const auto &reply : replies) {
+                    if (reply && !reply->isFinished()) {
+                        open.append(reply);
+                    }
+                }
+                if (!open.isEmpty()) {
+                    open.at(random(open.size()))->release();
+                }
+            } else if (roll < 14) {
+                // cancel any id: queued, running, finished, or one that never existed
+                manager.cancel(QStringLiteral("t%1").arg(random(count + 2)));
+            } else if (roll == 14) {
+                if (random(4) == 0) {
+                    manager.abortAll({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}});
+                }
+            } else if (roll == 15) {
+                if (!blocked) {
+                    blocked = guard.block();
+                }
+            } else if (roll == 16) {
+                if (blocked) {
+                    guard.unblock();
+                    blocked = false;
+                }
+            } else if (roll == 17) {
+                // a failed refresh attempt: Account clears the JobQueue, parked transfers end
+                if (random(2) == 0) {
+                    static_cast<FakeCredentials *>(credentials)->setReady(false);
+                }
+                Q_EMIT credentials->authenticationFailed();
+                static_cast<FakeCredentials *>(credentials)->setReady(true);
+            }
+            QTest::qWait(1);
+            // parked jobs hold slots but have no reply: only the counts are checked then
+            const bool parked = blocked || account->jobQueue()->size() > 0;
+            checkStructure(!parked);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        }
+
+        // drain: unblock, let idle watchdogs fire (those transfers that have one), then finish the rest
+        if (blocked) {
+            guard.unblock();
+        }
+        while (submitted < count) {
+            submit();
+        }
+        if (withWatchdog) {
+            QTest::qWait(2500);
+        }
+        for (int round = 0; round < 400 && (manager.runningCount() || manager.queuedCount()); ++round) {
+            for (const auto &reply : replies) {
+                if (reply && !reply->isFinished()) {
+                    reply->release();
+                }
+            }
+            QTest::qWait(5);
+            QVERIFY(liveReplies() <= cap);
+        }
+        QCOMPARE(manager.runningCount() + manager.queuedCount(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(account->jobQueue()->size(), size_t(0), 5000);
+
+        int succeeded = 0;
+        int cancelled = 0;
+        for (int i = 0; i < count; ++i) {
+            QVERIFY2(entries[i].calls == 1, qPrintable(QStringLiteral("transfer %1 completed %2 times").arg(i).arg(entries[i].calls)));
+            QVERIFY2(entries[i].fdClosed, qPrintable(QStringLiteral("transfer %1: descriptor still open at completion").arg(i)));
+            succeeded += entries[i].code == ErrorCode::None;
+            cancelled += entries[i].code == ErrorCode::Cancelled;
+        }
+        QCOMPARE(completionOrder.size(), count);
+        QCOMPARE(overCap, 0);
+        // a descriptor leak would show here (the thread pool's duplicates are closed by their threads)
+        QTRY_COMPARE_WITH_TIMEOUT(openDescriptors(), openBefore, 5000);
+        // the run did exercise both outcomes
+        QVERIFY2(succeeded > 0, "no transfer succeeded: the run proves little");
+        QVERIFY2(succeeded + cancelled < count || cancelled > 0, "no transfer was cancelled or failed");
+    }
 };
 
 QTEST_GUILESS_MAIN(TestTransferManager)
