@@ -108,7 +108,7 @@ The plan's architecture stands: thin Swift extension → NSXPC → `mac` VFS plu
 
 ### `Shared/OCFileProviderProtocol.h`
 `@protocol OCFPBackendProtocol` (app exports):
-- `helloWithProtocolVersion:(NSInteger) domainIdentifier:(NSString*) reply:^(BOOL ok, NSString *appVersion, NSError*)`
+- `helloWithProtocolVersion:(NSInteger) domainIdentifier:(NSString*) reply:^(BOOL ok, NSInteger appProtocolVersion, NSString *appVersion, NSError*)` (appProtocolVersion added by the W3-C rulings)
 - `itemForIdentifier: reply:^(NSDictionary *item, NSError*)`
 - `enumerateItemsInContainer: page:(NSData* _Nullable) reply:^(NSArray<NSDictionary*> *items, NSData *nextPage, NSError*)`
 - `currentSyncAnchorForContainer: reply:^(NSData *anchor, NSError*)`
@@ -425,3 +425,15 @@ Owns `test/fileprovider/**`. `owncloud-fpprobe --fake-server`: real DomainContro
 8. Finder tags/xattrs survive? retry loop from unstored fields?
 9. Read-only caps: write attempts (touch, rm) refused cleanly, nothing left pending.
 10. Clashing names: second withheld without errors.
+
+### W3-C review rulings (write path) — binding
+- Packages (contentType conforms to com.apple.package), symlinks (by URL or template type), FIFOs/other non-regular content, and any create/modify carrying `.contents` with a directory URL fail locally with `excludedFromSync`. Server directories are always `.folder`. Package upload added to "Deliberately not doing".
+- `OCFPErrorMissingIdentifierKey` (NSString) in the error userInfo names the missing item; extension fallback when absent: create → parent, modify with parentItemIdentifier changed → new parent, else the item. App side sets it (W3-A: `Error::missingId` in fptypes.h, adapter serialises it, DomainController/SpaceBackend set it — parent id for an unknown/tombstoned parent, else item id).
+- deleteItem: NoSuchItem → success (extension only; DomainController keeps replying NoSuchItem).
+- createItem nil item + nil error = "not matched", accepted only for mayAlreadyExist + non-directory template + no URL at all; otherwise cannotSynchronize. App (W4-A) replies with an Item with empty id for "not matched"; the adapter (W3-A) sends a nil item for an empty id.
+- Hello reply carries `appProtocolVersion`. Extension on ok=false: app newer → exit(0); app older → stay up, drop the connection, fail requests fast (serverUnreachable), bell ≤ 1 per 60 s, cleared by an accepted hello; equal → drop, serverUnreachable. App side (W3-A): DomainController requests extension termination ONLY when the extension's version is older than the app's.
+- isRestricted = true (L1 confirms the dial). VersionConflict → localVersionConflictingWithServer only for modify with failOnConflict (macOS 26+), else cannotSynchronize.
+
+### Orchestrator decisions (Wave 3)
+- conflictpolicy: two directories with the same name adopt the server item (merge) with or without mayAlreadyExist; files keep §4.7; a type mismatch stays a collision.
+- Test hygiene: `OWNCLOUD_DISABLE_FAVLINKS` (set by testutilsloader) makes Utility::setupFavLink a no-op so unit tests never touch the user's Finder sidebar.
