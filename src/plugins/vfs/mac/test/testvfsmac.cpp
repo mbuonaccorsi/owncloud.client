@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ownCloud GmbH
 
 #include "backendservice.h"
+#include "domaincontroller.h"
 #include "fileproviderhost.h"
 #include "fptypes.h"
 #include "itemstore.h"
@@ -70,16 +71,106 @@ public:
     void requestExtensionTermination(const QString &) override { }
 };
 
-VfsSetupParams setupParams(Account *account, const QString &displayName)
+VfsSetupParams setupParams(Account *account, const QString &displayName, const QString &spaceId = QStringLiteral("space-id"))
 {
     VfsSetupParams params(account, QUrl(QStringLiteral("http://localhost/dav/spaces/space")), nullptr);
     params.filesystemPath = QStringLiteral("/stub/path/");
     params.remotePath = QStringLiteral("/");
     params.folderId = QByteArrayLiteral("folder-id");
-    params.spaceId = QStringLiteral("space-id");
+    params.spaceId = spaceId;
     params.folderDisplayName = displayName;
     return params;
 }
+
+/// A host recording its calls, whose completions run at once or, when deferred, on release().
+class RecordingHost : public FileProviderHost
+{
+public:
+    using FileProviderHost::FileProviderHost;
+
+    void addDomain(const QString &, std::function<void(const QString &)> completion) override
+    {
+        calls.append(QStringLiteral("addDomain"));
+        run([this, completion] { completion(addDomainError); });
+    }
+    void removeDomain(RemovalMode, std::function<void(const QString &, const QString &)> completion) override
+    {
+        calls.append(QStringLiteral("removeDomain"));
+        run([completion] { completion({}, {}); });
+    }
+    void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override
+    {
+        calls.append(QStringLiteral("domainRootPath"));
+        run([completion] { completion({}, QStringLiteral("/domain/root/")); });
+    }
+    void connectBackend(BackendService *backend) override
+    {
+        calls.append(backend ? QStringLiteral("connectBackend") : QStringLiteral("connectBackend(nullptr)"));
+        if (backend) {
+            Q_EMIT backendConnected();
+        }
+    }
+    void signalEnumerator(const QString &) override { }
+    void evictItem(const QString &, std::function<void(const Error &)> completion) override { completion({}); }
+    void requestDownload(const QString &) override { }
+    void disconnectDomain(const QString &, bool) override { calls.append(QStringLiteral("disconnectDomain")); }
+    void reconnectDomain() override { calls.append(QStringLiteral("reconnectDomain")); }
+    void signalErrorResolved(ErrorCode) override { calls.append(QStringLiteral("signalErrorResolved")); }
+    void reportTransferProgress(const QString &, qint64, qint64) override { }
+    void requestExtensionTermination(const QString &) override { }
+
+    void release()
+    {
+        while (!pending.isEmpty()) {
+            pending.takeFirst()();
+        }
+    }
+
+    bool deferred = false;
+    QString addDomainError;
+    QStringList calls;
+    QList<std::function<void()>> pending;
+
+private:
+    void run(std::function<void()> completion)
+    {
+        if (deferred) {
+            pending.append(std::move(completion));
+        } else {
+            completion();
+        }
+    }
+};
+
+/// The Space of a SpaceRow, recording what reaches it.
+class RecordingSpaceService : public FakeSpaceService
+{
+public:
+    RecordingSpaceService(const SpaceRow &row, QObject *parent)
+        : FakeSpaceService(parent)
+        , row(row)
+    {
+    }
+
+    void start(std::function<void(const Error &, const Item &)> completion) override
+    {
+        calls.append(QStringLiteral("start"));
+        Item root;
+        root.id = QStringLiteral("root-") + row.spaceId;
+        root.parentId = rootContainerId();
+        root.name = row.folderName;
+        root.isDir = true;
+        completion({}, root);
+    }
+    void stop() override { calls.append(QStringLiteral("stop")); }
+    void requestScan() override { calls.append(QStringLiteral("requestScan")); }
+    void setHostState(Vfs::HostState state) override { hostStates.append(state); }
+    QString spaceId() const override { return row.spaceId; }
+
+    SpaceRow row;
+    QStringList calls;
+    QList<Vfs::HostState> hostStates;
+};
 
 }
 
@@ -88,7 +179,13 @@ class TestVfsMac : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void cleanup() { qunsetenv(testRootEnv); }
+    void cleanup()
+    {
+        qunsetenv(testRootEnv);
+        DomainController::setHostFactory({});
+        DomainController::setSpaceServiceFactory({});
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
 
     void testModeString()
     {
@@ -148,9 +245,12 @@ private Q_SLOTS:
 
         QCOMPARE(started.count(), 1);
         QCOMPARE(error.count(), 0);
-        const QString expected = QDir(dir.path()).filePath(account->uuid().toString(QUuid::WithoutBraces) + QStringLiteral("/Personal/"));
+        const QString domainRoot = QDir(dir.path()).filePath(account->uuid().toString(QUuid::WithoutBraces));
+        const QString expected = domainRoot + QStringLiteral("/Personal/");
         QCOMPARE(vfs.filesystemRoot(), expected);
-        QVERIFY(QFileInfo(expected).isDir());
+        // the loopback host plays the domain; the Space's folder in it is the system's to create, from the root listing
+        QVERIFY(QFileInfo(domainRoot).isDir());
+        QVERIFY(!QFileInfo::exists(expected));
         // not the folder's local (stub) path
         QVERIFY(vfs.filesystemRoot() != vfs.params().filesystemPath);
     }
@@ -167,13 +267,13 @@ private Q_SLOTS:
 
         VfsMac personal;
         VfsMac project;
-        personal.start(setupParams(account, QStringLiteral("Personal")));
-        project.start(setupParams(account, QStringLiteral("Project X")));
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-personal")));
+        project.start(setupParams(account, QStringLiteral("Project X"), QStringLiteral("space-project")));
         QCOMPARE(personal.filesystemRoot(), QDir(dir.path()).filePath(uuid + QStringLiteral("/Personal/")));
         QCOMPARE(project.filesystemRoot(), QDir(dir.path()).filePath(uuid + QStringLiteral("/Project X/")));
         QVERIFY(personal.filesystemRoot().endsWith(QLatin1Char('/')));
         QVERIFY(!personal.filesystemRoot().endsWith(QStringLiteral("//")));
-        QVERIFY(QFileInfo(project.filesystemRoot()).isDir());
+        QVERIFY(QFileInfo(QDir(dir.path()).filePath(uuid)).isDir());
         QVERIFY(!personal.usesSyncEngine());
         QVERIFY(!personal.socketApiPinStateActionsShown());
     }
@@ -212,6 +312,198 @@ private Q_SLOTS:
         QVERIFY(vfs.filesystemRoot().isEmpty());
     }
 
+    void testStartAttachesToTheAccountsDomain()
+    {
+        QPointer<RecordingHost> host;
+        QHash<QString, QPointer<RecordingSpaceService>> services;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&services](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            auto *service = new RecordingSpaceService(row, parent);
+            services.insert(row.spaceId, service);
+            return service;
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+
+        VfsMac personal;
+        VfsMac project;
+        QSignalSpy personalStarted(&personal, &Vfs::started);
+        QSignalSpy projectStarted(&project, &Vfs::started);
+        QVERIFY(personal.filesystemRoot().isEmpty());
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-b")));
+        QCOMPARE(personalStarted.count(), 1);
+        QCOMPARE(projectStarted.count(), 1);
+        // one domain for both, a folder each
+        QCOMPARE(host->calls.count(QStringLiteral("addDomain")), 1);
+        QCOMPARE(personal.filesystemRoot(), QStringLiteral("/domain/root/Personal/"));
+        QCOMPARE(project.filesystemRoot(), QStringLiteral("/domain/root/Personal (2)/"));
+        QCOMPARE(DomainController::forAccount(account)->host(), host.data());
+        QCOMPARE(services.value(QStringLiteral("space-a"))->calls, QStringList({QStringLiteral("start"), QStringLiteral("requestScan")}));
+
+        // each folder hears its own Space's backend state
+        QSignalSpy personalState(&personal, &Vfs::backendStateChanged);
+        QSignalSpy projectState(&project, &Vfs::backendStateChanged);
+        Q_EMIT services.value(QStringLiteral("space-b"))->stateChanged(Vfs::BackendState::Busy, QStringLiteral("scanning"));
+        QCOMPARE(personalState.count(), 0);
+        QCOMPARE(projectState.count(), 1);
+        QCOMPARE(projectState.first().first().value<Vfs::BackendState>(), Vfs::BackendState::Busy);
+    }
+
+    void testStopThenUnregister()
+    {
+        QPointer<RecordingHost> host;
+        QPointer<RecordingSpaceService> service;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&service](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            service = new RecordingSpaceService(row, parent);
+            return service.data();
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        vfs.start(setupParams(account, QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 1);
+
+        // Folder::wipeForRemoval(): stop() then unregisterFolder()
+        vfs.stop();
+        QCOMPARE(service->calls.last(), QStringLiteral("stop"));
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 0);
+        vfs.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QVERIFY(!QFileInfo::exists(accountDataDir(account->uuid()) + QStringLiteral("items.db")));
+        // and ~Folder() stops it again
+        vfs.stop();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!controller);
+        QVERIFY(!service);
+        QVERIFY(!host);
+        // the user still sees where it was
+        QCOMPARE(vfs.filesystemRoot(), QStringLiteral("/domain/root/Personal/"));
+    }
+
+    void testUnregisterAfterTheControllerShutDown()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory(
+            [](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) { return new RecordingSpaceService(row, parent); });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        const QString itemsDb = accountDataDir(account->uuid()) + QStringLiteral("items.db");
+
+        VfsMac personal;
+        VfsMac project;
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!host);
+
+        // the folders are removed after their controller shut down: the rows go all the same, and with the last one the domain
+        personal.stop();
+        personal.unregisterFolder();
+        QVERIFY(QFileInfo::exists(itemsDb));
+        project.stop();
+        project.unregisterFolder();
+        QVERIFY(host);
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QVERIFY(!QFileInfo::exists(itemsDb));
+        // a second unregister does nothing
+        project.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+    }
+
+    void testStopOvertakesStart()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            host->deferred = true;
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory(
+            [](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) { return new RecordingSpaceService(row, parent); });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        QSignalSpy error(&vfs, &Vfs::error);
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QVERIFY(host);
+        vfs.stop();
+        host->release();
+        // nothing is emitted for an overtaken start
+        QCOMPARE(started.count(), 0);
+        QCOMPARE(error.count(), 0);
+        QVERIFY(vfs.filesystemRoot().isEmpty());
+
+        // a new start works
+        host->deferred = false;
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 1);
+        QCOMPARE(vfs.filesystemRoot(), QStringLiteral("/domain/root/Personal/"));
+    }
+
+    void testStartError()
+    {
+        DomainController::setHostFactory([](const QString &, QObject *parent) {
+            auto *host = new RecordingHost(parent);
+            host->addDomainError = QStringLiteral("refused");
+            return host;
+        });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        QSignalSpy error(&vfs, &Vfs::error);
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 0);
+        QCOMPARE(error.count(), 1);
+        QVERIFY(error.first().first().toString().contains(QStringLiteral("refused")));
+        QVERIFY(vfs.filesystemRoot().isEmpty());
+    }
+
+    void testHostStateIsForwarded()
+    {
+        QPointer<RecordingHost> host;
+        QPointer<RecordingSpaceService> service;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&service](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            service = new RecordingSpaceService(row, parent);
+            return service.data();
+        });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        // before start(): reaches the Space's backend when it is created
+        vfs.setHostState(Vfs::HostState::Offline);
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(service->hostStates, QList<Vfs::HostState>({Vfs::HostState::Offline}));
+
+        // (the domain setup reconnects once)
+        QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 1);
+        vfs.setHostState(Vfs::HostState::Online);
+        QCOMPARE(service->hostStates.last(), Vfs::HostState::Online);
+        QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 2);
+        QCOMPARE(host->calls.count(QStringLiteral("signalErrorResolved")), 1);
+    }
+
     void testWipeDehydratedVirtualFilesIsNoop()
     {
         auto dir = TestUtils::createTempDir();
@@ -223,6 +515,8 @@ private Q_SLOTS:
         // no journal: any journal access would crash
         vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
         QCOMPARE(started.count(), 1);
+        // the system would have created the Space's folder
+        QVERIFY(QDir().mkpath(vfs.filesystemRoot()));
         QFile file(vfs.filesystemRoot() + QStringLiteral("file.txt"));
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.close();

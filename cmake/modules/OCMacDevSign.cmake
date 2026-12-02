@@ -5,9 +5,11 @@
 #
 # admin/osx/sign_dev.sh signs inside out with OC_CODESIGN_IDENTITY ("-" is ad hoc),
 # without --deep and without the hardened runtime: each .appex in Contents/PlugIns
-# with its entitlements, then the loose plugins, then the app with
-# admin/osx/owncloud.entitlements.in. A later build re-copies the ad hoc signed
-# extensions and relinks the app, so sign again after building.
+# with its entitlements, then the loose plugins, then the File Provider probe of the
+# live gates (test/fileprovider, when built: it adds itself as a dependency) with the
+# app's identifier and entitlements, then the app with admin/osx/owncloud.entitlements.in.
+# A later build re-copies the ad hoc signed extensions and relinks the app and the
+# probe, so sign again after every build.
 # Release signing and notarisation are not done here.
 
 include_guard(GLOBAL)

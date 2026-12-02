@@ -58,6 +58,7 @@ private:
     FolderWizard *q_ptr;
 
     QPointer<Account> _account;
+    FolderWizard::Setup _setup;
     class SpacesPage *_spacesPage = nullptr;
     class FolderWizardLocalPath *_folderWizardSourcePage = nullptr;
     class FolderWizardSelectiveSync *_folderWizardSelectiveSyncPage = nullptr;

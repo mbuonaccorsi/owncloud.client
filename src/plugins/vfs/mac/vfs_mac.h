@@ -7,14 +7,25 @@
 #include "common/vfs.h"
 
 #include <QObject>
+#include <QPointer>
 
 namespace OCC {
+
+class Account;
+
+namespace FileProvider {
+    class DomainController;
+}
 
 /** Virtual files through Apple's File Provider.
  *
  * The folder's sync engine and journal stay idle (usesSyncEngine() is false):
  * the Space is served to the File Provider extension of the account's domain,
  * and the user works in filesystemRoot(), not in the folder's local path.
+ *
+ * start() attaches the folder's Space to the account's DomainController,
+ * stop() detaches it and unregisterFolder() removes it. Nothing is emitted
+ * for a start that stop() overtook.
  */
 class VfsMac : public Vfs
 {
@@ -52,8 +63,13 @@ protected:
     void startImpl(const VfsSetupParams &params) override;
 
 private:
+    QPointer<FileProvider::DomainController> _controller;
+    QPointer<Account> _account;
+    QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;
+    /// Identifies the current start(); stop() moves it on, so an overtaken attach completes silently.
+    quint64 _startGeneration = 0;
 };
 
 } // namespace OCC

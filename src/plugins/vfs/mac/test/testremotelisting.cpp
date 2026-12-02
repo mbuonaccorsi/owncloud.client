@@ -590,6 +590,99 @@ private Q_SLOTS:
         delete owner.data();
     }
 
+    // hrefs are percent-encoded on the wire: names come out decoded once, byte for byte (no Unicode normalisation)
+    void testSpecialCharactersInNames()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        // the Space id itself needs encoding, and so does the directory listed
+        const QUrl spaceUrl(QStringLiteral("http://localhost/dav/spaces/a%23b%25c"));
+        const QByteArray prefix = "/dav/spaces/a%23b%25c/d%23ir%3Fx";
+
+        const QString nfd = QString::fromUtf8("a\xcc\x88-nfd");      // a + combining diaeresis
+        const QString nfc = QString::fromUtf8("\xc3\xa4-nfc");        // precomposed
+        const QString emoji = QString::fromUtf8("\xf0\x9f\x98\x80 smile"); // outside the BMP
+        struct Case
+        {
+            QString name;
+            QByteArray href; // the last path component, as sent
+        };
+        const QList<Case> cases = {
+            {nfd, "a%CC%88-nfd"},
+            {nfc, "%C3%A4-nfc"},
+            {emoji, "%F0%9F%98%80%20smile"},
+            {QStringLiteral("hash#tag"), "hash%23tag"},
+            {QStringLiteral("100%"), "100%25"},
+            {QStringLiteral("what?"), "what%3F"},
+            {QStringLiteral("a+b"), "a%2Bb"},
+            {QStringLiteral("plus+literal"), "plus+literal"},
+            {QStringLiteral("%41"), "%2541"},
+            {QStringLiteral("a b&c=d;e"), "a%20b&amp;c=d;e"},
+            {QStringLiteral("semi:colon@host"), "semi:colon@host"},
+            {QStringLiteral("back\\slash"), "back%5Cslash"},
+        };
+        QByteArray responses = response(prefix + "/", "<d:resourcetype><d:collection/></d:resourcetype><oc:id>self</oc:id>");
+        for (int i = 0; i < cases.size(); ++i) {
+            responses += response(prefix + "/" + cases[i].href, "<d:resourcetype/><oc:id>id" + QByteArray::number(i) + "</oc:id>");
+        }
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return multistatus(op, request, fakeAm(account), multistatusBody(responses));
+        });
+
+        const auto outcome = list(account, spaceUrl, QStringLiteral("d#ir?x"), PropfindJob::Depth::One);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.self.name, QStringLiteral("d#ir?x"));
+        QCOMPARE(outcome.children.size(), cases.size());
+        for (int i = 0; i < cases.size(); ++i) {
+            // in order, one item per href, and the name exactly as the server's byte sequence decodes
+            QCOMPARE(outcome.children[i].id, QStringLiteral("id%1").arg(i));
+            QCOMPARE(outcome.children[i].name.toUtf8().toHex(), cases[i].name.toUtf8().toHex());
+        }
+        // NFD and NFC stay two different names
+        QVERIFY(outcome.children[0].name != outcome.children[1].name);
+    }
+
+    // a few thousand children: all kept, in order, in reasonable time
+    void testLargeListing()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        constexpr int count = 5000;
+        const QByteArray prefix = "/owncloud/remote.php/dav/files/admin/big";
+        QByteArray responses = response(prefix + "/", "<d:resourcetype><d:collection/></d:resourcetype><oc:id>self</oc:id>");
+        for (int i = 0; i < count; ++i) {
+            const QByteArray n = QByteArray::number(i);
+            responses += response(prefix + "/file%20" + n,
+                "<d:resourcetype/><d:getetag>\"e" + n + "\"</d:getetag><oc:id>id" + n + "</oc:id><d:getcontentlength>" + n
+                    + "</d:getcontentlength><oc:permissions>RDNVW</oc:permissions>"
+                      "<d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>");
+        }
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return multistatus(op, request, fakeAm(account), multistatusBody(responses));
+        });
+
+        QElapsedTimer timer;
+        timer.start();
+        Outcome outcome;
+        startListing(account, account->davUrl(), QStringLiteral("big"), PropfindJob::Depth::One, outcome);
+        QVERIFY(QTest::qWaitFor([&] { return outcome.calls > 0; }, 30s));
+        const auto elapsed = timer.elapsed();
+        qInfo() << "listing of" << count << "children took" << elapsed << "ms";
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.children.size(), count);
+        for (int i = 0; i < count; ++i) {
+            const auto &child = outcome.children[i];
+            QCOMPARE(child.name, QStringLiteral("file %1").arg(i));
+            QCOMPARE(child.id, QStringLiteral("id%1").arg(i));
+            QCOMPARE(child.etag, QStringLiteral("e%1").arg(i));
+            QCOMPARE(child.size, i);
+        }
+        // generous: an order of magnitude over what this takes, to catch quadratic behaviour only
+        QVERIFY2(elapsed < 20000, qPrintable(QString::number(elapsed)));
+    }
+
     void testErrorForFailedRequest()
     {
         const auto code = [](QNetworkReply::NetworkError error, int status, bool timedOut = false) {

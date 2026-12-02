@@ -47,6 +47,11 @@ using namespace std::chrono;
 using namespace std::chrono_literals;
 
 namespace {
+// the vfs mode of every folder of an account, see FolderMan::accountUsesFileProvider()
+QString accountVirtualFilesModeC()
+{
+    return QStringLiteral("virtualFilesMode");
+}
 }
 
 namespace OCC {
@@ -368,6 +373,9 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         const QUuid accountId = accountState->account()->uuid();
         const bool fileProviderAvailable = VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider;
         const bool useFileProvider = (useVfs && fileProviderAvailable) || accountUsesFileProvider(accountId);
+        if (useFileProvider) {
+            setAccountUsesFileProvider(accountState, true);
+        }
 
         // prepare the root - reality check this as I think the user can change this from default? Yes they can but not for auto-loaded
         // folders eg on account creation, which is what is happening here.
@@ -1283,17 +1291,43 @@ void FolderMan::updateMoveToTrash(bool trashIt)
 
 bool FolderMan::isSpaceSynced(GraphApi::Space *space) const
 {
-    return (space && folder(space->accountId(), space->id()) != nullptr);
+    // a kept File Provider definition is the space's folder, it just couldn't be loaded
+    return (space && (folder(space->accountId(), space->id()) != nullptr || hasKeptFileProviderDefinition(space->accountId(), space->id())));
 }
 
 bool FolderMan::accountUsesFileProvider(const QUuid &accountId) const
 {
-    if (!_keptFileProviderSpaces.value(accountId).isEmpty()) {
+    AccountState *accountState = AccountManager::instance()->accountState(accountId);
+    const QString accountGroup = accountState && accountState->account() ? QStringLiteral("Accounts/%1").arg(accountState->account()->groupIndex()) : QString();
+    const QString key = accountGroup + QLatin1Char('/') + accountVirtualFilesModeC();
+    if (!accountGroup.isEmpty() && Vfs::modeFromString(ConfigFile::makeQSettings().value(key).toString()) == Vfs::MacFileProvider) {
         return true;
     }
+
+    // an account from before the key: its File Provider folders, loaded or kept, decide
     const auto accountFolders = _folders.value(accountId);
-    return std::any_of(accountFolders.cbegin(), accountFolders.cend(),
-        [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; });
+    const bool hasFileProviderFolder = !_keptFileProviderSpaces.value(accountId).isEmpty()
+        || std::any_of(accountFolders.cbegin(), accountFolders.cend(),
+            [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; });
+    if (hasFileProviderFolder && !accountGroup.isEmpty()) {
+        qCInfo(lcFolderMan) << "Account" << accountId << "has File Provider folders: persisting that it uses the File Provider";
+        ConfigFile::makeQSettings().setValue(key, Utility::enumToString(Vfs::MacFileProvider));
+    }
+    return hasFileProviderFolder;
+}
+
+void FolderMan::setAccountUsesFileProvider(AccountState *accountState, bool uses)
+{
+    if (!accountState || !accountState->account()) {
+        return;
+    }
+    auto settings = ConfigFile::makeQSettings();
+    settings.beginGroup(QStringLiteral("Accounts/%1").arg(accountState->account()->groupIndex()));
+    if (uses) {
+        settings.setValue(accountVirtualFilesModeC(), Utility::enumToString(Vfs::MacFileProvider));
+    } else {
+        settings.remove(accountVirtualFilesModeC());
+    }
 }
 
 bool FolderMan::hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const
@@ -1353,6 +1387,14 @@ void FolderMan::addFolderFromGui(AccountState *accountState, const SyncConnectio
 {
     if (!accountState || !accountState->account())
         return;
+
+    // no mixed accounts: every folder of a File Provider account is a File Provider folder, or there is none
+    if (accountUsesFileProvider(accountState->account()->uuid())
+        && !(description.useVirtualFiles && VfsPluginManager::instance().preferredVfsModeForNewFolders() == Vfs::MacFileProvider)) {
+        qCWarning(lcFolderMan) << "Not adding a folder for space" << description.displayName
+                               << ": the account's folders use the File Provider, the new one would not";
+        return;
+    }
 
     setSyncEnabled(false);
 

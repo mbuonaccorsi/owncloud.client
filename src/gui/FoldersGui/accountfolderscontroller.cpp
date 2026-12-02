@@ -67,7 +67,10 @@ void AccountFoldersController::onUnsyncedSpaceCountChanged(const QUuid &accountI
     if (accountId != _accountId)
         return;
 
-    _view->enableAddFolder(unsyncedSpaceCount > 0);
+    // a File Provider account can't get folders while this build can't load the File Provider, see FolderWizard::Setup
+    const bool fileProviderUnavailable = FolderMan::instance()->accountUsesFileProvider(_accountId)
+        && VfsPluginManager::instance().preferredVfsModeForNewFolders() != Vfs::MacFileProvider;
+    _view->enableAddFolder(unsyncedSpaceCount > 0 && !fileProviderUnavailable);
     // sometimes we have folders that are related to a space which has been removed server side. Because of this,
     // sometimes the total "synced" count can be larger than the space count, so min the diff to get something reasonable
     int reasonableCount = qMin(totalSpaceCount - unsyncedSpaceCount, totalSpaceCount);
@@ -201,7 +204,11 @@ void AccountFoldersController::updateActions()
     // furthermore, we do need to disable if the current folder selection
     // is empty so it's actually a key part of the evaluation for action state here
     // so doing a general if(!_curentFolder) return; handling is not correct
-    _showInSystemFolder->setEnabled(_currentFolder && QFileInfo::exists(_currentFolder->path()));
+    // the user visible path of a File Provider folder is empty until its vfs has started
+    const QString userVisiblePath = _currentFolder ? _currentFolder->userVisiblePath() : QString();
+    _showInSystemFolder->setEnabled(!userVisiblePath.isEmpty() && QFileInfo::exists(userVisiblePath));
+    // a File Provider folder has no subfolder sync, and can't be switched to another vfs mode in place
+    const bool isFileProviderFolder = _currentFolder && _currentFolder->definition().virtualFilesMode() == Vfs::MacFileProvider;
 
     if (_showInBrowser)
         _showInBrowser->setEnabled(_currentFolder && _currentFolder->isConnected() && _currentFolder->isAvailable());
@@ -218,15 +225,22 @@ void AccountFoldersController::updateActions()
     _removeSync->setEnabled(_currentFolder);
 
     if (_enableVfs) {
+        _enableVfs->setVisible(!isFileProviderFolder);
         _enableVfs->setText(_currentFolder && _currentFolder->virtualFilesEnabled() ? tr("Deactivate virtual files") : tr("Activate virtual files"));
-        // we can't block existence of the action when the folder path doesn't support vfs, so disable it here just in case
-        // todo: DC-219 hopefully this check can go away
-        QString pathError = Vfs::pathSupportDetail(_currentFolder->path(), Vfs::WindowsCfApi);
-        _enableVfs->setEnabled(pathError.isEmpty() && _currentFolder->canSync());
+        if (isFileProviderFolder) {
+            _enableVfs->setEnabled(false);
+        } else {
+            // we can't block existence of the action when the folder path doesn't support vfs, so disable it here just in case
+            // todo: DC-219 hopefully this check can go away
+            QString pathError = Vfs::pathSupportDetail(_currentFolder->path(), Vfs::WindowsCfApi);
+            _enableVfs->setEnabled(pathError.isEmpty() && _currentFolder->canSync());
+        }
     }
 
-    if (_chooseSync)
+    if (_chooseSync) {
+        _chooseSync->setVisible(!isFileProviderFolder);
         _chooseSync->setEnabled(_currentFolder && _currentFolder->isConnected() && _currentFolder->isAvailable() && !_currentFolder->virtualFilesEnabled());
+    }
 }
 
 void OCC::AccountFoldersController::onShowInSystemFolder()
@@ -234,8 +248,9 @@ void OCC::AccountFoldersController::onShowInSystemFolder()
     if (!_currentFolder)
         return;
 
-    if (QFileInfo::exists(_currentFolder->path()))
-        showInFileManager(_currentFolder->path());
+    const QString userVisiblePath = _currentFolder->userVisiblePath();
+    if (!userVisiblePath.isEmpty() && QFileInfo::exists(userVisiblePath))
+        showInFileManager(userVisiblePath);
 }
 
 void AccountFoldersController::onShowInBrowser()

@@ -51,7 +51,7 @@ OCSYNC_EXPORT Q_DECLARE_LOGGING_CATEGORY(lcUtility)
 {
     /**
      * @brief setupFavLink is a mac only impl that is defined in utility_mac.mm
-     * It's a noop on windows.
+     * It's a noop on windows, and when OWNCLOUD_DISABLE_FAVLINKS is set (the tests set it).
      * @param folder is the folder path you want to add the fav link to
      */
     OCSYNC_EXPORT void setupFavLink(const QString &folder);

@@ -69,6 +69,8 @@ if(BUILD_FILE_PROVIDER)
     # loads the mac vfs plugin; the test points OWNCLOUD_FILEPROVIDER_TEST_ROOT at a temp dir so the skeleton starts
     owncloud_add_test(FolderManFileProvider)
     add_dependencies(FolderManFileProviderTest vfs_macfileprovider)
+    # the live gates' probe, in the app bundle (shell_integration/MacOSX removes a stale one)
+    add_subdirectory(fileprovider)
 endif()
 
 owncloud_add_test(OAuth ../src/gui/creds/oauth.cpp ../src/gui/networkadapters/userinfoadapter.cpp ../src/gui/creds/oauthhtmlpage.cpp)
@@ -76,6 +78,14 @@ owncloud_add_test(OAuth ../src/gui/creds/oauth.cpp ../src/gui/networkadapters/us
 configure_file(test_journal.db "${PROJECT_BINARY_DIR}/bin/test_journal.db" COPYONLY)
 
 owncloud_add_test(JobQueue)
+
+# the wizard sources aren't exported from owncloudGui, so the test builds them itself
+owncloud_add_test(FileProviderOptIn ../src/gui/newaccountwizard/advancedsettingspagecontroller.cpp ../src/gui/newaccountwizard/newaccountmodel.cpp ../src/gui/newaccountwizard/newaccountenums.h)
+if(BUILD_FILE_PROVIDER)
+    # with the option the File Provider cases must run, not skip
+    add_dependencies(FileProviderOptInTest vfs_macfileprovider)
+    target_compile_definitions(FileProviderOptInTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
+endif()
 
 add_subdirectory(modeltests)
 

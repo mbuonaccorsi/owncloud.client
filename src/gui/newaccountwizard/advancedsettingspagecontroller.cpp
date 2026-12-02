@@ -73,6 +73,7 @@ void AdvancedSettingsPageController::buildPage()
     layout->addWidget(syncOptionsLabel, Qt::AlignLeft);
 
     _vfsButton = new QRadioButton(tr("Sync and download files as you use them (saves hard drive space)"), _page);
+    _vfsButton->setObjectName("VfsRadioButton");
     _vfsButton->setFocusPolicy(Qt::StrongFocus);
     _buttonGroup->addButton(_vfsButton, NewAccount::SyncType::USE_VFS);
     layout->addWidget(_vfsButton, Qt::AlignLeft);
@@ -103,6 +104,7 @@ void AdvancedSettingsPageController::buildPage()
     _buttonGroup->button(_defaultSyncType)->setChecked(true);
 
     _rootDirEdit = new QLineEdit(_page);
+    _rootDirEdit->setObjectName("RootDirEdit");
     _rootDirEdit->setText(_defaultSyncRoot);
     _rootDirEdit->setFocusPolicy(Qt::StrongFocus);
     _rootDirEdit->setAccessibleName(tr("Download location on the local machine"));
@@ -140,6 +142,9 @@ void AdvancedSettingsPageController::buildPage()
     layout->addStretch(1);
     _page->setLayout(layout);
 
+    // the default may not use the download location (forced File Provider virtual files)
+    syncTypeChanged(_defaultSyncType);
+
     updateColors();
 }
 
@@ -174,14 +179,26 @@ void AdvancedSettingsPageController::updateColors()
     _selectiveSyncButton->setPalette(radioPalette);
 }
 
+AdvancedSettingsPageController::SyncOptions AdvancedSettingsPageController::syncOptions(Vfs::Mode mode, bool themeForcesVfs)
+{
+    SyncOptions options;
+    options.vfsIsAvailable = mode != Vfs::Off;
+    options.forceVfs = options.vfsIsAvailable && themeForcesVfs;
+    // virtual files are preselected with Windows' CfApi. The macOS File Provider is offered, the user opts in, unless the theme forces it
+    if (options.forceVfs || mode == Vfs::WindowsCfApi)
+        options.defaultSyncType = NewAccount::SyncType::USE_VFS;
+    else
+        options.defaultSyncType = NewAccount::SyncType::SYNC_ALL;
+    return options;
+}
+
 void AdvancedSettingsPageController::gatherSyncInfo()
 {
-    _vfsIsAvailable = VfsPluginManager::instance().bestAvailableVfsMode() == Vfs::WindowsCfApi;
-    _forceVfs = _vfsIsAvailable && Theme::instance()->forceVirtualFilesOption();
-    if (!_vfsIsAvailable)
-        _defaultSyncType = NewAccount::SyncType::SYNC_ALL;
-    else
-        _defaultSyncType = NewAccount::SyncType::USE_VFS;
+    _vfsMode = VfsPluginManager::instance().preferredVfsModeForNewFolders();
+    const SyncOptions options = syncOptions(_vfsMode, Theme::instance()->forceVirtualFilesOption());
+    _vfsIsAvailable = options.vfsIsAvailable;
+    _forceVfs = options.forceVfs;
+    _defaultSyncType = options.defaultSyncType;
 
     _defaultSyncRoot = FolderMan::suggestSyncFolder(FolderMan::NewFolderType::SpacesSyncRoot, {});
 }
@@ -189,24 +206,28 @@ void AdvancedSettingsPageController::gatherSyncInfo()
 AdvancedSettingsResult AdvancedSettingsPageController::defaultResult()
 {
     AdvancedSettingsResult result;
-    result.syncRoot = _defaultSyncRoot;
+    if (!usesFileProvider(_defaultSyncType))
+        result.syncRoot = _defaultSyncRoot;
     result.syncType = _defaultSyncType;
     return result;
 }
 
 bool AdvancedSettingsPageController::validate()
 {
+    // normally I don't like taking values directly from the gui but in this case, it would be complete overkill to
+    // create a dedicated model just for these two values that only need to be collected when the user is done.
+    const auto syncType = static_cast<NewAccount::SyncType>(_buttonGroup->checkedId());
+
     // this is a safety net because for unknown reasons, on windows when you hit enter to commit hand edited text
     // in the QLineEdit, it ALSO triggers the finish button. No idea but this should block the finish so the user
     // can see their last choice failed, and that the root has been reset to the default.
-    if (_lastHandEditedRootFailed)
+    // The File Provider doesn't use the download location and disables its editors, so a failed edit can't block it.
+    if (_lastHandEditedRootFailed && !usesFileProvider(syncType))
         return false;
 
-    // normally I don't like taking values directly from the gui but in this case, it would be complete overkill to
-    // create a dedicated model just for these two values that only need to be collected when the user is done.
     AdvancedSettingsResult result;
-    result.syncType = static_cast<NewAccount::SyncType>(_buttonGroup->checkedId());
-    if (result.syncType == NewAccount::SyncType::SELECTIVE_SYNC)
+    result.syncType = syncType;
+    if (result.syncType == NewAccount::SyncType::SELECTIVE_SYNC || usesFileProvider(result.syncType))
         result.syncRoot.clear();
     else
         result.syncRoot = _rootDirEdit->text();
@@ -245,7 +266,8 @@ bool AdvancedSettingsPageController::validateSyncRoot(const QString &rootPath)
     // the idea being that eg if they change the mode in the page after they select the dir, or use selective sync with vfs later, at least we know the default
     // root they select here will not cause any issues down the road
     // todo: use this same approach when fixing the folder wizard as part of DC-219
-    if (_vfsIsAvailable) {
+    // the File Provider doesn't use the download location, so there is nothing to check for it
+    if (_vfsMode == Vfs::WindowsCfApi) {
         QString pathSupported = Vfs::pathSupportDetail(rootPath, Vfs::Mode::WindowsCfApi);
         if (!pathSupported.isEmpty()) {
             _errorField->setText(errorMessageTemplate.arg(rootPath, tr("selected path does not support using virtual file system. %1").arg(pathSupported)));
@@ -285,11 +307,19 @@ void AdvancedSettingsPageController::onRootDirFieldEdited()
     }
 }
 
+bool AdvancedSettingsPageController::usesFileProvider(int syncType) const
+{
+    return syncType == NewAccount::SyncType::USE_VFS && _vfsMode == Vfs::MacFileProvider;
+}
+
 void AdvancedSettingsPageController::syncTypeChanged(int id)
 {
-    bool enableFolderEditors = (id != NewAccount::SyncType::SELECTIVE_SYNC);
+    bool enableFolderEditors = (id != NewAccount::SyncType::SELECTIVE_SYNC) && !usesFileProvider(id);
 
     _rootDirEdit->setEnabled(enableFolderEditors);
     _folderButton->setEnabled(enableFolderEditors);
+    // an error about a download location that isn't used is stale
+    if (usesFileProvider(id))
+        _errorField->setText({});
 }
 }

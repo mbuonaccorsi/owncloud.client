@@ -13,6 +13,7 @@ if(APPLE)
         spacebackend.cpp
         remotechangescanner.cpp
         domaincontroller.cpp
+        offlinespaceservice.cpp
         fileproviderhost_loopback.cpp
         fileproviderhost_factory.cpp
         fileproviderhost_mac.mm
@@ -53,6 +54,7 @@ if(APPLE)
 
     target_link_libraries(vfs_plugin_mac_static PUBLIC
         libsync
+        SQLite::SQLite3
         /System/Library/Frameworks/FileProvider.framework
         /System/Library/Frameworks/UniformTypeIdentifiers.framework
     )
