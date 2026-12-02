@@ -200,6 +200,8 @@ public:
         Error actionError;
         /// performAction() completes only on finishActions()
         bool deferAction = false;
+        /// stop() leaves a pending start() pending, as a service that ignores the contract would: finishStart() answers it late
+        bool keepStartOnStop = false;
     };
 
     FakeSpaceService(const SpaceRow &row, ItemStore *store, const Config &config, QObject *parent)
@@ -253,6 +255,9 @@ public:
     {
         calls.append(QStringLiteral("stop"));
         // the contract: a pending start() completes with ServerUnreachable
+        if (config.keepStartOnStop) {
+            return;
+        }
         if (auto completion = std::exchange(pendingStart, {})) {
             completion({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}}, {});
         }
@@ -735,6 +740,23 @@ private Q_SLOTS:
         QCOMPARE(service(QStringLiteral("space-b"))->row.folderName, QStringLiteral("Personal (2)"));
     }
 
+    /// The folder names clash by the same key as the items: names equal after folding and normalising again get a number.
+    void testFolderNamesClashAfterFolding()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+
+        const QString composed = QStringLiteral("ΐ");
+        const QString capital = QStringLiteral("Ϊ́");
+        QCOMPARE(attach(controller, account, QStringLiteral("space-a"), composed)->root, rootPath + QStringLiteral("/") + composed + QStringLiteral("/"));
+        QCOMPARE(attach(controller, account, QStringLiteral("space-b"), capital)->root, rootPath + QStringLiteral("/") + capital + QStringLiteral(" (2)/"));
+        // a name that only looks alike stays as it is
+        QCOMPARE(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("ί"))->root,
+            rootPath + QStringLiteral("/ί/"));
+        QCOMPARE(controller->store()->space(QStringLiteral("space-b"))->folderName, capital + QStringLiteral(" (2)"));
+    }
+
     void testFolderNameIsStable()
     {
         auto accountState = createDummyAccount();
@@ -1045,6 +1067,274 @@ private Q_SLOTS:
         QTRY_COMPARE(changed.size(), 1);
         QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
         QCOMPARE(a->scans, 1);
+    }
+
+    /** A start() that completes after the Space was detached, removed, shut down with the app, or attached again.
+     *
+     * A SpaceService answers a pending start() from stop() (ServerUnreachable) and nothing afterwards, but the
+     * controller does not rely on it: the late answer, a success or a failure, changes nothing and starts no retry.
+     */
+    void testLateStartCompletionIsIgnored_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<int>("errorCode");
+        for (const QString &scenario : {QStringLiteral("detach"), QStringLiteral("remove"), QStringLiteral("quit"), QStringLiteral("reattach")}) {
+            QTest::addRow("%s, succeeds", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::None);
+            QTest::addRow("%s, offline", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::ServerUnreachable);
+            QTest::addRow("%s, error", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::CannotSynchronize);
+        }
+    }
+
+    void testLateStartCompletionIsIgnored()
+    {
+        QFETCH(QString, scenario);
+        QFETCH(int, errorCode);
+        const QString spaceA = QStringLiteral("space-a");
+
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        auto &config = _serviceConfigs[spaceA];
+        config.deferStart = true;
+        config.keepStartOnStop = true;
+        // a stopped service writes nothing
+        config.storeRoot = false;
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+        QPointer<FakeSpaceService> old = service(spaceA);
+        QPointer<FakeHost> host = _host;
+        QVERIFY(old);
+        QCOMPARE(old->calls, QStringList({QStringLiteral("start")}));
+        // a retry would show within the wait below
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+
+        if (scenario == QLatin1String("detach")) {
+            controller->detachSpace(spaceA);
+        } else if (scenario == QLatin1String("remove")) {
+            controller->removeSpace(spaceA, {});
+        } else if (scenario == QLatin1String("quit")) {
+            QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        } else {
+            controller->detachSpace(spaceA);
+            // the second service starts at once
+            config.deferStart = false;
+            config.keepStartOnStop = false;
+            QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+            QVERIFY(service(spaceA) != old.data());
+        }
+        QCOMPARE(old->calls, QStringList({QStringLiteral("start"), QStringLiteral("stop")}));
+        const QStringList hostCalls = host->calls;
+        const int created = _servicesCreated.size();
+
+        old->config.startError = errorCode == static_cast<int>(ErrorCode::None) ? Error() : Error{static_cast<ErrorCode>(errorCode), QStringLiteral("late"), {}};
+        old->finishStart();
+        // nothing scanned, signalled or started again by the answer itself
+        QCOMPARE(old->scans, 0);
+        QCOMPARE(old->calls.count(QStringLiteral("start")), 1);
+        QCOMPARE(host->calls, hostCalls);
+        QVERIFY(states.isEmpty());
+        // longer than several retry intervals (the deleted services and the host are gone after it)
+        QTest::qWait(80);
+        QVERIFY(states.isEmpty());
+        QCOMPARE(_servicesCreated.size(), created);
+
+        if (scenario == QLatin1String("remove")) {
+            QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        } else {
+            QVERIFY(QFileInfo::exists(itemsDbPath(account)));
+        }
+        if (scenario == QLatin1String("detach")) {
+            QVERIFY(controller->store()->space(spaceA));
+        }
+        if (scenario == QLatin1String("reattach")) {
+            // the new service is the Space's: started once, scanned once, routed to, never reported failing
+            FakeSpaceService *current = service(spaceA);
+            QCOMPARE(current->calls.count(QStringLiteral("start")), 1);
+            QCOMPARE(current->scans, 1);
+            QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("a-file"), spaceA, QStringLiteral("root-parent"), QStringLiteral("f"))) > 0);
+            QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+            QCOMPARE(current->calls.last(), QStringLiteral("item(a-file)"));
+        }
+    }
+
+    /// Every kind of request into a Space whose start() is still running: ServerUnreachable, descriptors closed, nothing reaches the service.
+    void testRoutesIntoAStartingSpace()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        _serviceConfigs[QStringLiteral("space-a")].deferStart = true;
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        ItemStore *store = controller->store();
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-dir"), QStringLiteral("space-a"), FakeSpaceService::rootId(QStringLiteral("space-a")), QStringLiteral("dir"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("file"))) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("b-file"), QStringLiteral("space-b"), FakeSpaceService::rootId(QStringLiteral("space-b")), QStringLiteral("file"))) > 0);
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+        b->calls.clear();
+
+        // each call type; the result is the error, and the descriptor handed in is closed
+        const auto list = [&](const QString &container) {
+            Error error;
+            QByteArray next;
+            listContainer(controller, container, {}, &error, &next);
+            return error;
+        };
+        const auto fetch = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            const int fd = makeDescriptor();
+            controller->fetchContents(id, {}, fd, QStringLiteral("t1"), [&](const Error &error, const Item &) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto create = [&](const QString &parentId) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            Item itemTemplate;
+            itemTemplate.id = QStringLiteral("new");
+            itemTemplate.parentId = parentId;
+            itemTemplate.name = QStringLiteral("new.txt");
+            const int fd = makeDescriptor();
+            controller->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("t2"),
+                [&](const Error &error, const Item &, quint64, bool) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto modify = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            Item item;
+            item.id = id;
+            item.name = QStringLiteral("renamed");
+            const int fd = makeDescriptor();
+            controller->modifyItem(item, {}, ItemField::Filename | ItemField::Contents, fd, 0, QStringLiteral("t3"),
+                [&](const Error &error, const Item &, quint64, bool) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto remove = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            controller->deleteItem(id, {}, 0, [&](const Error &error) { result = error; });
+            return result;
+        };
+        const auto action = [&](const QStringList &ids) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            controller->performAction(QStringLiteral("act"), ids, [&](const Error &error) { result = error; });
+            return result;
+        };
+
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(list(QStringLiteral("a-dir")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(fetch(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(create(QStringLiteral("a-dir")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(modify(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(remove(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(action({QStringLiteral("a-file")}).code, ErrorCode::ServerUnreachable);
+        // an action over both Spaces fails as a whole before any Space is called
+        QCOMPARE(action({QStringLiteral("b-file"), QStringLiteral("a-file")}).code, ErrorCode::ServerUnreachable);
+        QVERIFY(b->calls.isEmpty());
+        // the Space is known, so it is not a missing item
+        QVERIFY(itemError(controller, QStringLiteral("a-file")).missingId.isEmpty());
+        // another Space is served meanwhile
+        QVERIFY(!itemError(controller, QStringLiteral("b-file")));
+        // only the transfer cancellation reaches the service (a transfer may have begun with an earlier start)
+        controller->cancelTransfer(QStringLiteral("t9"));
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start"), QStringLiteral("cancel(t9)")}));
+        a->calls.clear();
+
+        // started: each is answered by the Space
+        a->finishStart();
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+        QVERIFY(!list(QStringLiteral("a-dir")));
+        QVERIFY(!fetch(QStringLiteral("a-file")));
+        QVERIFY(!create(QStringLiteral("a-dir")));
+        QVERIFY(!modify(QStringLiteral("a-file")));
+        QVERIFY(!remove(QStringLiteral("a-file")));
+        QVERIFY(!action({QStringLiteral("a-file")}));
+        QCOMPARE(a->calls,
+            QStringList({QStringLiteral("item(a-file)"), QStringLiteral("enumerate(a-dir, )"), QStringLiteral("fetch(a-file, t1)"),
+                QStringLiteral("create(a-dir, new.txt)"), QStringLiteral("modify(a-file, )"), QStringLiteral("delete(a-file)"),
+                QStringLiteral("action(act: a-file)")}));
+    }
+
+    /// NoSuchItem names the item the system should drop: the item of the request, or the new parent of a create or move.
+    void testNoSuchItemNamesTheMissingItem()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-dir"), QStringLiteral("space-a"), rootA, QStringLiteral("dir"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("file"))) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-gone"), QStringLiteral("space-a"), rootA, QStringLiteral("gone"))) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("a-gone")) > 0);
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        a->calls.clear();
+
+        // each unknown or deleted id is its own missing item
+        for (const QString &missing : {QStringLiteral("unknown"), QStringLiteral("a-gone")}) {
+            QCOMPARE(itemError(controller, missing).code, ErrorCode::NoSuchItem);
+            QCOMPARE(itemError(controller, missing).missingId, missing);
+
+            Error error;
+            QByteArray next;
+            listContainer(controller, missing, {}, &error, &next);
+            QCOMPARE(error.code, ErrorCode::NoSuchItem);
+            QCOMPARE(error.missingId, missing);
+
+            Error result;
+            int fd = makeDescriptor();
+            controller->fetchContents(missing, {}, fd, QStringLiteral("t"), [&](const Error &e, const Item &) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+
+            result = {};
+            controller->deleteItem(missing, {}, 0, [&](const Error &e) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // an action names the first id that is missing
+            result = {};
+            controller->performAction(QStringLiteral("act"), {QStringLiteral("a-file"), missing}, [&](const Error &e) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // a modify names the item, unless the move's new parent is the missing one
+            Item item;
+            item.id = missing;
+            item.parentId = QStringLiteral("a-dir");
+            fd = makeDescriptor();
+            result = {};
+            controller->modifyItem(item, {}, ItemField::Filename, fd, 0, QStringLiteral("t"), [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+
+            item.id = QStringLiteral("a-file");
+            item.parentId = missing;
+            result = {};
+            controller->modifyItem(item, {}, ItemField::ParentItemIdentifier, -1, 0, QStringLiteral("t"),
+                [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // a create names the parent
+            Item itemTemplate;
+            itemTemplate.id = QStringLiteral("new");
+            itemTemplate.parentId = missing;
+            itemTemplate.name = QStringLiteral("new.txt");
+            fd = makeDescriptor();
+            result = {};
+            controller->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("t"),
+                [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+        }
+        QVERIFY(a->calls.isEmpty());
     }
 
     void testHello()

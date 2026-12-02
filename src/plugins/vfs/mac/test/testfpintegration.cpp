@@ -27,11 +27,13 @@
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
 
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
+#include <QThread>
 #include <QtTest>
 
 #include <fcntl.h>
@@ -73,6 +75,139 @@ public:
     }
 };
 
+/** The PROPFIND reply of the fake server for one request, held back until release().
+ *
+ * Stands in for a slow server: the request is in flight, its job waits. release() answers it as the
+ * fake server would (207 with the listing), or with a 503 when the gate was set to fail. A request
+ * aborted meanwhile (a stopped Space) stays aborted: release() does nothing then, as for a real reply.
+ */
+class GateReply : public FakeReply
+{
+    Q_OBJECT
+
+public:
+    GateReply(FakeAM *am, QNetworkAccessManager::Operation op, const QNetworkRequest &request, bool fails)
+        : FakeReply(am)
+        , _am(am)
+        , _fails(fails)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setOperation(op);
+        open(QIODevice::ReadOnly);
+    }
+
+    void release()
+    {
+        if (isFinished() || _released) {
+            return;
+        }
+        _released = true;
+        if (_fails) {
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 503);
+            setError(InternalServerError, QStringLiteral("Fake 503"));
+            Q_EMIT metaDataChanged();
+            checkedFinished();
+            return;
+        }
+        auto *inner = new FakePropfindReply(_am->currentRemoteState(), operation(), request(), this);
+        connect(inner, &QNetworkReply::finished, this, [this, inner] {
+            _payload = inner->readAll();
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, inner->attribute(QNetworkRequest::HttpStatusCodeAttribute));
+            setHeader(QNetworkRequest::ContentLengthHeader, _payload.size());
+            setHeader(QNetworkRequest::ContentTypeHeader, inner->header(QNetworkRequest::ContentTypeHeader));
+            if (inner->error() != NoError) {
+                setError(inner->error(), inner->errorString());
+            }
+            Q_EMIT metaDataChanged();
+            if (!_payload.isEmpty()) {
+                Q_EMIT readyRead();
+            }
+            checkedFinished();
+        });
+    }
+
+    qint64 bytesAvailable() const override { return _payload.size() + QIODevice::bytesAvailable(); }
+
+    qint64 readData(char *data, qint64 maxlen) override
+    {
+        const qint64 len = std::min<qint64>(_payload.size(), maxlen);
+        memcpy(data, _payload.constData(), static_cast<size_t>(len));
+        _payload.remove(0, static_cast<int>(len));
+        return len;
+    }
+
+private:
+    FakeAM *_am;
+    bool _fails;
+    bool _released = false;
+    QByteArray _payload;
+};
+
+/** What the tests watch of the fake server, and the one request they hold back (see GateReply).
+ *
+ * Active once serveDrives() ran for the account.
+ */
+struct ServerWatch
+{
+    /// PROPFINDs by Space-relative path, without a trailing slash
+    QHash<QString, int> propfinds;
+    /// every WebDAV request
+    int requests = 0;
+    /// the next PROPFIND of this path is held back
+    QString holdPath;
+    bool holdFails = false;
+    QList<QPointer<GateReply>> held;
+
+    void hold(const QString &path, bool fails = false)
+    {
+        holdPath = path;
+        holdFails = fails;
+    }
+    int attempts(const QString &path) const { return propfinds.value(path); }
+    /// the held replies still waiting
+    int waiting() const
+    {
+        return std::count_if(held.cbegin(), held.cend(), [](const QPointer<GateReply> &reply) { return reply && !reply->isFinished(); });
+    }
+    void releaseAll()
+    {
+        const auto replies = held;
+        for (const auto &reply : replies) {
+            if (reply) {
+                reply->release();
+            }
+        }
+    }
+};
+
+ServerWatch &server()
+{
+    static ServerWatch watch;
+    return watch;
+}
+
+/// Runs the event loop for ms without delivering deferred deletes (QTest::qWait does), so that objects still being shut down stay inspectable.
+void spin(int ms)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(2);
+    }
+}
+
+/// Waits until the fake server has been quiet for a moment (the scans after a start are done).
+void settle()
+{
+    int seen = -1;
+    while (seen != server().requests) {
+        seen = server().requests;
+        spin(80);
+    }
+}
+
 /** Serves GET /graph/v1.0/me/drives with one project drive per entry, so the account's SpacesManager gets real spaces.
  *
  * Downloads report their progress.
@@ -94,6 +229,23 @@ bool serveDrives(Account *account, const QList<Drive> &drives)
     am->setOverride([am, json](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
         if (op == QNetworkAccessManager::GetOperation && request.url().path().endsWith(QLatin1String("/graph/v1.0/me/drives"))) {
             return new FakePayloadReply(op, request, json, am);
+        }
+        if (!getFilePathFromUrl(request.url()).isEmpty()) {
+            auto &watch = server();
+            ++watch.requests;
+            if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PROPFIND")) {
+                QString path = getFilePathFromUrl(request.url());
+                while (path.endsWith(QLatin1Char('/'))) {
+                    path.chop(1);
+                }
+                ++watch.propfinds[path];
+                if (!watch.holdPath.isEmpty() && path == watch.holdPath) {
+                    watch.holdPath.clear();
+                    auto *gate = new GateReply(am, op, request, watch.holdFails);
+                    watch.held.append(gate);
+                    return gate;
+                }
+            }
         }
         if (op == QNetworkAccessManager::GetOperation && !getFilePathFromUrl(request.url()).isEmpty()) {
             return new ProgressGetReply(am->currentRemoteState(), op, request, am);
@@ -276,6 +428,8 @@ class TestFpIntegration : public QObject
 
 private:
     QTemporaryDir _testRoot = TestUtils::createTempDir();
+    /// set by testAppQuit(), see init()
+    bool _quitEmitted = false;
 
     Folder *addFolder(AccountState *accountState, const QUrl &davUrl, const QString &spaceId, const QString &displayName)
     {
@@ -305,6 +459,15 @@ private Q_SLOTS:
     }
 
     void cleanupTestCase() { qunsetenv(testRootEnv); }
+
+    /** testAppQuit has to be the last test of the file: it shuts FolderMan down and emits aboutToQuit for good,
+     * after which no folder can be added any more. Declare new tests above it; this fails any that runs after it.
+     */
+    void init()
+    {
+        QVERIFY2(!_quitEmitted, "testAppQuit() shut the application down: it must be the last test of the file");
+        server() = {};
+    }
 
     /// Add a folder, list the domain, a Space and a paged folder, read a file, then a remote change reaches the change feed.
     void testReadPathEndToEnd()
@@ -541,11 +704,109 @@ private Q_SLOTS:
         QVERIFY(!host);
     }
 
-    /// Quitting the app: the domain is disconnected temporarily and kept, with its store.
-    void testAppQuit()
+    /// The server is down when the folder starts and keeps failing: the retry timer tries again, until the Space starts.
+    void testRetryTimerStartsTheSpace()
     {
         auto accountState = createDummyAccountWithFileSupport(remoteTree());
         Account *account = accountState->account();
+        // no drive list: no spaceChanged, the timer is the only thing that can start the Space again
+        QVERIFY(serveDrives(account, {}));
+        fakeAm(account)->errorPaths().insert(QStringLiteral("B"), 503);
+        fakeAm(account)->errorPaths().insert(QStringLiteral("B/"), 503);
+
+        Folder *folder = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("B")), QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QSignalSpy states(&folder->vfs(), &Vfs::backendStateChanged);
+        QTRY_VERIFY(folder->isReady());
+        QTRY_VERIFY(!states.isEmpty());
+        const auto lastState = [&] { return states.last().first().value<Vfs::BackendState>(); };
+        QCOMPARE(lastState(), Vfs::BackendState::Offline);
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        auto *controller = static_cast<DomainController *>(domain.controller.data());
+        BackendService *backend = domain.backend();
+        QCOMPARE(controller->startRetryInterval(), DomainController::defaultStartRetryInterval);
+
+        // a running timer is restarted with the new interval: failing attempts keep coming, the Space stays offline and unlisted
+        const int firstAttempts = server().attempts(QStringLiteral("B"));
+        QVERIFY(firstAttempts >= 1);
+        controller->setStartRetryInterval(std::chrono::milliseconds(20));
+        QTRY_VERIFY(server().attempts(QStringLiteral("B")) >= firstAttempts + 3);
+        QVERIFY(rootListing(backend).isEmpty());
+        QCOMPARE(lastState(), Vfs::BackendState::Offline);
+
+        // the server is back: the next attempt starts the Space, which is listed, reported idle and announced to the system
+        const int signalsBefore = domain.host()->calls().count(workingSetSignal());
+        fakeAm(account)->errorPaths().clear();
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        QTRY_COMPARE(lastState(), Vfs::BackendState::Idle);
+        QVERIFY(domain.host()->calls().count(workingSetSignal()) > signalsBefore);
+        const Item root = rootListing(backend).first();
+        QCOMPARE(root.name, QStringLiteral("Project"));
+        const auto listing = enumerate(backend, root.id);
+        QVERIFY(waitFor(listing));
+        QVERIFY(!listing->error);
+        QCOMPARE(names(listing->items), QStringList({QStringLiteral("project.txt")}));
+
+        // and the timer is done: no more attempts
+        spin(150);
+        const int settled = server().attempts(QStringLiteral("B"));
+        const int reports = states.size();
+        spin(150);
+        QCOMPARE(server().attempts(QStringLiteral("B")), settled);
+        QCOMPARE(states.size(), reports);
+        QCOMPARE(lastState(), Vfs::BackendState::Idle);
+    }
+
+    /// With the timer out of the way, the server announcing the Space again (spaceChanged) starts it.
+    void testSpaceChangedStartsTheSpace()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        const QUrl urlB = spaceUrl(account, QStringLiteral("B"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"1\"")}}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-b")));
+        fakeAm(account)->errorPaths().insert(QStringLiteral("B"), 503);
+        fakeAm(account)->errorPaths().insert(QStringLiteral("B/"), 503);
+
+        Folder *folder = addFolder(accountState.get(), urlB, QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QSignalSpy states(&folder->vfs(), &Vfs::backendStateChanged);
+        QTRY_VERIFY(folder->isReady());
+        QTRY_VERIFY(!states.isEmpty());
+        QCOMPARE(states.last().first().value<Vfs::BackendState>(), Vfs::BackendState::Offline);
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        static_cast<DomainController *>(domain.controller.data())->setStartRetryInterval(std::chrono::hours(1));
+
+        // the server is back, but nobody tells the Space
+        fakeAm(account)->errorPaths().clear();
+        const int attempts = server().attempts(QStringLiteral("B"));
+        spin(150);
+        QCOMPARE(server().attempts(QStringLiteral("B")), attempts);
+        QVERIFY(rootListing(backend).isEmpty());
+
+        // the drive list reports the Space changed: the Space starts
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"2\"")}}));
+        QSignalSpy spaceChanged(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(spaceChanged.size(), 1);
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        QTRY_COMPARE(states.last().first().value<Vfs::BackendState>(), Vfs::BackendState::Idle);
+        const auto listing = enumerate(backend, rootListing(backend).first().id);
+        QVERIFY(waitFor(listing));
+        QCOMPARE(names(listing->items), QStringList({QStringLiteral("project.txt")}));
+        QVERIFY(server().attempts(QStringLiteral("B")) > attempts);
+    }
+
+    /// Requests into a Space whose start is in flight answer ServerUnreachable without touching the network, then are served.
+    void testRequestsWaitForTheStart()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {}));
         Folder *folder = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("A")), QStringLiteral("space-a"), QStringLiteral("Personal"));
         QVERIFY(folder);
         QTRY_VERIFY(folder->isReady());
@@ -553,18 +814,242 @@ private Q_SLOTS:
         QVERIFY(domain.controller);
         BackendService *backend = domain.backend();
         QTRY_COMPARE(rootListing(backend).size(), 1);
+        const Item spaceRoot = rootListing(backend).first();
+        const auto top = enumerate(backend, spaceRoot.id);
+        QVERIFY(waitFor(top));
+        const Item docs = *byName(top->items, QStringLiteral("docs"));
+        const Item readme = *byName(top->items, QStringLiteral("readme.txt"));
+
+        // the Space is detached and attached again (as the folder's Vfs does on a restart); its start waits for the server
+        Vfs &vfs = folder->vfs();
+        const VfsSetupParams params = vfs.params();
+        QSignalSpy started(&vfs, &Vfs::started);
+        settle();
+        server().hold(QStringLiteral("A"));
+        vfs.stop();
+        vfs.start(params);
+        QCOMPARE(started.size(), 1);
+        QTRY_COMPARE(server().waiting(), 1);
+        const int requests = server().requests;
+
+        const auto lookup = itemFor(backend, readme.id);
+        QVERIFY(lookup->done);
+        QCOMPARE(lookup->error.code, ErrorCode::ServerUnreachable);
+        const auto listing = enumerate(backend, docs.id);
+        QVERIFY(listing->done);
+        QCOMPARE(listing->error.code, ErrorCode::ServerUnreachable);
+
+        const auto descriptor = [] { return ::open("/dev/null", O_RDONLY); };
+        const auto isOpen = [](int fd) { return fcntl(fd, F_GETFD) != -1; };
+        int fd = descriptor();
+        const auto fetched = fetch(backend, readme.id, fd, QStringLiteral("transfer-1"));
+        QVERIFY(fetched->done);
+        QCOMPARE(fetched->error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(!isOpen(fd));
+
+        Item itemTemplate;
+        itemTemplate.id = QStringLiteral("new-id");
+        itemTemplate.parentId = docs.id;
+        itemTemplate.name = QStringLiteral("new.txt");
+        Error result{ErrorCode::None, {}, {}};
+        fd = descriptor();
+        backend->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("transfer-2"),
+            [&](const Error &error, const Item &, quint64, bool) { result = error; });
+        QCOMPARE(result.code, ErrorCode::ServerUnreachable);
+        QVERIFY(!isOpen(fd));
+
+        Item changed = readme;
+        changed.name = QStringLiteral("renamed.txt");
+        result = {};
+        fd = descriptor();
+        backend->modifyItem(changed, {}, ItemField::Filename | ItemField::Contents, fd, 0, QStringLiteral("transfer-3"),
+            [&](const Error &error, const Item &, quint64, bool) { result = error; });
+        QCOMPARE(result.code, ErrorCode::ServerUnreachable);
+        QVERIFY(!isOpen(fd));
+
+        result = {};
+        backend->deleteItem(readme.id, {}, 0, [&](const Error &error) { result = error; });
+        QCOMPARE(result.code, ErrorCode::ServerUnreachable);
+        result = {};
+        backend->performAction(QStringLiteral("action"), {readme.id}, [&](const Error &error) { result = error; });
+        QCOMPARE(result.code, ErrorCode::ServerUnreachable);
+
+        // the domain's own answers stay: the Space is listed and its root is known
+        QCOMPARE(rootListing(backend), QList<Item>({spaceRoot}));
+        QVERIFY(!itemFor(backend, spaceRoot.id)->error);
+        QVERIFY(currentAnchor(backend)->anchor.size() > 0);
+        QCOMPARE(server().requests, requests);
+
+        // the server answers: the Space is started, and the same requests reach it (reading works, writing is not allowed yet)
+        server().releaseAll();
+        QTRY_VERIFY(itemFor(backend, readme.id)->error.code != ErrorCode::ServerUnreachable);
+        const auto served = itemFor(backend, readme.id);
+        QVERIFY(!served->error);
+        QCOMPARE(served->item, readme);
+        const auto served2 = enumerate(backend, docs.id);
+        QVERIFY(waitFor(served2));
+        QVERIFY(!served2->error);
+        QCOMPARE(served2->items.size(), SpaceBackend::DefaultPageSize);
+        QTemporaryFile target;
+        QVERIFY(target.open());
+        fd = ::open(QFile::encodeName(target.fileName()).constData(), O_WRONLY);
+        QVERIFY(fd >= 0);
+        const auto contents = fetch(backend, readme.id, fd, QStringLiteral("transfer-4"));
+        QVERIFY(waitFor(contents));
+        QVERIFY2(!contents->error, qPrintable(contents->error.message));
+        QVERIFY(target.seek(0));
+        QCOMPARE(target.readAll(), QByteArray(32, 'R'));
+
+        fd = descriptor();
+        result = {};
+        backend->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("transfer-5"),
+            [&](const Error &error, const Item &, quint64, bool) { result = error; });
+        QCOMPARE(result.code, ErrorCode::NotPermitted);
+        QVERIFY(!isOpen(fd));
+        result = {};
+        backend->deleteItem(readme.id, {}, 0, [&](const Error &error) { result = error; });
+        QCOMPARE(result.code, ErrorCode::NotPermitted);
+    }
+
+    /// The folder goes while its Space is still starting: the domain and the store go with it, and the start's end changes nothing.
+    void testRemovingTheFolderWhileTheSpaceStarts_data()
+    {
+        QTest::addColumn<bool>("fails");
+        QTest::addRow("server answers") << false;
+        QTest::addRow("server fails") << true;
+    }
+
+    void testRemovingTheFolderWhileTheSpaceStarts()
+    {
+        QFETCH(bool, fails);
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {}));
+        server().hold(QStringLiteral("B"), fails);
+        Folder *folder = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("B")), QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QTRY_COMPARE(server().waiting(), 1);
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        QPointer<QObject> controller = domain.controller;
+        QPointer<QObject> host = domain.host();
+        BackendService *backend = domain.backend();
+        QVERIFY(rootListing(backend).isEmpty());
+        QSignalSpy states(controller.data(), SIGNAL(spaceStateChanged(QString, OCC::Vfs::BackendState, QString)));
+        QVERIFY(states.isValid());
+
+        // the folder is removed at once: no row is left, the domain is removed and the store deleted
+        TestUtils::folderMan()->removeFolderFromGui(folder);
+        QCOMPARE(domain.host()->calls().filter(QStringLiteral("removeDomain(")), QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)")}));
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        QVERIFY(!QFileInfo::exists(domainRoot(account)));
+        const QStringList calls = domain.host()->calls();
+
+        // the held request was aborted with the Space; whatever the server does now is not heard
+        server().releaseAll();
+        spin(150);
+        QVERIFY(host);
+        QCOMPARE(domain.host()->calls(), calls);
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        QVERIFY(states.isEmpty());
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        QVERIFY(!host);
+    }
+
+    /// A start overtaken by a detach and a new attach: the old start's end (ServerUnreachable from stop()) is not the new Space's failure.
+    void testStaleStartDoesNotFailTheNewAttach()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {}));
+        server().hold(QStringLiteral("A"));
+        Folder *folder = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("A")), QStringLiteral("space-a"), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QTRY_COMPARE(server().waiting(), 1);
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        auto *controller = static_cast<DomainController *>(domain.controller.data());
+        controller->setStartRetryInterval(std::chrono::milliseconds(20));
+        QSignalSpy states(controller, SIGNAL(spaceStateChanged(QString, OCC::Vfs::BackendState, QString)));
+        QVERIFY(states.isValid());
+        QVERIFY(rootListing(backend).isEmpty());
+
+        // detach and attach again while the first start still waits: the second one is not held
+        Vfs &vfs = folder->vfs();
+        const VfsSetupParams params = vfs.params();
+        QSignalSpy started(&vfs, &Vfs::started);
+        vfs.stop();
+        vfs.start(params);
+        QCOMPARE(started.size(), 1);
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        const Item spaceRoot = rootListing(backend).first();
+        const auto top = enumerate(backend, spaceRoot.id);
+        QVERIFY(waitFor(top));
+        QVERIFY(!top->error);
+        QVERIFY(byName(top->items, QStringLiteral("readme.txt")));
+
+        // the old request ends: nothing is reported, nothing tried again, the Space is served
+        server().releaseAll();
+        spin(100);
+        const int settled = server().attempts(QStringLiteral("A"));
+        spin(150);
+        QCOMPARE(server().attempts(QStringLiteral("A")), settled);
+        // the new Space's own scans are Busy and Idle; the old start's end is neither Offline nor Error
+        for (const auto &state : std::as_const(states)) {
+            const auto backendState = state.at(1).value<Vfs::BackendState>();
+            QVERIFY2(backendState == Vfs::BackendState::Busy || backendState == Vfs::BackendState::Idle, qPrintable(state.at(2).toString()));
+        }
+        QCOMPARE(rootListing(backend).size(), 1);
+        const auto lookup = itemFor(backend, byName(top->items, QStringLiteral("readme.txt"))->id);
+        QVERIFY(waitFor(lookup));
+        QVERIFY(!lookup->error);
+    }
+
+    /** Quitting the app: the domain is disconnected temporarily and kept, with its store. A Space still starting is stopped.
+     *
+     * Keep this the last test of the file (see init()).
+     */
+    void testAppQuit()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {}));
+        Folder *folder = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("A")), QStringLiteral("space-a"), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        // a second Space whose start waits for the server
+        settle();
+        server().hold(QStringLiteral("B"));
+        Folder *starting = addFolder(accountState.get(), spaceUrl(account, QStringLiteral("B")), QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(starting);
+        QTRY_VERIFY(starting->isReady());
+        QTRY_COMPARE(server().waiting(), 1);
+        QCOMPARE(rootListing(backend).size(), 1);
         QPointer<QObject> host = domain.host();
         domain.host()->clearCalls();
 
         // as Application::slotCleanup() does first: the folders go (stopping their Vfs), then the quit reaches the plugin
         TestUtils::folderMan()->shutdown();
         QVERIFY(TestUtils::folderMan()->folders().isEmpty());
+        _quitEmitted = true;
         QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
         QVERIFY(host);
         QCOMPARE(domain.host()->calls(),
             QStringList({QStringLiteral("disconnectDomain(%1 is not running, temporary)").arg(Theme::instance()->appNameGUI()),
                 QStringLiteral("connectBackend(nullptr)")}));
         QVERIFY(!domain.host()->backend());
+        // the held start of the second Space ended with the quit: nothing it does afterwards reaches the system
+        server().releaseAll();
+        spin(100);
+        QCOMPARE(domain.host()->calls().size(), 2);
         // a late request is refused, nothing is removed
         const auto anchor = currentAnchor(backend);
         QVERIFY(anchor->done);
