@@ -217,6 +217,28 @@ final class MaterializedItemsTests: XCTestCase {
         XCTAssertEqual(second.materializedBatches.count, 0, "the rest never goes to the new connection: it would take the tail for the whole set")
     }
 
+    func testAConnectionReplacedBetweenTwoBatchesGetsNothingOfTheUpdate() async throws {
+        // batch 1 is acknowledged by the old connection; then the app connects anew, before batch 2
+        let first = MockBackend()
+        let (connection, _, _, _) = await makeConnectedBackend(first)
+        let second = MockBackend()
+        let items = MaterializedItems(backend: connection, enumerator: { FakeMaterializedEnumerator(count: 501) }, afterBatch: { index in
+            guard index == 0 else {
+                return
+            }
+            await connection.attach(BackendLink(channel: MockChannel(backend: second)))
+            _ = await waitUntil { await connection.isConnected && second.helloCount == 1 }
+        })
+
+        let done = expectation(description: "update completed")
+        items.update { done.fulfill() }
+        await fulfillment(of: [done], timeout: 3)
+
+        XCTAssertEqual(second.helloCount, 1, "the new connection was greeted between the batches")
+        XCTAssertEqual(batches(first), ["500"], "the old connection acknowledged the first batch")
+        XCTAssertEqual(second.materializedBatches.count, 0, "the rest of the update must not reach the new connection: it would take the tail for the whole set")
+    }
+
     func testACallPinnedToAReplacedConnectionNeverReachesTheNewOne() async throws {
         // what keeps an update's batches on one connection (the window between two batches can't be forced here)
         let first = MockBackend()

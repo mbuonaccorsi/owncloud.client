@@ -22,6 +22,8 @@ final class MaterializedItems: @unchecked Sendable {
 
     private let backend: BackendConnection
     private let enumerator: () throws -> NSFileProviderEnumerator
+    /// For tests: runs after each batch the app acknowledged (its index), before the next one is sent.
+    private let afterBatch: (@Sendable (Int) async -> Void)?
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "materialized")
 
     private let lock = NSLock()
@@ -31,9 +33,12 @@ final class MaterializedItems: @unchecked Sendable {
     private var queued: [() -> Void]?
 
     /// enumerator: a new enumerator of the materialised items (NSFileProviderManager.enumeratorForMaterializedItems()).
-    init(backend: BackendConnection, enumerator: @escaping () throws -> NSFileProviderEnumerator) {
+    /// afterBatch: nil in production (see the property).
+    init(backend: BackendConnection, enumerator: @escaping () throws -> NSFileProviderEnumerator,
+         afterBatch: (@Sendable (Int) async -> Void)? = nil) {
         self.backend = backend
         self.enumerator = enumerator
+        self.afterBatch = afterBatch
     }
 
     /// Reads the set and sends it, after any update still running; then calls completionHandler.
@@ -103,7 +108,10 @@ final class MaterializedItems: @unchecked Sendable {
         let batches = Self.batches(of: identifiers)
         do {
             let link = try await backend.greetedLink()
-            for batch in batches {
+            for (index, batch) in batches.enumerated() {
+                if index > 0 {
+                    await afterBatch?(index - 1)
+                }
                 try await backend.withBackend(on: link) { (proxy, finish: @escaping (Result<Void, Error>) -> Void) in
                     proxy.materializedItemsChanged(batch.identifiers, isLastBatch: batch.isLast) {
                         finish(.success(()))
