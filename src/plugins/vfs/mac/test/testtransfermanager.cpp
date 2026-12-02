@@ -622,6 +622,14 @@ public:
     {
     }
 
+    /** The requests whose reply the fault "reply lost" takes: a POST or PATCH, which FakeTus answers itself and so hands to
+     * lostReply at once. Not a HEAD (it changes nothing: a lost reply is a plain drop), and not what the FakeAM answers (the
+     * PUT, the SpacesManager's GET of the drives after a credential refresh): FakeTus never hands those to lostReply, and a
+     * fault armed there fell on the next reply FakeTus answered, another request's, turning e.g. a refused resumed PATCH into
+     * a dropped connection (testTusFuzzLosesOnlyRepliesFakeTusAnswers).
+     */
+    static bool losesReplyOf(const QByteArray &verb) { return verb == "POST" || verb == "PATCH"; }
+
     QString run(int steps)
     {
         _account = _accountState->account();
@@ -976,6 +984,11 @@ private:
             trace(QStringLiteral("  request %1 ...%2 offset %3 length %4").arg(QString::fromLatin1(verb), url.right(6), QString::fromLatin1(request.rawHeader("Upload-Offset")),
                 QString::fromLatin1(request.rawHeader("Content-Length"))));
         }
+        if (_lose != QNetworkReply::NoError) {
+            // a lost reply is armed only for a reply FakeTus answers, which takes it at once (losesReplyOf())
+            fail(QStringLiteral("the lost reply armed for an earlier request would fall on this %1 ...%2").arg(QString::fromLatin1(verb), url.right(6)));
+            _lose = QNetworkReply::NoError;
+        }
         if (_server->seen.size() > 30000 && !_runaway) {
             _runaway = true;
             fail(QStringLiteral("runaway: %1 requests").arg(_server->seen.size()));
@@ -1041,14 +1054,19 @@ private:
             trace(QStringLiteral("fault: %1 -> %2").arg(QString::fromLatin1(verb)).arg(status));
             return new FakeErrorReply(op, request, am, status);
         }
-        case 3:
+        case 3: {
             if (verb == "HEAD") {
                 return nullptr;
             }
-            // applied, the answer lost
-            _lose = _rng.bounded(2) ? QNetworkReply::TimeoutError : QNetworkReply::RemoteHostClosedError;
+            // applied, the answer lost (drawn for every other verb, as before)
+            const auto lost = _rng.bounded(2) ? QNetworkReply::TimeoutError : QNetworkReply::RemoteHostClosedError;
+            if (!losesReplyOf(verb)) {
+                return nullptr;
+            }
+            _lose = lost;
             trace(QStringLiteral("fault: reply to %1 lost").arg(QString::fromLatin1(verb)));
             return nullptr;
+        }
         case 4:
             if (_parked) {
                 return nullptr;
@@ -5320,6 +5338,64 @@ private Q_SLOTS:
         QCOMPARE(error.code, success ? ErrorCode::None : ErrorCode::CannotSynchronize);
         QTest::qWait(50);
         QCOMPARE(calls, 1);
+    }
+
+    // The fuzz loses only replies that FakeTus hands to lostReply, at once. Seed 10 under load: a lost reply armed for the
+    // SpacesManager's GET after a credential refresh (the FakeAM answers it) fell on the next reply FakeTus answered, the
+    // refusal of a resumed PATCH; the manager saw a dropped connection and rightly kept the row the model had marked refused.
+    void testTusFuzzLosesOnlyRepliesFakeTusAnswers()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        bool dropPatch = true;
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            if (verb == "PATCH" && std::exchange(dropPatch, false)) {
+                return failWith(QNetworkReply::RemoteHostClosedError, op, request, fakeAm(account));
+            }
+            return nullptr;
+        };
+        // the requests FakeTus handed to lostReply, by their index in seen
+        QList<qsizetype> handed;
+        server.lostReply = [&](const QByteArray &, QNetworkAccessManager::Operation, const QNetworkRequest &) -> QNetworkReply * {
+            handed.append(server.seen.size() - 1);
+            return nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [unused, path] = newSource(content);
+        ::close(unused);
+
+        // POST, a dropped PATCH; the resume: HEAD, PATCHes
+        QCOMPARE(uploadFile(manager, account, QStringLiteral("big.bin"), path).error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(!uploadFile(manager, account, QStringLiteral("big.bin"), path).error);
+        // a PUT: no parent, not resumable
+        QVERIFY(!uploadFile(manager, account, QStringLiteral("small.bin"), path, 1700000000, std::nullopt, false, QString()).error);
+        // a credential refresh: the SpacesManager GETs the drives
+        Q_EMIT account->credentials()->fetched();
+        const auto indexOf = [&](const QByteArray &verb) {
+            const auto it = std::find_if(server.seen.cbegin(), server.seen.cend(), [&](const FakeTus::Seen &s) { return s.verb == verb; });
+            return it == server.seen.cend() ? qsizetype(-1) : qsizetype(it - server.seen.cbegin());
+        };
+        QTRY_VERIFY(indexOf("GET") >= 0);
+
+        for (const QByteArray &verb : {QByteArrayLiteral("POST"), QByteArrayLiteral("HEAD"), QByteArrayLiteral("PATCH"), QByteArrayLiteral("PUT")}) {
+            QVERIFY2(indexOf(verb) >= 0, verb.constData());
+        }
+        for (qsizetype i = 0; i < server.seen.size(); ++i) {
+            const QByteArray &verb = server.seen.at(i).verb;
+            if (TusFuzz::losesReplyOf(verb)) {
+                QVERIFY2(handed.contains(i), qPrintable(QStringLiteral("%1 #%2 was not handed to lostReply").arg(QString::fromLatin1(verb)).arg(i)));
+            }
+        }
+        // what the FakeAM answers never reaches lostReply: a fault armed there would wait for another request's reply
+        QVERIFY(!TusFuzz::losesReplyOf("GET"));
+        QVERIFY(!TusFuzz::losesReplyOf("PUT"));
+        QVERIFY(!handed.contains(indexOf("GET")));
+        QVERIFY(!handed.contains(indexOf("PUT")));
     }
 
     // Seeded randomised TUS uploads against the model of TusFuzz; OC_FP_TUS_FUZZ_SEEDS (count), OC_FP_TUS_FUZZ_FIRST_SEED and
