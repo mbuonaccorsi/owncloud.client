@@ -209,7 +209,7 @@ Rebuild `build-dev`, sign, install. Scripted matrix with the probe: list, read, 
 8. EXISTS-filtered planned lists silently skip unplanned file names; implementers must report new file names.
 
 ## Deliberately not doing
-Plan §9 in full; release signing, notarisation, Craft, Sparkle, upstream RFC (plan §11.6); automatic orphan-domain cleanup; an "is anything unsynced?" query before FP → Off (removal uses `preserveDirtyUserData` and shows the preserved location); changing `bestAvailableVfsMode()`, `theme.cpp:182`, `discoveryphase.cpp`, `accountmanager.cpp`; moving the backend off the GUI thread; committing `branding/`; `BUILD_FILE_PROVIDER` ON by default.
+Plan §9 in full (W5-E added package upload, download resume, mixed accounts, Busy progress display and orphan-domain cleanup there); release signing, notarisation, Craft, Sparkle, upstream RFC (plan §11.6); an "is anything unsynced?" query before FP → Off (removal uses `preserveDirtyUserData` and shows the preserved location); changing `bestAvailableVfsMode()`, `theme.cpp:182`, `discoveryphase.cpp`, `accountmanager.cpp`; moving the backend off the GUI thread; committing `branding/`; `BUILD_FILE_PROVIDER` ON by default.
 
 ## W0 contract decisions and review rulings
 
