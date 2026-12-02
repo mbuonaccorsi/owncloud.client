@@ -6,20 +6,28 @@
 #import "xpcbackendadapter_mac.h"
 
 #import <FileProvider/FileProvider.h>
+#import <FinderSync/FinderSync.h>
 #import <Foundation/Foundation.h>
 
 #include "theme.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QLoggingCategory>
 #include <QPointer>
+#include <QProcess>
 #include <QTimer>
 
 #include <notify.h>
 
 #include <array>
 #include <chrono>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 using namespace OCC;
@@ -37,18 +45,70 @@ constexpr std::array<std::chrono::seconds, maxDialAttempts - 1> retryDelays = {1
 /// OC_FP_TEAM_ID is empty for ad hoc builds.
 constexpr bool hasTeam = sizeof(OC_FP_TEAM_ID) > 1;
 
+/// NSFileProviderErrorApplicationExtensionNotFound, named in the SDK from macOS 15 on.
+constexpr NSInteger applicationExtensionNotFound = -2014;
+
+/// A registration command that hasn't finished by then is killed.
+constexpr auto commandTimeout = 60s;
+
+const QString pluginkitPath = QStringLiteral("/usr/bin/pluginkit");
+/// The official client's bundle id, which worktree builds carry too.
+const QString stockBundleId = QStringLiteral("com.owncloud.desktopclient");
+const QString lsregisterPath = QStringLiteral("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister");
+
 MacFileProviderHostSeam &seam()
 {
     static MacFileProviderHostSeam instance;
     return instance;
 }
 
-/// Posts call to the Qt main thread; dropped when there is no application any more.
+/** The application postToMainThread() posts to, guarded against its destruction.
+ *
+ * System completion handlers run on other queues and may arrive while ~QCoreApplication
+ * runs, so checking QCoreApplication::instance() and posting to it can't be done safely
+ * there. guardApplication() records the application and registers a post routine, which
+ * ~QCoreApplication calls first: from then on nothing is posted. It runs as a startup
+ * function of every QCoreApplication (and at once when this code is loaded with a plugin
+ * into a running one), and again in every MacFileProviderHost constructor.
+ */
+struct ApplicationGuard
+{
+    std::mutex mutex;
+    QCoreApplication *app = nullptr;
+};
+
+ApplicationGuard &applicationGuard()
+{
+    // never destroyed: a system queue may still call postToMainThread() during static destruction
+    static auto *instance = new ApplicationGuard;
+    return *instance;
+}
+
+void applicationGoing()
+{
+    std::lock_guard lock(applicationGuard().mutex);
+    applicationGuard().app = nullptr;
+}
+
+/// Main thread: postToMainThread() posts to the running application until its destructor starts.
+void guardApplication()
+{
+    QCoreApplication *app = QCoreApplication::instance();
+    {
+        std::lock_guard lock(applicationGuard().mutex);
+        if (!app || applicationGuard().app == app) {
+            return;
+        }
+        applicationGuard().app = app;
+    }
+    qAddPostRoutine(applicationGoing);
+}
+
+Q_COREAPP_STARTUP_FUNCTION(guardApplication)
+
 void onMainThread(std::function<void()> call)
 {
-    if (auto *app = QCoreApplication::instance()) {
-        QMetaObject::invokeMethod(app, std::move(call), Qt::QueuedConnection);
-    }
+    postToMainThread(std::move(call));
 }
 
 NSError *hostError(const QString &message)
@@ -117,45 +177,243 @@ NSString *peerRequirement()
                      @OC_FP_EXTENSION_BUNDLE_ID, @OC_FP_TEAM_ID];
 }
 
-/// The fallback route: the extension's service on the user-visible root URL.
-void connectViaUserVisibleUrl(NSFileProviderManager *manager, NSString *serviceName, NSError *primaryError, MacFileProviderHostSeam::ConnectionDone done)
+/// The app bundle the extension belongs to.
+QString appBundlePath()
 {
-    onMainThread([primaryError] {
-        qCInfo(lcFpHost) << "No connection from NSFileProviderManager's service:" << describe(primaryError) << "- trying the user-visible URL";
-    });
-    [manager getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier completionHandler:^(NSURL *url, NSError *urlError) {
-        if (!url) {
-            done(nil, urlError ? urlError : primaryError, "user-visible URL");
+    const QString path = !seam().appBundlePath.isEmpty() ? seam().appBundlePath : QString::fromNSString([NSBundle mainBundle].bundlePath);
+    return path.endsWith(QLatin1Char('/')) ? path.chopped(1) : path;
+}
+
+QString extensionPath()
+{
+    return appBundlePath() + QStringLiteral("/Contents/PlugIns/FileProviderExt.appex");
+}
+
+/// CFBundleIdentifier of the app bundle; empty when unreadable.
+QString appBundleIdentifier()
+{
+    const QString path = appBundlePath() + QStringLiteral("/Contents/Info.plist");
+    NSURL *plist = [NSURL fileURLWithPath:path.toNSString()];
+    id identifier = [NSDictionary dictionaryWithContentsOfURL:plist error:nil][@"CFBundleIdentifier"];
+    return [identifier isKindOfClass:[NSString class]] ? QString::fromNSString(identifier) : QString();
+}
+
+/// The app bundle is installed: it lies in /Applications or ~/Applications (the seam's applicationDirs in tests).
+bool isInstalled()
+{
+    const QStringList dirs = !seam().applicationDirs.isEmpty()
+        ? seam().applicationDirs
+        : QStringList{QStringLiteral("/Applications"), QDir::homePath() + QStringLiteral("/Applications")};
+    const QString bundle = QFileInfo(appBundlePath()).canonicalFilePath();
+    if (bundle.isEmpty()) {
+        return false;
+    }
+    for (const QString &dir : dirs) {
+        const QString canonicalDir = QFileInfo(dir).canonicalFilePath();
+        if (!canonicalDir.isEmpty() && bundle.startsWith(canonicalDir + QLatin1Char('/'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Whether a failed addDomain may be repaired with lsregister -f -R on the app bundle.
+ *
+ * Only for an installed app with the extension: lsregister on a build directory would
+ * re-register its extensions (Finder Sync too) under the bundle id of an installed client.
+ */
+bool mayRepairRegistration()
+{
+    if (!QFileInfo(extensionPath()).isDir()) {
+        return false;
+    }
+    if (!isInstalled()) {
+        qCWarning(lcFpHost) << "Not registering" << appBundlePath() << "with lsregister: it isn't installed in /Applications or ~/Applications";
+        return false;
+    }
+    return true;
+}
+
+/// FP -2001 (provider not found) or -2014 (application extension not found), also as the underlying error: fileproviderd doesn't know the extension.
+bool isExtensionNotFound(NSError *error)
+{
+    for (int depth = 0; error && depth < 4; ++depth) {
+        if ([error.domain isEqualToString:NSFileProviderErrorDomain]
+            && (error.code == NSFileProviderErrorProviderNotFound || error.code == applicationExtensionNotFound)) {
+            return true;
+        }
+        id underlying = error.userInfo[NSUnderlyingErrorKey];
+        error = [underlying isKindOfClass:[NSError class]] ? underlying : nil;
+    }
+    return false;
+}
+
+/// Runs program with QProcess, without waiting for it; done is called once, on the main thread.
+void runProcess(const QString &program, const QStringList &arguments, MacFileProviderHostSeam::CommandDone done)
+{
+    auto *process = new QProcess;
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    auto finished = std::make_shared<bool>(false);
+    auto finish = [process, done, finished](int exitCode) {
+        if (std::exchange(*finished, true)) {
             return;
         }
-        const BOOL scoped = [url startAccessingSecurityScopedResource];
-        [[NSFileManager defaultManager]
-            getFileProviderServicesForItemAtURL:url
-                              completionHandler:^(NSDictionary<NSFileProviderServiceName, NSFileProviderService *> *services, NSError *servicesError) {
-                                  NSFileProviderService *service = services[serviceName];
-                                  if (!service) {
-                                      if (scoped) {
-                                          [url stopAccessingSecurityScopedResource];
-                                      }
-                                      done(nil, servicesError ? servicesError : hostError(QStringLiteral("The extension offers no service %1").arg(QString::fromNSString(serviceName))),
-                                          "user-visible URL");
-                                      return;
-                                  }
-                                  [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection *connection, NSError *connectionError) {
-                                      if (scoped) {
-                                          [url stopAccessingSecurityScopedResource];
-                                      }
-                                      done(connection, connectionError, "user-visible URL");
-                                  }];
-                              }];
-    }];
+        const QString output = QString::fromLocal8Bit(process->readAll()).trimmed();
+        process->deleteLater();
+        done(exitCode, output);
+    };
+    QObject::connect(process, &QProcess::finished, process, [finish](int exitCode, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit ? exitCode : -1);
+    });
+    QObject::connect(process, &QProcess::errorOccurred, process, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            finish(-1);
+        }
+    });
+    QTimer::singleShot(commandTimeout, process, [process] {
+        qCWarning(lcFpHost) << process->program() << "did not finish within" << commandTimeout.count() << "s: killing it";
+        process->kill();
+    });
+    process->start(program, arguments);
+}
+
+/// Registering the extension with the system: once per process, and repairs. Main thread only.
+struct Registration
+{
+    /// Bumped by setMacFileProviderHostSeam(): commands started before then are not followed up.
+    quint64 epoch = 0;
+    /// pluginkit -a ran (whatever its result), or there is no extension to register.
+    bool registered = false;
+    bool registering = false;
+    std::vector<std::function<void()>> waitingForRegistration;
+    bool repairing = false;
+    std::vector<std::function<void()>> waitingForRepair;
+};
+
+Registration &registration()
+{
+    static Registration instance;
+    return instance;
+}
+
+/// Logs program, runs it, logs the result, then calls next (on the main thread).
+void runRegistrationCommand(const QString &program, const QStringList &arguments, std::function<void()> next)
+{
+    const QString command = QFileInfo(program).fileName() + QLatin1Char(' ') + arguments.join(QLatin1Char(' '));
+    qCInfo(lcFpHost).noquote() << "Registering the File Provider extension:" << command;
+    const quint64 epoch = registration().epoch;
+    MacFileProviderHostSeam::CommandDone done = [command, next, epoch](int exitCode, const QString &output) {
+        if (exitCode == 0) {
+            qCInfo(lcFpHost).noquote() << command << "succeeded" << output;
+        } else {
+            qCWarning(lcFpHost).noquote() << command << "failed with exit code" << exitCode << output;
+        }
+        if (registration().epoch == epoch) {
+            next();
+        }
+    };
+    if (seam().runCommand) {
+        seam().runCommand(program, arguments, done);
+    } else {
+        runProcess(program, arguments, done);
+    }
+}
+
+/** Calls next once the extension is registered: the first call of the process runs pluginkit -a.
+ *
+ * A copy of the app made with ditto is unknown to pluginkit until LaunchServices launched it,
+ * and fileproviderd then fails addDomain with FP -2001 (underlying -2014).
+ */
+void ensureRegistered(std::function<void()> next)
+{
+    auto &r = registration();
+    if (r.registered) {
+        next();
+        return;
+    }
+    r.waitingForRegistration.push_back(std::move(next));
+    if (r.registering) {
+        return;
+    }
+    r.registering = true;
+    auto finish = [] {
+        auto &r = registration();
+        r.registering = false;
+        r.registered = true;
+        for (const auto &waiting : std::exchange(r.waitingForRegistration, {})) {
+            waiting();
+        }
+    };
+    const QString appex = extensionPath();
+    if (!QFileInfo(appex).isDir()) {
+        qCWarning(lcFpHost) << "No File Provider extension at" << appex << "- not registering it";
+        finish();
+        return;
+    }
+    if (!isInstalled() && appBundleIdentifier() == stockBundleId) {
+        // a worktree build run from its build directory: pluginkit would point the official client's id at this copy
+        qCWarning(lcFpHost) << "Not registering the File Provider extension of" << appBundlePath() << ": it has the stock bundle id" << stockBundleId
+                            << "and isn't installed in /Applications or ~/Applications";
+        finish();
+        return;
+    }
+    runRegistrationCommand(pluginkitPath, {QStringLiteral("-a"), appex}, finish);
+}
+
+/// After FP -2001/-2014 despite ensureRegistered(), when mayRepairRegistration(): lsregister -f -R on the app,
+/// pluginkit -a again, then next. Concurrent repairs share one run.
+void repairRegistration(std::function<void()> next)
+{
+    auto &r = registration();
+    r.waitingForRepair.push_back(std::move(next));
+    if (r.repairing) {
+        return;
+    }
+    r.repairing = true;
+    auto finish = [] {
+        auto &r = registration();
+        r.repairing = false;
+        for (const auto &waiting : std::exchange(r.waitingForRepair, {})) {
+            waiting();
+        }
+    };
+    const QString appex = extensionPath();
+    runRegistrationCommand(lsregisterPath, {QStringLiteral("-f"), QStringLiteral("-R"), appBundlePath()}, [appex, finish] {
+        runRegistrationCommand(pluginkitPath, {QStringLiteral("-a"), appex}, finish);
+    });
+}
+
+/// FIFinderSyncController, from FinderSync.framework, which the plugin doesn't link: loaded on first use.
+Class finderSyncControllerClass()
+{
+    if (Class controller = NSClassFromString(@"FIFinderSyncController")) {
+        return controller;
+    }
+    NSBundle *framework = [NSBundle bundleWithPath:@"/System/Library/Frameworks/FinderSync.framework"];
+    NSError *error = nil;
+    if (![framework loadAndReturnError:&error]) {
+        qCWarning(lcFpHost) << "Could not load FinderSync.framework:" << describe(error);
+        return Nil;
+    }
+    return NSClassFromString(@"FIFinderSyncController");
 }
 
 } // namespace
 
+void OCC::FileProvider::postToMainThread(std::function<void()> call)
+{
+    std::lock_guard lock(applicationGuard().mutex);
+    if (QCoreApplication *app = applicationGuard().app) {
+        QMetaObject::invokeMethod(app, std::move(call), Qt::QueuedConnection);
+    }
+}
+
 void OCC::FileProvider::setMacFileProviderHostSeam(MacFileProviderHostSeam newSeam)
 {
     seam() = std::move(newSeam);
+    const quint64 epoch = registration().epoch;
+    registration() = {};
+    registration().epoch = epoch + 1;
 }
 
 struct MacFileProviderHost::Private
@@ -183,6 +441,17 @@ struct MacFileProviderHost::Private
 
     QTimer retryTimer;
     int bellToken = NOTIFY_TOKEN_INVALID;
+
+    /// The NSFileProviderDomainDidChange observer, after the first successful addDomain.
+    id domainObserver = nil;
+    /// The last reading of userEnabled while the domain was added; none before the first.
+    std::optional<bool> userEnabled;
+    /// A reading after NSFileProviderDomainDidChange is in flight; another change came in meanwhile.
+    bool readingUserEnabled = false;
+    bool readUserEnabledAgain = false;
+    /// Readings are numbered when they start; one older than the last applied is dropped (replies may arrive out of order).
+    quint64 userEnabledReadings = 0;
+    quint64 userEnabledApplied = 0;
 
     void stopBell()
     {
@@ -227,7 +496,7 @@ struct MacFileProviderHost::Private
         }];
     }
 
-    /// Ruling 1: NSFileProviderManager's service on the root container first, the user-visible URL as fallback.
+    /// Ruling 1, confirmed by Live Gate L0: NSFileProviderManager's service on the root container (no other route).
     static void obtainSystemConnection(MacFileProviderHost *q, MacFileProviderHostSeam::ConnectionDone done)
     {
         withManager(q, [done](NSFileProviderManager *manager, NSError *error) {
@@ -240,19 +509,101 @@ struct MacFileProviderHost::Private
                          itemIdentifier:NSFileProviderRootContainerItemIdentifier
                       completionHandler:^(NSFileProviderService *service, NSError *serviceError) {
                           if (!service) {
-                              connectViaUserVisibleUrl(manager, serviceName,
-                                  serviceError ? serviceError : hostError(QStringLiteral("No service %1").arg(QString::fromNSString(serviceName))), done);
+                              done(nil, serviceError ? serviceError : hostError(QStringLiteral("No service %1").arg(QString::fromNSString(serviceName))),
+                                  "NSFileProviderManager service");
                               return;
                           }
                           [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection *connection, NSError *connectionError) {
-                              if (connection) {
-                                  done(connection, nil, "NSFileProviderManager service");
-                              } else {
-                                  connectViaUserVisibleUrl(manager, serviceName, connectionError, done);
-                              }
+                              done(connection, connection ? nil : connectionError, "NSFileProviderManager service");
                           }];
                       }];
         });
+    }
+
+    /// Adds domain, through the seam or the system; on FP -2001/-2014 and mayRepair, repairs the registration and tries once more.
+    static void addSystemDomain(QPointer<MacFileProviderHost> host, NSFileProviderDomain *domain, bool mayRepair, std::function<void(const QString &error)> completion)
+    {
+        if (!host) {
+            // gone while the registration ran: a domain added now would outlive its account
+            qCInfo(lcFpHost) << "Not adding domain" << QString::fromNSString(domain.identifier) << ": its host was destroyed";
+            completion(QStringLiteral("The File Provider host was destroyed before the domain was added"));
+            return;
+        }
+        auto done = [host, domain, mayRepair, completion](NSError *error) {
+            onMainThread([host, domain, mayRepair, completion, error] {
+                if (error && mayRepair && isExtensionNotFound(error) && mayRepairRegistration()) {
+                    qCWarning(lcFpHost) << "Adding the domain failed:" << describe(error) << "- registering the app and its extension again, then retrying once";
+                    repairRegistration([host, domain, completion] { addSystemDomain(host, domain, false, completion); });
+                    return;
+                }
+                const QString message = describe(error);
+                if (!message.isEmpty()) {
+                    qCWarning(lcFpHost) << "Adding the domain failed:" << message;
+                } else if (host) {
+                    host->d->domain = domain;
+                    host->d->removed = false;
+                    observeDomainChanges(host);
+                }
+                completion(message);
+            });
+        };
+        if (seam().addDomain) {
+            seam().addDomain(domain, done);
+        } else {
+            [NSFileProviderManager addDomain:domain completionHandler:^(NSError *error) {
+                done(error);
+            }];
+        }
+    }
+
+    /// Reads userEnabled of domainId through the seam or the system's domain list; callback on the main thread.
+    static void readUserEnabled(const QString &domainId, std::function<void(const QString &error, bool enabled)> callback)
+    {
+        auto done = [domainId, callback](NSError *error, bool found, bool enabled) {
+            onMainThread([domainId, callback, error, found, enabled] {
+                if (!found) {
+                    callback(error ? describe(error) : QStringLiteral("The File Provider domain %1 is not registered").arg(domainId), false);
+                    return;
+                }
+                callback({}, enabled);
+            });
+        };
+        if (seam().readUserEnabled) {
+            seam().readUserEnabled(domainId, done);
+            return;
+        }
+        NSString *identifier = domainId.toNSString();
+        // fresh from the daemon: the NSFileProviderDomain kept since addDomain is a snapshot
+        [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *error) {
+            for (NSFileProviderDomain *domain in domains) {
+                if ([domain.identifier isEqualToString:identifier]) {
+                    done(nil, true, domain.userEnabled);
+                    return;
+                }
+            }
+            done(error, false, false);
+        }];
+    }
+
+    /// Follows NSFileProviderDomainDidChange from now on, and takes the first reading of userEnabled.
+    static void observeDomainChanges(MacFileProviderHost *q)
+    {
+        auto *d = q->d.get();
+        if (!d->domainObserver) {
+            QPointer<MacFileProviderHost> host(q);
+            d->domainObserver = [[NSNotificationCenter defaultCenter] addObserverForName:NSFileProviderDomainDidChange
+                                                                                  object:nil
+                                                                                   queue:nil
+                                                                              usingBlock:^(NSNotification *) {
+                                                                                  onMainThread([host] {
+                                                                                      if (host) {
+                                                                                          host->refreshUserEnabled();
+                                                                                      }
+                                                                                  });
+                                                                              }];
+        }
+        // also makes the system post the notification at all: it does so only after a domain listing
+        q->refreshUserEnabled();
     }
 
     /// Serves the adapter on a connection from the extension's service and pings it.
@@ -312,6 +663,7 @@ MacFileProviderHost::MacFileProviderHost(const QString &domainId, QObject *paren
     , d(std::make_unique<Private>())
 {
     d->domainId = domainId;
+    guardApplication();
     d->retryTimer.setSingleShot(true);
     // a coarse timer may fire up to 5 % early
     d->retryTimer.setTimerType(Qt::PreciseTimer);
@@ -320,6 +672,9 @@ MacFileProviderHost::MacFileProviderHost(const QString &domainId, QObject *paren
 
 MacFileProviderHost::~MacFileProviderHost()
 {
+    if (d->domainObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:d->domainObserver];
+    }
     d->stopBell();
     // calls already posted by the adapter answer ServerUnreachable from now on
     [d->adapter setBackend:nullptr];
@@ -336,18 +691,7 @@ void MacFileProviderHost::addDomain(const QString &displayName, std::function<vo
     }
     NSFileProviderDomain *domain = [[NSFileProviderDomain alloc] initWithIdentifier:d->domainId.toNSString() displayName:displayName.toNSString()];
     QPointer<MacFileProviderHost> host(this);
-    [NSFileProviderManager addDomain:domain completionHandler:^(NSError *error) {
-        onMainThread([host, domain, error, completion] {
-            const QString message = describe(error);
-            if (!message.isEmpty()) {
-                qCWarning(lcFpHost) << "Adding the domain failed:" << message;
-            } else if (host) {
-                host->d->domain = domain;
-                host->d->removed = false;
-            }
-            completion(message);
-        });
-    }];
+    ensureRegistered([host, domain, completion] { Private::addSystemDomain(host, domain, true, completion); });
 }
 
 void MacFileProviderHost::removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion)
@@ -378,6 +722,7 @@ void MacFileProviderHost::removeDomain(RemovalMode mode, std::function<void(cons
         if (host) {
             if (message.isEmpty()) {
                 host->d->domain = nil;
+                host->d->userEnabled.reset();
             } else {
                 qCWarning(lcFpHost) << "Removing the domain failed:" << message;
                 host->d->removed = false;
@@ -431,6 +776,38 @@ void MacFileProviderHost::domainRootPath(std::function<void(const QString &error
             });
         }];
     });
+}
+
+void MacFileProviderHost::domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion)
+{
+    if (!isSinglePathComponent(d->domainId)) {
+        completion(invalidDomainIdError(d->domainId), false);
+        return;
+    }
+    QPointer<MacFileProviderHost> host(this);
+    const quint64 reading = ++d->userEnabledReadings;
+    Private::readUserEnabled(d->domainId, [host, completion, reading](const QString &error, bool enabled) {
+        completion(error, enabled);
+        if (host && error.isEmpty()) {
+            // last: may emit domainUserEnabledChanged()
+            host->userEnabledRead(reading, enabled);
+        }
+    });
+}
+
+void MacFileProviderHost::openProviderSettings()
+{
+    if (seam().openProviderSettings) {
+        seam().openProviderSettings();
+        return;
+    }
+    Class controller = finderSyncControllerClass();
+    if (!controller) {
+        qCWarning(lcFpHost) << "Cannot show the extension settings";
+        return;
+    }
+    qCInfo(lcFpHost) << "Showing the extension settings";
+    [controller showExtensionManagementInterface];
 }
 
 void MacFileProviderHost::connectBackend(BackendService *backend)
@@ -692,6 +1069,59 @@ void MacFileProviderHost::connectionLost(quint64 generation, const char *how)
     qCInfo(lcFpHost) << "The connection to the extension was" << how << "- waiting for the next bell";
     // last: emits backendDisconnected()
     dropConnection();
+}
+
+void MacFileProviderHost::userEnabledRead(quint64 reading, bool enabled)
+{
+    if (!d->domain) {
+        // not added (or removed meanwhile): no baseline to compare with
+        return;
+    }
+    if (reading <= d->userEnabledApplied) {
+        // a later reading already arrived: this one is older news
+        return;
+    }
+    d->userEnabledApplied = reading;
+    const std::optional<bool> previous = std::exchange(d->userEnabled, enabled);
+    if (previous == enabled) {
+        return;
+    }
+    if (enabled) {
+        qCInfo(lcFpHost) << "Domain" << d->domainId << "is switched on";
+    } else {
+        qCWarning(lcFpHost) << "Domain" << d->domainId
+                            << "is switched off by the user: nothing syncs until it is switched on in "
+                               "System Settings > General > Login Items & Extensions > File Providers";
+    }
+    if (previous) {
+        Q_EMIT domainUserEnabledChanged(enabled);
+    }
+}
+
+void MacFileProviderHost::refreshUserEnabled()
+{
+    if (d->readingUserEnabled) {
+        d->readUserEnabledAgain = true;
+        return;
+    }
+    d->readingUserEnabled = true;
+    QPointer<MacFileProviderHost> host(this);
+    const quint64 reading = ++d->userEnabledReadings;
+    Private::readUserEnabled(d->domainId, [host, reading](const QString &error, bool enabled) {
+        if (!host) {
+            return;
+        }
+        host->d->readingUserEnabled = false;
+        if (std::exchange(host->d->readUserEnabledAgain, false)) {
+            host->refreshUserEnabled();
+        }
+        if (!error.isEmpty()) {
+            qCInfo(lcFpHost) << "Could not read whether the user switched the domain on:" << error;
+            return;
+        }
+        // last: may emit domainUserEnabledChanged()
+        host->userEnabledRead(reading, enabled);
+    });
 }
 
 void MacFileProviderHost::dropConnection()

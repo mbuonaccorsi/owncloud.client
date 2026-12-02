@@ -17,7 +17,10 @@
 # a probe not signed as the app, and a probe that is already running.
 #
 # Steps (each PASS/FAIL/SKIP, with a per-step timeout):
-#   1  start the probe (--static), wait for ROOT_PATH
+#   1  start the probe (--static), wait for ROOT_PATH and DOMAIN_USER_ENABLED; when the probe
+#      reports DOMAIN_USER_DISABLED (macOS starts third-party providers switched off, and every
+#      access then times out), step 1 fails at once with how to switch the provider on, and
+#      steps 2-8 are skipped
 #   2  ls the domain root: lists probe
 #   3  ls root/probe: lists hello.txt and unlisted
 #   4  cat root/probe/hello.txt: the probe's bytes
@@ -38,7 +41,10 @@
 # Duration: a passing run takes a few minutes. The worst case, every step running into its
 # timeout, three removal tries and a slow log capture, is about 23 minutes.
 #
-# The script runs only the probe and ls/cat: it never starts the app and never runs pluginkit.
+# The script runs only the probe and ls/cat: it never starts the app and never runs pluginkit
+# itself. The probe's host registers the extension the way the app does (pluginkit -a before its
+# first addDomain; lsregister -f -R and pluginkit -a again when addDomain fails with FP -2001/-2014),
+# so a fresh ditto copy needs no manual registration; the report shows those steps.
 # Run it from a normal Terminal session (not a sandboxed one): it needs ~/Library/CloudStorage,
 # the File Provider daemon and the unified log. A permission dialog may appear on screen (TCC),
 # most likely at the first access (step 2, which waits up to 180 s for it): click Allow, and
@@ -64,6 +70,7 @@ STOCK_ID=com.owncloud.desktopclient
 
 # timeouts, seconds
 T_ROOT_PATH=60     # step 1: the first addDomain may take a while
+T_USER_ENABLED=10  # step 1: DOMAIN_USER_ENABLED/DISABLED, after ROOT_PATH
 T_FIRST_LS=180     # step 2: the first access may wait for a TCC dialog
 T_SLOW_FIRST_LS=10 # step 2 taking longer is reported (a dialog, or a slow first enumeration)
 T_LS=60
@@ -183,6 +190,7 @@ printf '%s\n' "$HELLO_CONTENTS" > "$out/hello.expected"
 
 RC=0; LINE=""
 probe_pid=""; probe_out=""; probe_err=""; probe_run=0; probe_started=0
+user_disabled=0        # step 1: the probe reported DOMAIN_USER_DISABLED
 stuck=""               # pids that survived SIGKILL (blocked in the kernel)
 domain_removed=0; root=""
 removal=""             # removed | absent | uncertain | failed, after remove_domain
@@ -363,12 +371,12 @@ finish() {
     grep -E 'FileProviderExt' "$out/log-fileprovider.txt" 2>/dev/null | grep -iE 'error|fail|denied|refus|invalid' | head -20 | sed 's/^/     /' | tee -a "$report"
 
     say ""
-    say "== Dial routes and bell (probe stderr)"
+    say "== Registration, user switch, dial routes and bell (probe stderr)"
     local f
     for f in "$out"/probe-*.err; do
         [ -f "$f" ] || continue
         note "$(basename "$f"):"
-        grep -E 'Got a connection to the extension through|No connection from NSFileProviderManager|Dialling the extension|rang the bell|Connecting to the extension failed|code signature is not checked|Connected to the extension' "$f" \
+        grep -E 'Registering the File Provider extension|pluginkit -a|lsregister -f|No File Provider extension at|registering the app and its extension again|Adding the domain failed|is switched (on|off)|Got a connection to the extension through|Dialling the extension|rang the bell|Connecting to the extension failed|code signature is not checked|Connected to the extension' "$f" \
             | sed 's/^/     /' | tee -a "$report"
     done
 
@@ -399,19 +407,40 @@ trap finish EXIT
 # the steps
 # ---------------------------------------------------------------------------------------------
 
-begin 1 "start $PROBE_NAME --static, wait for ROOT_PATH (${T_ROOT_PATH}s)"
+begin 1 "start $PROBE_NAME --static, wait for ROOT_PATH (${T_ROOT_PATH}s) and DOMAIN_USER_ENABLED (${T_USER_ENABLED}s)"
 start_probe
 if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROOT_PATH=}" != "$LINE" ]; then
     root="${LINE#ROOT_PATH=}"; root="${root%/}"
     note "root: $root"
     case "$root" in "$HOME/Library/CloudStorage/"*) ;; *) note "NOTE: the root is not under ~/Library/CloudStorage" ;; esac
-    if [ -d "$root" ]; then result PASS "ROOT_PATH=$root"; else result FAIL "ROOT_PATH $root is not a directory"; fi
+    if [ ! -d "$root" ]; then
+        result FAIL "ROOT_PATH $root is not a directory"
+    elif ! wait_line "$probe_out" '^DOMAIN_USER_(EN|DIS)ABLED$' "$T_USER_ENABLED"; then
+        note "NOTE: the probe reported neither DOMAIN_USER_ENABLED nor DOMAIN_USER_DISABLED within ${T_USER_ENABLED}s (see its stderr)"
+        result PASS "ROOT_PATH=$root"
+    elif [ "$LINE" = DOMAIN_USER_DISABLED ]; then
+        user_disabled=1
+        result FAIL "the provider is switched off in System Settings (DOMAIN_USER_DISABLED): every access would time out"
+    else
+        result PASS "ROOT_PATH=$root, switched on (DOMAIN_USER_ENABLED)"
+    fi
 else
     result FAIL "no ROOT_PATH within ${T_ROOT_PATH}s: ${LINE:-$(tail -1 "$probe_out" 2>/dev/null)}$(kill -0 "${probe_pid:-0}" 2>/dev/null || echo ' (the probe exited)')"
     root=""
 fi
 
-if [ -z "$root" ] || [ ! -d "$root" ]; then
+if [ "$user_disabled" = 1 ]; then
+    # System Settings lists the provider under the app's file name, and only while a domain exists
+    provider_name="$(basename "$app" .app)"
+    say ""
+    say ">>> The File Provider of \"$provider_name\" is switched off. macOS starts third-party providers"
+    say ">>> switched off; it stays on once the user switches it on. To switch it on:"
+    say ">>>   1. start the probe, so that System Settings lists the provider:  '$probe' --static"
+    say ">>>   2. System Settings > General > Login Items & Extensions > File Providers: switch on"
+    say ">>>      \"$provider_name\" (the probe prints DOMAIN_USER_ENABLED), then stop the probe with Ctrl-C"
+    say ">>>   3. run this gate again (it removes the domain at the end)"
+    for s in 2 3 4 5 6 7 8; do begin "$s" "skipped"; result SKIP "the provider is switched off"; done
+elif [ -z "$root" ] || [ ! -d "$root" ]; then
     for s in 2 3 4 5 6 7 8; do begin "$s" "skipped"; result SKIP "no domain root"; done
 else
     app_name="$("$PB" -c 'Print :CFBundleName' "$app/Contents/Info.plist" 2>/dev/null || basename "$app" .app)"

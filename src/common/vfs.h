@@ -133,7 +133,9 @@ public:
         Idle,
         Busy,
         Offline,
-        Error
+        Error,
+        /// The user switched the plugin's provider off in the system settings: nothing syncs until it is switched on again (see openProviderSettings())
+        DisabledByUser
     };
     Q_ENUM(BackendState)
 
@@ -223,6 +225,12 @@ public:
      * The default implementation ignores it.
      */
     virtual void setHostState(HostState state);
+
+    /** Shows the system settings where the user switches the plugin's provider on or off.
+     *
+     * For BackendState::DisabledByUser. The default implementation does nothing.
+     */
+    virtual void openProviderSettings() {}
 
 
     /** Whether the socket api should show pin state options

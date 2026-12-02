@@ -15,7 +15,10 @@
  *
  * stdout carries one line per event, flushed at once (live_gate_l0.sh waits for them):
  *   DOMAIN_ADDED, ROOT_PATH=<path>, CONNECTED, DISCONNECTED, HELLO version=<n>,
- *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>
+ *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>,
+ *   DOMAIN_USER_ENABLED, DOMAIN_USER_DISABLED: whether the user switched the provider on in
+ *     System Settings, after DOMAIN_ADDED and on every change; while it is off (every access in
+ *     the domain times out) the probe reads it again every 2 s
  * stderr carries the log (the host's dial route, bell, every backend call).
  *
  * Exit status: 0 after a clean SIGTERM/SIGINT, a removal or DOMAIN_NOT_FOUND, 1 when the
@@ -42,6 +45,8 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -54,6 +59,7 @@ namespace {
 const QString staticDomainId = QStringLiteral("fpprobe-static");
 const QString staticDisplayName = QStringLiteral("Probe");
 constexpr auto removeTimeout = 60s;
+constexpr auto userEnabledPoll = 2s;
 
 void printEvent(const QString &line)
 {
@@ -145,6 +151,44 @@ void removeIfRegistered(FileProviderHost *host)
     }];
 }
 
+/// Prints DOMAIN_USER_ENABLED / DOMAIN_USER_DISABLED on the first reading and on every change.
+class UserEnabledWatch
+{
+public:
+    explicit UserEnabledWatch(FileProviderHost *host)
+        : _host(host)
+    {
+        QObject::connect(host, &FileProviderHost::domainUserEnabledChanged, host, [this](bool enabled) { print(enabled); });
+    }
+
+    /// Reads userEnabled, and again every 2 s until it is on.
+    void read()
+    {
+        _host->domainUserEnabled([this](const QString &error, bool enabled) {
+            if (!error.isEmpty()) {
+                // not an ERROR event: the gate takes that for a failed addDomain
+                qCWarning(lcProbe) << "Could not read whether the user switched the domain on:" << error;
+            } else {
+                print(enabled);
+            }
+            if (!error.isEmpty() || !enabled) {
+                QTimer::singleShot(userEnabledPoll, _host, [this] { read(); });
+            }
+        });
+    }
+
+private:
+    void print(bool enabled)
+    {
+        if (std::exchange(_printed, enabled) != enabled) {
+            printEvent(enabled ? QStringLiteral("DOMAIN_USER_ENABLED") : QStringLiteral("DOMAIN_USER_DISABLED"));
+        }
+    }
+
+    FileProviderHost *_host;
+    std::optional<bool> _printed;
+};
+
 int usage()
 {
     std::fputs("usage: owncloud-fpprobe --static | --remove\n", stderr);
@@ -188,6 +232,7 @@ int main(int argc, char *argv[])
     QObject::connect(host.get(), &FileProviderHost::backendDisconnected, &app, [] { printEvent(QStringLiteral("DISCONNECTED")); });
 
     FileProviderHost *h = host.get();
+    UserEnabledWatch userEnabled(h);
     onTerminationSignal([h] {
         qCInfo(lcProbe) << "Terminating: detaching the backend";
         // emits backendDisconnected() when connected
@@ -196,14 +241,15 @@ int main(int argc, char *argv[])
     });
 
     // from the event loop, as for --remove
-    QTimer::singleShot(0, &app, [h, &backend] {
-        h->addDomain(staticDisplayName, [h, &backend](const QString &error) {
+    QTimer::singleShot(0, &app, [h, &backend, &userEnabled] {
+        h->addDomain(staticDisplayName, [h, &backend, &userEnabled](const QString &error) {
             if (!error.isEmpty()) {
                 printEvent(QStringLiteral("ERROR adding the domain: %1").arg(error));
                 QCoreApplication::exit(1);
                 return;
             }
             printEvent(QStringLiteral("DOMAIN_ADDED"));
+            userEnabled.read();
             h->domainRootPath([h, &backend](const QString &error, const QString &path) {
                 if (error.isEmpty()) {
                     printEvent(QStringLiteral("ROOT_PATH=%1").arg(path));
