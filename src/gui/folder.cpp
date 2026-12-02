@@ -124,6 +124,12 @@ Folder::Folder(const FolderDefinition &definition, AccountState *accountState, S
 
     connect(_accountState, &AccountState::isConnectedChanged, this, &Folder::canSyncChanged);
 
+    if (!_vfs->usesSyncEngine()) {
+        // the plugin does its own server I/O: it is told whether it may, and tells how it goes
+        connect(_accountState, &AccountState::stateChanged, this, &Folder::pushHostState);
+        connect(_vfs, &Vfs::backendStateChanged, this, &Folder::onBackendStateChanged);
+    }
+
     // connect engine to folderman:
     connect(_engine, &SyncEngine::seenLockedFile, FolderMan::instance(), &FolderMan::slotSyncOnceFileUnlocks);
 
@@ -308,6 +314,7 @@ void Folder::setSyncPaused(bool paused)
 
     Q_EMIT syncPausedChanged(this, paused);
     if (!_vfs->usesSyncEngine()) {
+        pushHostState();
         updateEngineLessSyncState();
     } else if (!paused) {
         setSyncState(SyncResult::NotYetStarted);
@@ -340,30 +347,83 @@ void Folder::setAvailable(bool available)
     emit canSyncChanged();
 }
 
-void Folder::updateEngineLessSyncState()
+bool Folder::updateEngineLessSyncState()
 {
     Q_ASSERT(!_vfs->usesSyncEngine());
     // only a restart recovers from a vfs that failed to start
     if (hasSetupError()) {
-        return;
+        return false;
     }
 
-    // nothing ever syncs here: the state follows the folder's own conditions
+    // nothing ever syncs here: the state follows the folder's own conditions, then what the plugin's backend reports
     SyncResult::Status status = SyncResult::NotYetStarted;
+    QString error;
     if (syncPaused()) {
         status = SyncResult::Paused;
     } else if (!_available) {
         status = SyncResult::Unavailable;
+        error = tr("The folder has been disabled or removed from the server");
     } else if (_vfsIsReady) {
-        status = SyncResult::Success;
+        switch (_backendState) {
+        case Vfs::BackendState::Idle:
+        case Vfs::BackendState::Busy:
+            status = SyncResult::Success;
+            break;
+        case Vfs::BackendState::Offline:
+            status = SyncResult::Offline;
+            error = _backendStateMessage.isEmpty() ? tr("The server is not reachable") : _backendStateMessage;
+            break;
+        case Vfs::BackendState::Error:
+            status = SyncResult::Error;
+            error = _backendStateMessage.isEmpty() ? tr("The folder's files can't be served") : _backendStateMessage;
+            break;
+        case Vfs::BackendState::DisabledByUser:
+            status = SyncResult::Error;
+            error = tr("Switched off in System Settings");
+            break;
+        }
     }
 
-    if (status != _syncResult.status()) {
-        _syncResult.reset();
-        _syncResult.setStatus(status);
-        if (status == SyncResult::Unavailable) {
-            _syncResult.appendErrorString(tr("The folder has been disabled or removed from the server"));
-        }
+    const QStringList errors = error.isEmpty() ? QStringList() : QStringList(error);
+    if (status == _syncResult.status() && errors == _syncResult.errorStrings()) {
+        return false;
+    }
+    _syncResult.reset();
+    _syncResult.setStatus(status);
+    if (!error.isEmpty()) {
+        _syncResult.appendErrorString(error);
+    }
+    Q_EMIT syncStateChange();
+    return true;
+}
+
+void Folder::pushHostState()
+{
+    Q_ASSERT(!_vfs->usesSyncEngine());
+    if (!_accountState) {
+        return;
+    }
+    Vfs::HostState state = Vfs::HostState::Offline;
+    if (syncPaused()) {
+        state = Vfs::HostState::Paused;
+    } else if (_accountState->isSignedOut() || _accountState->state() == AccountState::AskingCredentials) {
+        state = Vfs::HostState::SignedOut;
+    } else if (_accountState->isConnected()) {
+        state = Vfs::HostState::Online;
+    }
+    qCDebug(lcFolder) << "Folder" << displayName() << "host state" << state;
+    _vfs->setHostState(state);
+}
+
+void Folder::onBackendStateChanged(Vfs::BackendState state)
+{
+    const bool changed = state != _backendState;
+    _backendState = state;
+    // the plugin's explanation, if it offers one (vfs.h's signal carries none)
+    _backendStateMessage = _vfs->property("backendStateMessage").toString();
+    qCInfo(lcFolder) << "Folder" << displayName() << "backend state" << state << _backendStateMessage;
+    if (!updateEngineLessSyncState() && changed) {
+        // backendState() changed all the same
         Q_EMIT syncStateChange();
     }
 }
@@ -521,6 +581,7 @@ void Folder::startVfs()
             // no folder watcher and nothing to schedule.
             _vfsIsReady = true;
             updateEngineLessSyncState();
+            pushHostState();
             return;
         }
 
@@ -556,6 +617,10 @@ void Folder::startVfs()
     });
 
     nextSyncForceFullLocalDiscovery();
+    if (!_vfs->usesSyncEngine()) {
+        // before the start, so that a Space isn't started for an account that can't use it
+        pushHostState();
+    }
     _vfs->start(vfsParams);
 }
 

@@ -27,11 +27,19 @@ namespace FileProvider {
  * stop() detaches it and unregisterFolder() removes it. Nothing is emitted
  * for a start that stop() overtook. started() needs no server: the Space
  * connects in the background and reports Offline through backendStateChanged()
- * while it can't.
+ * while it can't, and DisabledByUser while the user has switched the domain off
+ * (openProviderSettings() shows where to switch it on).
+ *
+ * Two read-only properties are for callers that can't see this class (Folder,
+ * and tests of folders FolderMan created): backendStateMessage, the message of
+ * the last backendStateChanged() (vfs.h's signal has none), and hostState, the
+ * state the folder pushed last.
  */
 class VfsMac : public Vfs
 {
     Q_OBJECT
+    Q_PROPERTY(QString backendStateMessage READ backendStateMessage)
+    Q_PROPERTY(OCC::Vfs::HostState hostState READ hostState)
 
 public:
     explicit VfsMac(QObject *parent = nullptr);
@@ -41,6 +49,13 @@ public:
     bool usesSyncEngine() const override;
     QString filesystemRoot() const override;
     void setHostState(HostState state) override;
+    /// Forwards to the domain's host; does nothing before start().
+    void openProviderSettings() override;
+
+    /// Explains the last backendStateChanged(): why the Space is Offline, in Error or DisabledByUser; empty otherwise.
+    QString backendStateMessage() const;
+    /// The state pushed last with setHostState(); Online before the first.
+    HostState hostState() const;
 
     void stop() override;
     void unregisterFolder() override;
@@ -77,6 +92,9 @@ private:
     QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;
+    /// stop() ran since the last start(): setHostState() only records the state
+    bool _stopped = false;
+    QString _backendStateMessage;
     /// Identifies the current start(); stop() moves it on, so an overtaken attach completes silently.
     quint64 _startGeneration = 0;
 };

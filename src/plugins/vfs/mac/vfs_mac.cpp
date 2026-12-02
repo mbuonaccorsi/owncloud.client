@@ -4,6 +4,7 @@
 #include "vfs_mac.h"
 
 #include "domaincontroller.h"
+#include "fileproviderhost.h"
 
 #include "account.h"
 #include "syncfileitem.h"
@@ -40,14 +41,35 @@ QString VfsMac::filesystemRoot() const
 void VfsMac::setHostState(HostState state)
 {
     _hostState = state;
-    if (_controller && !_spaceId.isEmpty()) {
+    // after stop() the Space is not the folder's any more: the next start() passes the state on
+    if (_controller && !_spaceId.isEmpty() && !_stopped) {
         _controller->setHostState(_spaceId, state);
     }
+}
+
+void VfsMac::openProviderSettings()
+{
+    if (!_controller || !_controller->host()) {
+        qCWarning(lcVfsMac) << "Can't show the File Provider settings: Space" << _spaceId << "isn't started";
+        return;
+    }
+    _controller->host()->openProviderSettings();
+}
+
+QString VfsMac::backendStateMessage() const
+{
+    return _backendStateMessage;
+}
+
+Vfs::HostState VfsMac::hostState() const
+{
+    return _hostState;
 }
 
 void VfsMac::stop()
 {
     ++_startGeneration;
+    _stopped = true;
     if (_controller) {
         disconnect(_controller, nullptr, this, nullptr);
         _controller->detachSpace(_spaceId);
@@ -128,12 +150,14 @@ void VfsMac::startImpl(const VfsSetupParams &params)
     _controller = controller;
     _account = params.account;
     _spaceId = params.spaceId;
+    _stopped = false;
 
     connect(controller, &DomainController::spaceStateChanged, this, [this](const QString &spaceId, Vfs::BackendState state, const QString &message) {
         if (spaceId != _spaceId) {
             return;
         }
         qCDebug(lcVfsMac) << "Space" << spaceId << "backend state" << state << message;
+        _backendStateMessage = message;
         Q_EMIT backendStateChanged(state);
     });
     // the state pushed before start() reaches the Space's backend when it is created

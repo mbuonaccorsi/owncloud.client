@@ -103,6 +103,12 @@ public:
         calls.append(QStringLiteral("domainRootPath"));
         run([completion] { completion({}, QStringLiteral("/domain/root/")); });
     }
+    void domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion) override
+    {
+        calls.append(QStringLiteral("domainUserEnabled"));
+        run([this, completion] { completion({}, userEnabled); });
+    }
+    void openProviderSettings() override { calls.append(QStringLiteral("openProviderSettings")); }
     void connectBackend(BackendService *backend) override
     {
         calls.append(backend ? QStringLiteral("connectBackend") : QStringLiteral("connectBackend(nullptr)"));
@@ -128,6 +134,7 @@ public:
 
     bool deferred = false;
     QString addDomainError;
+    bool userEnabled = true;
     QStringList calls;
     QList<std::function<void()>> pending;
 
@@ -502,6 +509,113 @@ private Q_SLOTS:
         QCOMPARE(service->hostStates.last(), Vfs::HostState::Online);
         QCOMPARE(host->calls.count(QStringLiteral("reconnectDomain")), 2);
         QCOMPARE(host->calls.count(QStringLiteral("signalErrorResolved")), 1);
+    }
+
+    void testOpenProviderSettings()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory(
+            [](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) { return new RecordingSpaceService(row, parent); });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        // before start(): no domain to show, and none is created for it
+        vfs.openProviderSettings();
+        QVERIFY(!host);
+
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QVERIFY(host);
+        QVERIFY(!host->calls.contains(QStringLiteral("openProviderSettings")));
+        vfs.openProviderSettings();
+        QCOMPARE(host->calls.count(QStringLiteral("openProviderSettings")), 1);
+        // through the Vfs interface, as the folder row calls it
+        static_cast<Vfs &>(vfs).openProviderSettings();
+        QCOMPARE(host->calls.count(QStringLiteral("openProviderSettings")), 2);
+    }
+
+    /// The user switched the domain off: the folder hears DisabledByUser with a message, then the remembered state once it is on again.
+    void testDisabledByUserReachesTheFolder()
+    {
+        QPointer<RecordingHost> host;
+        QPointer<RecordingSpaceService> service;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            host->userEnabled = false;
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&service](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            service = new RecordingSpaceService(row, parent);
+            return service.data();
+        });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        QSignalSpy states(&vfs, &Vfs::backendStateChanged);
+        QVERIFY(vfs.backendStateMessage().isEmpty());
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        // asked after addDomain, the folder starts all the same
+        QCOMPARE(host->calls.mid(0, 3), QStringList({QStringLiteral("addDomain"), QStringLiteral("domainRootPath"), QStringLiteral("domainUserEnabled")}));
+        QCOMPARE(started.count(), 1);
+        QCOMPARE(states.count(), 1);
+        QCOMPARE(states.first().first().value<Vfs::BackendState>(), Vfs::BackendState::DisabledByUser);
+        QVERIFY(vfs.backendStateMessage().contains(QStringLiteral("System Settings")));
+        // what Folder reads, without seeing this class
+        QCOMPARE(vfs.property("backendStateMessage").toString(), vfs.backendStateMessage());
+
+        // the Space's own reports wait
+        Q_EMIT service->stateChanged(Vfs::BackendState::Error, QStringLiteral("broken"));
+        QCOMPARE(states.count(), 1);
+        // switched on
+        host->userEnabled = true;
+        Q_EMIT host->domainUserEnabledChanged(true);
+        QCOMPARE(states.count(), 2);
+        QCOMPARE(states.last().first().value<Vfs::BackendState>(), Vfs::BackendState::Error);
+        QCOMPARE(vfs.backendStateMessage(), QStringLiteral("broken"));
+        Q_EMIT service->stateChanged(Vfs::BackendState::Idle, {});
+        QCOMPARE(states.last().first().value<Vfs::BackendState>(), Vfs::BackendState::Idle);
+        QVERIFY(vfs.backendStateMessage().isEmpty());
+    }
+
+    /// After stop() the Space is detached: a host state pushed then doesn't reach the domain; the next start() passes it on.
+    void testHostStateAfterStop()
+    {
+        QPointer<RecordingHost> host;
+        QPointer<RecordingSpaceService> service;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&service](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            service = new RecordingSpaceService(row, parent);
+            return service.data();
+        });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        vfs.stop();
+        host->calls.clear();
+        vfs.setHostState(Vfs::HostState::SignedOut);
+        QCOMPARE(vfs.hostState(), Vfs::HostState::SignedOut);
+        QVERIFY(!host->calls.contains(QStringLiteral("disconnectDomain")));
+
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(service->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
+        QCOMPARE(host->calls.count(QStringLiteral("disconnectDomain")), 1);
+    }
+
+    void testHostStateProperty()
+    {
+        VfsMac vfs;
+        QCOMPARE(vfs.hostState(), Vfs::HostState::Online);
+        vfs.setHostState(Vfs::HostState::SignedOut);
+        QCOMPARE(vfs.hostState(), Vfs::HostState::SignedOut);
+        QCOMPARE(vfs.property("hostState").value<Vfs::HostState>(), Vfs::HostState::SignedOut);
     }
 
     void testWipeDehydratedVirtualFilesIsNoop()
