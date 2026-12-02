@@ -62,6 +62,7 @@ struct Request
     /// MOVE: the destination, Space-relative
     QString destination = {};
     QByteArray overwrite = {};
+    QByteArray ifNoneMatch = {};
 };
 
 struct WriteOutcome
@@ -193,9 +194,13 @@ public:
                 requests.append({verb, getFilePathFromUrl(request.url()), request.rawHeader("Depth"), request.rawHeader("If-Match"),
                     request.rawHeader("X-OC-Mtime"), request.rawHeader("OC-Checksum"),
                     request.hasRawHeader("Destination") ? getFilePathFromUrl(QUrl::fromEncoded(request.rawHeader("Destination"))) : QString(),
-                    request.rawHeader("Overwrite")});
+                    request.rawHeader("Overwrite"), request.rawHeader("If-None-Match")});
                 if (auto *reply = extra ? extra(op, request, device) : nullptr) {
                     return reply;
+                }
+                // as a real server, a PUT with If-None-Match: * onto a taken name gets 412 (FakeAM doesn't know the header)
+                if (verb == "PUT" && request.rawHeader("If-None-Match") == "*" && remote().find(getFilePathFromUrl(request.url()))) {
+                    return new FakeErrorReply(op, request, fakeAm(account()), 412);
                 }
                 // as a real server, a DELETE (also of a folder) with a stale If-Match gets 412 (FakeAM checks PUTs only)
                 if (verb == "DELETE" && request.hasRawHeader("If-Match")) {
@@ -1000,6 +1005,10 @@ private:
             }
             const bool hasIfMatch = request.hasRawHeader("If-Match");
             if (hasIfMatch && (!target || !etagMatches(request.rawHeader("If-Match"), *target))) {
+                return errorReply(op, request, 412);
+            }
+            // If-None-Match: * creates only: the name taken → 412, as a WebDAV server does
+            if (request.rawHeader("If-None-Match") == "*" && target) {
                 return errorReply(op, request, 412);
             }
             const int token = tokenOfSize(payload.size());
@@ -4981,12 +4990,11 @@ private Q_SLOTS:
 
     // ---- what the write model found, and the servers whose answers the backend relies on (W4-A test review) ----
 
-    /** The recursive delete of a folder whose stored etag is the server's sends one DELETE conditional on it and walks nothing.
-     * The etag a scan stores for a folder nobody listed (the scanner cannot go into it) is the server's, yet says nothing of what
-     * is in it: what another user added there goes with the folder. PINNED AS IT IS (found by testModelBasedWrites, known-delete-with-an-unchanged-etag-
-     * took-unseen-content): the safer rule would walk whenever the folder's children_etag is not its etag.
+    /** The recursive delete of a folder nobody listed: the etag a scan stores for it (from the parent's listing) says nothing of
+     * what is in it, so the backend walks it, and what another user added there and nobody delivered keeps the folder alive.
+     * (Found by testModelBasedWrites as known-delete-with-an-unchanged-etag-took-unseen-content; fixed.)
      */
-    void testKnownRecursiveDeleteOfAnUnlistedFolderTakesWhatNobodyDelivered()
+    void testRecursiveDeleteOfAnUnlistedFolderKeepsWhatNobodyDelivered()
     {
         Space space(FileInfo::A12_B12_C12_S12());
         QVERIFY(space.opened());
@@ -5003,23 +5011,41 @@ private Q_SLOTS:
         // the scan refreshed the folder's etag from the root's listing, and knows nothing of what is in the folder
         QCOMPARE(space.store.item(a)->etag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
         QVERIFY(!space.store.childByName(a, QStringLiteral("theirs")));
-        QVERIFY(!space.store.childByName(a, QStringLiteral("a1")));
 
         space.requests.clear();
+        const int scansBefore = space.scans.size();
         const auto outcome = space.remove(a, base, DeleteOption::Recursive);
         QCOMPARE(outcome->calls, 1);
-        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
-        QCOMPARE(space.writes(), QStringList({QStringLiteral("DELETE A")}));
-        QCOMPARE(space.propfinds(), QStringList({QStringLiteral("A@0")}));
-        // the files nobody had delivered are gone from the server with it
-        QVERIFY(!space.remote().find(QStringLiteral("A")));
-        QVERIFY(!space.remote().find(QStringLiteral("A/theirs")));
+        QCOMPARE(outcome->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(outcome->error.item);
+        QCOMPARE(outcome->error.item->id, a);
+        // looked into, not deleted
+        QCOMPARE(space.propfinds().mid(0, 2), QStringList({QStringLiteral("A@0"), QStringLiteral("A@1")}));
+        QVERIFY(space.writes().isEmpty());
+        QVERIFY(space.remote().find(QStringLiteral("A/theirs")));
+        QVERIFY(space.remote().find(QStringLiteral("A/a1")));
+        QTRY_VERIFY(space.scans.size() > scansBefore);
+
+        // a listed folder whose subfolder nobody listed: the same
+        // (a1, a2, theirs)
+        QCOMPARE(space.enumerateAll(a).size(), 3);
+        space.remote().mkdir(QStringLiteral("A/sub"));
+        space.remote().insert(QStringLiteral("A/sub/deep"), 3_B);
+        QCOMPARE(space.enumerateAll(a).size(), 4);
+        const QString sub = space.idOf(QStringLiteral("A/sub"));
+        QVERIFY(space.store.item(sub)->childrenEtag.isNull());
+        QCOMPARE(space.store.item(a)->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+        space.requests.clear();
+        const auto nested = space.remove(a, space.versionOfStored(a), DeleteOption::Recursive);
+        QCOMPARE(nested->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(space.writes().isEmpty());
+        QVERIFY(space.remote().find(QStringLiteral("A/sub/deep")));
     }
 
-    /** createItem looks for the name first and sends the PUT without a precondition: a file another user creates between the two
-     * is overwritten. PINNED AS IT IS (found by testModelBasedWrites, known-unconditional-put-overwrote): "If-None-Match: *" would make the server refuse.
+    /** A file another user creates between createItem's look and its PUT is not overwritten: the PUT carries If-None-Match: *,
+     * and the 412 makes it a name collision. (Found by testModelBasedWrites as known-unconditional-put-overwrote; fixed.)
      */
-    void testKnownCreateOverwritesAFileCreatedBetweenTheLookAndThePut()
+    void testCreateNeverOverwritesAFileCreatedBetweenTheLookAndThePut()
     {
         Space space(FileInfo::A12_B12_C12_S12());
         QVERIFY(space.opened());
@@ -5033,15 +5059,84 @@ private Q_SLOTS:
             }
             return nullptr;
         });
-        const auto outcome = space.create(Space::newItem(a, QStringLiteral("new")), space.newSource("OURS!"));
+        const int fd = space.newSource("OURS!");
+        const auto outcome = space.create(Space::newItem(a, QStringLiteral("new")), fd);
         QVERIFY(injected);
-        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->fdClosedAtCompletion);
         const Request *put = space.lastRequest("PUT");
         QVERIFY(put);
         QVERIFY(put->ifMatch.isEmpty());
-        // the other user's file is the one that took the contents, and its content is gone
-        QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/new")));
-        QCOMPARE(space.remote().find(QStringLiteral("A/new"))->contentChar, 'O');
+        QCOMPARE(put->ifNoneMatch, QByteArrayLiteral("*"));
+        // the other user's file stays, and is the collision the system resolves (it renames ours and creates it again)
+        QCOMPARE(space.remote().find(QStringLiteral("A/new"))->contentChar, 'T');
+        QCOMPARE(outcome->error.code, ErrorCode::FilenameCollision);
+        QVERIFY(outcome->error.item);
+        QCOMPARE(outcome->error.item->id, space.idOf(QStringLiteral("A/new")));
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/new")}));
+    }
+
+    /// The re-creation of a file deleted remotely while edited never overwrites a file that took its name meanwhile: it becomes a conflict copy.
+    void testRecreationNeverOverwritesAFileCreatedMeanwhile()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        space.remote().remove(QStringLiteral("A/a1"));
+        int puts = 0;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()) == QStringLiteral("A/a1") && ++puts == 2) {
+                // between the backend's look at the path and its re-creation
+                space.remote().insert(QStringLiteral("A/a1"), 5_B, 'T');
+            }
+            return nullptr;
+        });
+
+        Item item = space.stored(a1);
+        item.mtime = 1700000007;
+        const int fd = space.newSource(QByteArray(6, 'E'));
+        const auto outcome = space.modify(item, base, ItemField::Contents, fd);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->fdClosedAtCompletion);
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("a1"), 1700000007);
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/a1"), QStringLiteral("PUT A/a1"), QStringLiteral("PUT A/") + copyName}));
+        // the re-creation was conditional, and refused
+        QCOMPARE(space.remote().find(QStringLiteral("A/a1"))->contentChar, 'T');
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentChar, 'E');
+        // the other user's file is the reply, merged into by the system
+        QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/a1")));
+        QVERIFY(outcome->item.id != a1);
+        QVERIFY(outcome->shouldFetchContent);
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /// A conflict copy whose name is taken (another copy of the same second) goes to the next name, never over it.
+    void testConflictCopyNeverOverwritesAnotherCopy()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        space.remote().setContents(QStringLiteral("A/a1"), 7_B, 'R');
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("a1"), 1700000006);
+        space.remote().insert(QStringLiteral("A/") + copyName, 2_B, 'C');
+        space.requests.clear();
+
+        Item item = space.stored(a1);
+        item.mtime = 1700000006;
+        const int fd = space.newSource(QByteArray(6, 'E'));
+        const auto outcome = space.modify(item, base, ItemField::Contents, fd);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->shouldFetchContent);
+        QCOMPARE(space.writes(),
+            QStringList({QStringLiteral("PUT A/a1"), QStringLiteral("PUT A/") + copyName, QStringLiteral("PUT A/") + copyName + QStringLiteral(" (2)")}));
+        // the earlier copy is untouched, ours is next to it
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentChar, 'C');
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName + QStringLiteral(" (2)"))->contentChar, 'E');
+        QCOMPARE(space.remote().find(QStringLiteral("A/a1"))->contentChar, 'R');
+        QVERIFY(space.duplicateNames().isEmpty());
     }
 
     /// The error of a rejected deletion is the folder as the store has it now, not as it was when the delete started.
@@ -5075,7 +5170,6 @@ private Q_SLOTS:
         QCOMPARE(outcome->error.item->id, a);
         QVERIFY(space.remote().find(QStringLiteral("A2/new")));
         // the system is not told the name again: a change event for it came with the scan
-        QEXPECT_FAIL("", "DeletionRejected carries the folder as it was stored when the delete started (W4-A review finding)", Continue);
         QCOMPARE(outcome->error.item->name, QStringLiteral("A2"));
     }
 
@@ -5103,14 +5197,12 @@ private Q_SLOTS:
         QCOMPARE(outcome->calls, 0);
 
         QTRY_COMPARE(outcome->calls, 1);
-        if (outcome->error) {
-            // refused: nothing may be stored
-            QVERIFY(!space.store.childByName(a, QStringLiteral("c")));
-            return;
+        // refused, retried by the system once the scan has caught up; nothing is stored below the deleted parent
+        QCOMPARE(outcome->error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(!space.store.childByName(a, QStringLiteral("c")));
+        for (const auto &row : space.store.workingSet({}, -1)) {
+            QVERIFY2(row.parentId == rootContainerId() || space.store.item(row.parentId), qPrintable(row.name));
         }
-        // answered as a success: the row stored must have a place
-        QEXPECT_FAIL("", "the new folder's row is stored below the deleted parent and replied as a success (W4-A review finding)", Continue);
-        QVERIFY(!space.store.item(outcome->item.id) || space.store.relativePath(outcome->item.id));
     }
 
     /** A server that ignores If-Match on a collection DELETE deletes what was added between the backend's check and its DELETE; one that

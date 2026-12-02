@@ -106,8 +106,9 @@ class TransferManager;
  *   412 lists it: content still the base's → DELETE again with the new etag (once), else
  *   DeletionRejected with the server's item. A directory without Recursive: live stored children,
  *   or children in a depth-1 listing → DirectoryNotEmpty; else DELETE with If-Match: <its etag>.
- *   A recursive one: listed first; another id there → CannotSynchronize; its stored etag →
- *   DELETE with If-Match; another etag (maybe our own writes inside) → a read-only depth-1 walk
+ *   A recursive one: listed first; another id there → CannotSynchronize; listed at this etag
+ *   (children_etag) with every folder below listed → DELETE with If-Match; else (never listed,
+ *   changed, maybe only by our own writes inside) → a read-only depth-1 walk
  *   (at most DefaultMaxDeleteWalkFolders folders and DefaultMaxDeleteWalkEntries entries) in which
  *   every entry must have a live row with its id, parent, name, type and, for files, content
  *   version; then DELETE with If-Match: <the walked etag>. Anything else, and a 412 on a folder →
@@ -243,10 +244,15 @@ private:
      * item at name, signals the working set and replies that item with shouldFetchContent (plan §4.7 row 1).
      * originalId: the modified item, empty for a create.
      */
-    void uploadConflictCopy(const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId);
+    void uploadConflictCopy(
+        const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId, int attempt = 0);
     void onEditOfDeleted(const WriteRef &write, const StoredItem &row);
-    /// PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
-    void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, UploadDone done);
+    /** PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
+     * createOnly: If-None-Match: *, the PUT never overwrites (412 → VersionConflict: the name is taken).
+     */
+    void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done);
+    /// PUTs that must not overwrite and find the name taken are tried again at most this often (another look, another copy name).
+    static constexpr int MaxNameTakenRetries = 4;
     /** Lists relPath (depth 0) after a successful write, stores the server's row under parentId and
      * completes the write with it (ruling 13). The listing failing, or finding another id than
      * expectedId (when set): fallback is stored and replied instead.
@@ -263,7 +269,9 @@ private:
     struct DeleteWalk;
     /// Lists the next folder of a recursive delete's check; all known as the server has them → DELETE (If-Match), else rejectDelete().
     void walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk);
-    /// DeletionRejected with the stored folder, and a scan.
+    /// Every folder below id (stored, live) has had its children listed.
+    bool subtreeListed(const QString &id);
+    /// DeletionRejected with the folder as stored now (NoSuchItem when the store has lost it meanwhile), and a scan.
     void rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason);
     /// The item is gone from the server: tombstones it with its subtree, completes the delete.
     void onDeleted(quint64 requestId, const QString &id);
@@ -271,7 +279,8 @@ private:
     /// A row of this Space from a listing entry; name when the entry has none.
     StoredItem rowFrom(const RemoteItem &remote, const QString &parentId, const QString &name) const;
     /** Stores a row the server confirmed, in one transaction. Another live row of its directory with
-     * its name is tombstoned with its subtree first (*othersChanged is then true). nullopt on a database error.
+     * its name is tombstoned with its subtree first (*othersChanged is then true). nullopt on a database
+     * error, and when the parent row is no longer live (then a scan is requested: no orphan rows).
      */
     std::optional<StoredItem> storeRow(const StoredItem &row, bool *othersChanged);
     const ExcludedFiles &excludes();

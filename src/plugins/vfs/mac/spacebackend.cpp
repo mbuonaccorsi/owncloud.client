@@ -62,9 +62,10 @@ Error naming(Error error, const QString &id)
     return error;
 }
 
+/// The item could not be recorded (a database error, or its parent is gone meanwhile): the system retries.
 Error storeFailed()
 {
-    return {ErrorCode::CannotSynchronize, SpaceBackend::tr("Could not store the item's details"), {}};
+    return {ErrorCode::CannotSynchronize, SpaceBackend::tr("Could not record the item, please try again"), {}};
 }
 
 QString joinPath(const QString &dir, const QString &name)
@@ -75,6 +76,23 @@ QString joinPath(const QString &dir, const QString &name)
 QString lastSegment(const QString &path)
 {
     return path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+}
+
+/** The copy name for attempt n: copyName itself for 0, else with " (n+1)" before the extension name had
+ * ("a (conflicted copy …) (2).txt").
+ */
+QString numberedName(const QString &name, const QString &copyName, int attempt)
+{
+    if (attempt <= 0) {
+        return copyName;
+    }
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    const QString extension = dot > 0 ? name.mid(dot) : QString();
+    const QString number = QStringLiteral(" (%1)").arg(attempt + 1);
+    if (!extension.isEmpty() && copyName.endsWith(extension)) {
+        return copyName.chopped(extension.size()) + number + extension;
+    }
+    return copyName + number;
 }
 
 /// A name the server can store as one path segment.
@@ -371,6 +389,8 @@ struct SpaceBackend::Write
     quint64 options = 0;
     /// modifyItem: the edit was sent again once after the item seemed gone (see onEditOfDeleted())
     bool editRetried = false;
+    /// PUTs that must not overwrite and found the name taken (412): bounded by MaxNameTakenRetries
+    int nameTakenRetries = 0;
     WriteCompletion completion;
 
     Write() = default;
@@ -1032,6 +1052,12 @@ StoredItem SpaceBackend::rowFrom(const RemoteItem &remote, const QString &parent
 std::optional<StoredItem> SpaceBackend::storeRow(const StoredItem &row, bool *othersChanged)
 {
     Q_ASSERT(!row.id.isEmpty() && row.parentId != rootContainerId());
+    if (!_store->item(row.parentId)) {
+        // the parent was deleted meanwhile (a scan stored it): a live row below it would be an orphan
+        qCInfo(lcFpSpace) << "Not storing" << row.id << row.name << ": its parent" << row.parentId << "is gone";
+        requestScan();
+        return std::nullopt;
+    }
     StoredItem stored = row;
     stored.spaceId = _space.spaceId;
     int tombstoned = 0;
@@ -1131,7 +1157,7 @@ void SpaceBackend::runWrite(quint64 requestId, WriteVerb verb, const QString &re
     });
 }
 
-void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, UploadDone done)
+void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done)
 {
     // the write keeps its own descriptor: a conflict copy or a re-creation sends the content again
     const int fd = write->fd >= 0 ? ::dup(write->fd) : -1;
@@ -1140,7 +1166,7 @@ void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const s
         return;
     }
     const quint64 requestId = write->requestId;
-    _transfers->upload(_account, _space.davUrl, relPath, fd, write->mtime, ifMatchEtag, write->transferId,
+    _transfers->upload(_account, _space.davUrl, relPath, fd, write->mtime, ifMatchEtag, createOnly, write->transferId,
         [this, requestId, done = std::move(done)](const Error &error, const QString &etag, const QString &fileId, int) {
             if (!_pending.count(requestId)) {
                 // answered by stop()
@@ -1342,24 +1368,37 @@ void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, co
                 }
                 return;
             }
-            upload(write, relPath, std::nullopt, [this, write, parentId, relPath](const Error &error, const QString &etag, const QString &fileId) {
-                if (error.code == ErrorCode::NoSuchItem) {
-                    parentGone(write, parentId);
-                    return;
-                }
-                if (error) {
-                    finishWrite(write, error);
-                    return;
-                }
-                StoredItem fallback;
-                fallback.id = fileId;
-                fallback.parentId = parentId;
-                fallback.name = lastSegment(relPath);
-                fallback.size = sizeOf(write->fd);
-                fallback.mtime = write->mtime;
-                fallback.etag = etag;
-                replyWithServerRow(write, parentId, relPath, fileId, etag, fallback);
-            });
+            // never over a file created since the look (If-None-Match: *)
+            upload(write, relPath, std::nullopt, /*createOnly=*/true,
+                [this, write, parentId, relPath, templateSize, options](const Error &error, const QString &etag, const QString &fileId) {
+                    if (error.code == ErrorCode::VersionConflict) {
+                        // the name was taken meanwhile: a collision after all, decided by the usual rules
+                        if (++write->nameTakenRetries > MaxNameTakenRetries) {
+                            finishWrite(
+                                write, {ErrorCode::CannotSynchronize, tr("%1 keeps changing on the server, please try again").arg(lastSegment(relPath)), {}});
+                            return;
+                        }
+                        qCInfo(lcFpSpace) << relPath << "was created on the server meanwhile";
+                        createFile(write, parentId, relPath, templateSize, options);
+                        return;
+                    }
+                    if (error.code == ErrorCode::NoSuchItem) {
+                        parentGone(write, parentId);
+                        return;
+                    }
+                    if (error) {
+                        finishWrite(write, error);
+                        return;
+                    }
+                    StoredItem fallback;
+                    fallback.id = fileId;
+                    fallback.parentId = parentId;
+                    fallback.name = lastSegment(relPath);
+                    fallback.size = sizeOf(write->fd);
+                    fallback.mtime = write->mtime;
+                    fallback.etag = etag;
+                    replyWithServerRow(write, parentId, relPath, fileId, etag, fallback);
+                });
         });
 }
 
@@ -1679,26 +1718,27 @@ void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool
             });
         return;
     }
-    upload(write, *relPath, row.etag, [this, write, row, options, path = *relPath](const Error &error, const QString &etag, const QString &) {
-        if (error.code == ErrorCode::VersionConflict) {
-            onEditConflict(write, row, options);
-            return;
-        }
-        if (error.code == ErrorCode::NoSuchItem) {
-            onEditOfDeleted(write, row);
-            return;
-        }
-        if (error) {
-            finishWrite(write, error);
-            return;
-        }
-        StoredItem fallback = row;
-        fallback.etag = etag;
-        fallback.size = sizeOf(write->fd);
-        fallback.mtime = write->mtime;
-        fallback.checksum.clear();
-        replyWithServerRow(write, row.parentId, path, row.id, etag, fallback);
-    });
+    upload(write, *relPath, row.etag, /*createOnly=*/false,
+        [this, write, row, options, path = *relPath](const Error &error, const QString &etag, const QString &) {
+            if (error.code == ErrorCode::VersionConflict) {
+                onEditConflict(write, row, options);
+                return;
+            }
+            if (error.code == ErrorCode::NoSuchItem) {
+                onEditOfDeleted(write, row);
+                return;
+            }
+            if (error) {
+                finishWrite(write, error);
+                return;
+            }
+            StoredItem fallback = row;
+            fallback.etag = etag;
+            fallback.size = sizeOf(write->fd);
+            fallback.mtime = write->mtime;
+            fallback.checksum.clear();
+            replyWithServerRow(write, row.parentId, path, row.id, etag, fallback);
+        });
 }
 
 void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options)
@@ -1752,7 +1792,8 @@ void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &row, 
         });
 }
 
-void SpaceBackend::uploadConflictCopy(const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId)
+void SpaceBackend::uploadConflictCopy(
+    const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId, int attempt)
 {
     const auto parentPath = _store->relativePath(parentId);
     if (!parentPath) {
@@ -1760,11 +1801,22 @@ void SpaceBackend::uploadConflictCopy(const WriteRef &write, const QString &pare
         return;
     }
     // the classic client's pattern, from the local content's mtime (plan §4.7 row 1)
-    const QString copyName = ConflictPolicy::conflictFileName(name, write->mtime > 0 ? write->mtime : QDateTime::currentSecsSinceEpoch());
+    const QString copyName =
+        numberedName(name, ConflictPolicy::conflictFileName(name, write->mtime > 0 ? write->mtime : QDateTime::currentSecsSinceEpoch()), attempt);
     const QString copyPath = joinPath(*parentPath, copyName);
     qCInfo(lcFpSpace) << "Conflict on" << name << ": the local version goes to the server as" << copyName;
-    upload(write, copyPath, std::nullopt,
-        [this, write, parentId, name, server, originalId, copyPath, copyName](const Error &error, const QString &etag, const QString &fileId) {
+    // never over another copy (If-None-Match: *)
+    upload(write, copyPath, std::nullopt, /*createOnly=*/true,
+        [this, write, parentId, name, server, originalId, copyPath, copyName, attempt](const Error &error, const QString &etag, const QString &fileId) {
+            if (error.code == ErrorCode::VersionConflict) {
+                // the name is taken (another copy of the same second): the next one
+                if (attempt + 1 > MaxNameTakenRetries) {
+                    finishWrite(write, {ErrorCode::CannotSynchronize, tr("Could not find a free name for a copy of %1").arg(name), {}});
+                    return;
+                }
+                uploadConflictCopy(write, parentId, name, server, originalId, attempt + 1);
+                return;
+            }
             if (error.code == ErrorCode::NoSuchItem) {
                 parentGone(write, parentId);
                 return;
@@ -1867,29 +1919,41 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                     }
                     // deleted on the server while edited here: the edit comes back as a new file (plan §4.7 row 5)
                     qCInfo(lcFpSpace) << row.id << row.name << "was deleted on the server: uploading the edit as a new file";
-                    upload(write, relPath, std::nullopt, [this, write, row, relPath](const Error &error, const QString &etag, const QString &fileId) {
-                        if (error.code == ErrorCode::NoSuchItem) {
-                            parentGone(write, row.parentId);
-                            return;
-                        }
-                        if (error) {
-                            finishWrite(write, error);
-                            return;
-                        }
-                        // the old id is gone for good; the reply carries the new one, into which the system merges the item
-                        if (_store->tombstoneSubtree(row.id) > 0) {
-                            signalWorkingSet();
-                        }
-                        StoredItem fallback;
-                        fallback.id = fileId;
-                        fallback.parentId = row.parentId;
-                        fallback.name = row.name;
-                        fallback.size = sizeOf(write->fd);
-                        fallback.mtime = write->mtime;
-                        fallback.etag = etag;
-                        fallback.perms = row.perms;
-                        replyWithServerRow(write, row.parentId, relPath, fileId, etag, fallback);
-                    });
+                    // never over what may have come meanwhile (If-None-Match: *)
+                    upload(write, relPath, std::nullopt, /*createOnly=*/true,
+                        [this, write, row, relPath](const Error &error, const QString &etag, const QString &fileId) {
+                            if (error.code == ErrorCode::VersionConflict) {
+                                // something has the name now: look again (the same item, or another one for a copy)
+                                if (++write->nameTakenRetries > MaxNameTakenRetries) {
+                                    finishWrite(
+                                        write, {ErrorCode::CannotSynchronize, tr("%1 keeps changing on the server, please try again").arg(row.name), {}});
+                                    return;
+                                }
+                                onEditOfDeleted(write, row);
+                                return;
+                            }
+                            if (error.code == ErrorCode::NoSuchItem) {
+                                parentGone(write, row.parentId);
+                                return;
+                            }
+                            if (error) {
+                                finishWrite(write, error);
+                                return;
+                            }
+                            // the old id is gone for good; the reply carries the new one, into which the system merges the item
+                            if (_store->tombstoneSubtree(row.id) > 0) {
+                                signalWorkingSet();
+                            }
+                            StoredItem fallback;
+                            fallback.id = fileId;
+                            fallback.parentId = row.parentId;
+                            fallback.name = row.name;
+                            fallback.size = sizeOf(write->fd);
+                            fallback.mtime = write->mtime;
+                            fallback.etag = etag;
+                            fallback.perms = row.perms;
+                            replyWithServerRow(write, row.parentId, relPath, fileId, etag, fallback);
+                        });
                 });
         });
 }
@@ -1945,8 +2009,10 @@ void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion,
                     endPending(requestId, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(row.name), {}});
                     return;
                 }
-                if (self.etag != row.etag) {
-                    // something changed inside since it was listed, maybe only by our own writes: everything
+                // the etag a scan stores for a folder says nothing of what is in it: only a folder listed at this very
+                // etag, with every folder below it listed, has nothing in it the system was not given
+                if (row.childrenEtag.isNull() || row.childrenEtag != self.etag || !subtreeListed(row.id)) {
+                    // something changed inside since it was listed (maybe only by our own writes), or it never was: everything
                     // in it must be known to the system as the server has it
                     auto walk = std::make_shared<DeleteWalk>();
                     walk->folder = row;
@@ -1995,12 +2061,37 @@ void SpaceBackend::setDeleteWalkLimits(int maxFolders, int maxEntries)
     _maxDeleteWalkEntries = std::max(0, maxEntries);
 }
 
+bool SpaceBackend::subtreeListed(const QString &id)
+{
+    QStringList folders{id};
+    while (!folders.isEmpty()) {
+        const QString current = folders.takeLast();
+        for (const auto &child : _store->children(current, {}, -1)) {
+            if (!child.isDir) {
+                continue;
+            }
+            if (child.childrenEtag.isNull()) {
+                return false;
+            }
+            folders.append(child.id);
+        }
+    }
+    return true;
+}
+
 void SpaceBackend::rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason)
 {
     qCInfo(lcFpSpace) << "Not deleting" << folder.id << folder.name << ":" << reason;
     // the user sees what is there now before deleting it
     requestScan();
-    endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(folder.name), toItem(folder, writable())});
+    // the folder as the store has it now (a scan may have renamed or moved it meanwhile)
+    const auto current = _store->item(folder.id);
+    if (!current) {
+        // gone from the server meanwhile, as the store learned: what was asked
+        endPending(requestId, noSuchItem(folder.id));
+        return;
+    }
+    endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(current->name), toItem(*current, writable())});
 }
 
 void SpaceBackend::walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk)

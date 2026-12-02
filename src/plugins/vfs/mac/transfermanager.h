@@ -116,6 +116,14 @@ public:
     void upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
         const QString &transferId, UploadCompletion completion);
 
+    /** upload(), and with ifNoneMatchAny "If-None-Match: *": the server creates the file only when nothing has
+     * the name, else 412 (→ VersionConflict, meaning here: the name is taken). For a PUT that must never
+     * overwrite (a new file, a conflict copy, a re-creation). ifNoneMatchAny and a non-empty ifMatchEtag
+     * exclude each other: both → CannotSynchronize, synchronously.
+     */
+    void upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag, bool ifNoneMatchAny,
+        const QString &transferId, UploadCompletion completion);
+
     /// Cancels every queued or running transfer with this id (completion: Cancelled). Unknown ids are a no-op.
     void cancel(const QString &transferId);
 
