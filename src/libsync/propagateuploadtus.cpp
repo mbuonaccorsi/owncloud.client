@@ -55,24 +55,28 @@ void PropagateUploadFileTUS::doStartUpload()
         return;
     }
 
-    const QString localFileName = propagator()->fullLocalPath(_item->_file);
-    // If the file is currently locked, we want to retry the sync
-    // when it becomes available again.
-    if (FileSystem::isFileLocked(localFileName, FileSystem::LockMode::SharedRead)) {
-        Q_EMIT propagator()->seenLockedFile(localFileName, FileSystem::LockMode::SharedRead);
-        abortWithError(SyncFileItem::SoftError, tr("%1 the file is currently in use").arg(localFileName));
-        return;
-    }
-    auto device = std::make_unique<UploadDevice>(localFileName, 0, _item->_size);
-    if (!device->open(QIODevice::ReadOnly)) {
-        qCWarning(lcPropagateUploadTUS) << "Could not prepare upload device: " << device->errorString();
+    // like the other uploads, the file is opened per request and only while it is sent
+    auto prepareDevice = [this](qint64 offset, qint64 chunkSize, QString *error) -> std::unique_ptr<QIODevice> {
+        const QString localFileName = propagator()->fullLocalPath(_item->_file);
+        // If the file is currently locked, we want to retry the sync
+        // when it becomes available again.
+        if (FileSystem::isFileLocked(localFileName, FileSystem::LockMode::SharedRead)) {
+            Q_EMIT propagator()->seenLockedFile(localFileName, FileSystem::LockMode::SharedRead);
+            *error = tr("%1 the file is currently in use").arg(localFileName);
+            return nullptr;
+        }
+        auto device = std::make_unique<UploadDevice>(localFileName, offset, chunkSize);
+        if (!device->open(QIODevice::ReadOnly)) {
+            qCWarning(lcPropagateUploadTUS) << "Could not prepare upload device: " << device->errorString();
 
-        // Soft error because this is likely caused by the user modifying his files while syncing
-        abortWithError(SyncFileItem::SoftError, device->errorString());
-        return;
-    }
+            // Soft error because this is likely caused by the user modifying his files while syncing
+            *error = device->errorString();
+            return nullptr;
+        }
+        return device;
+    };
 
-    _tusJob = new TusUploadJob(propagator()->account(), propagator()->webDavUrl(), propagator()->fullRemotePath(_item->_file), std::move(device), _item->_size,
+    _tusJob = new TusUploadJob(propagator()->account(), propagator()->webDavUrl(), propagator()->fullRemotePath(_item->_file), prepareDevice, _item->_size,
         _item->_modtime, _transmissionChecksumHeader, this);
     _tusJob->setHeaders(PropagateUploadCommon::headers());
     if (resume) {
@@ -147,6 +151,7 @@ void PropagateUploadFileTUS::slotUploadFinished()
     AbstractNetworkJob *job = _tusJob->lastRequest();
     if (_tusJob->error() != QNetworkReply::NoError) {
         if (!job) {
+            // prepareDevice failed
             abortWithError(SyncFileItem::SoftError, _tusJob->errorString());
             return;
         }

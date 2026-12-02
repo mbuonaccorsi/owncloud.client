@@ -21,6 +21,7 @@
 #include <QPointer>
 #include <QUrl>
 
+#include <functional>
 #include <memory>
 
 namespace OCC {
@@ -38,6 +39,10 @@ class SimpleNetworkJob;
  * chunks go up with PATCH to the upload URL. Chunks are limited by tusSupport().max_chunk_size
  * of the account's capabilities.
  *
+ * The job holds no file open. Right before each POST or PATCH it asks the device factory for the
+ * chunk's content; that request owns the device and closes it when it finishes, before any signal
+ * of this job. The HEAD requests open nothing.
+ *
  * Every request is a SimpleNetworkJob, a child of this object. After each successful request the
  * offset the server reported becomes offset() and offsetConfirmed() is emitted. finished() is
  * emitted once, when the server holds the whole file or a request failed; uploadUrl() and offset()
@@ -49,14 +54,22 @@ class OWNCLOUDSYNC_EXPORT TusUploadJob : public QObject
     Q_OBJECT
 public:
     /**
+     * Returns the content of one chunk: @p size bytes from @p offset of the file, as a readable,
+     * seekable device (opened read-only by the job if it isn't open). On failure it returns null
+     * and may set @p error; the job then ends with finished(), error() UnknownContentError,
+     * errorString() the message, and no lastRequest().
+     */
+    using DeviceFactory = std::function<std::unique_ptr<QIODevice>(qint64 offset, qint64 size, QString *error)>;
+
+    /**
      * @param davUrl the WebDAV root the upload is created at
      * @param relPath the file's path below davUrl, sent as the "filename" metadata
-     * @param device the file's content; random access. Opened read-only here if it isn't open.
+     * @param deviceFactory called for each POST and PATCH, see DeviceFactory
      * @param size the number of bytes to upload
      * @param mtime the modification time, sent as metadata
      * @param checksumHeader the transmission checksum ("<type>:<checksum>"), sent as metadata
      */
-    TusUploadJob(Account *account, const QUrl &davUrl, const QString &relPath, std::unique_ptr<QIODevice> device, qint64 size, qint64 mtime,
+    TusUploadJob(Account *account, const QUrl &davUrl, const QString &relPath, const DeviceFactory &deviceFactory, qint64 size, qint64 mtime,
         const QByteArray &checksumHeader, QObject *parent = nullptr);
     ~TusUploadJob() override;
 
@@ -66,7 +79,7 @@ public:
     /// Resume the upload at this URL: start() asks for the offset with a HEAD instead of creating a new upload.
     void setResumeUrl(const QUrl &url);
 
-    /// Starts the upload. If the device can't be opened, finished() is emitted from here, with no lastRequest().
+    /// Starts the upload. If the first chunk's device can't be had, finished() is emitted from here.
     void start();
 
     /**
@@ -121,7 +134,7 @@ private:
     Account *_account;
     QUrl _davUrl;
     QString _relPath;
-    std::unique_ptr<QIODevice> _device;
+    DeviceFactory _deviceFactory;
     qint64 _size;
     qint64 _mtime;
     QByteArray _checksumHeader;
@@ -132,6 +145,7 @@ private:
     bool _aborted = false;
 
     QPointer<SimpleNetworkJob> _currentRequest;
+    QPointer<QIODevice> _currentBody;
     QPointer<SimpleNetworkJob> _lastRequest;
 
     QNetworkReply::NetworkError _error = QNetworkReply::NoError;
