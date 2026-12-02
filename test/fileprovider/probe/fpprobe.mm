@@ -12,8 +12,19 @@
  *   owncloud-fpprobe --remove   remove that domain and exit: DOMAIN_REMOVED, or
  *                               DOMAIN_NOT_FOUND when the system doesn't list it (an
  *                               addDomain still in flight may register it later)
+ *   owncloud-fpprobe --fake-server [--state-dir <dir>]
+ *                               add the domain "fpprobe-fake" through the real DomainController and
+ *                               SpaceBackend, serving a fake server with two Spaces (FakeServerProbe,
+ *                               fakeserverprobe.h, also for its commands and events); reads one
+ *                               command per line from stdin until quit, the end of stdin (keep it
+ *                               open: a FIFO or the terminal) or SIGTERM/SIGINT; the app's quit
+ *                               sequence then disconnects the domain temporarily. The item store and
+ *                               the account's cache live in the state dir (default
+ *                               $TMPDIR/owncloud-fpprobe-fake): a restart on the same dir finds them
+ *   owncloud-fpprobe --fake-server --remove
+ *                               as --remove, for the domain "fpprobe-fake"
  *
- * stdout carries one line per event, flushed at once (live_gate_l0.sh waits for them):
+ * stdout carries one line per event, flushed at once (live_gate_l0.sh and live_gate_l1.sh wait for them):
  *   DOMAIN_ADDED, ROOT_PATH=<path>, CONNECTED, DISCONNECTED, HELLO version=<n>,
  *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>,
  *   DOMAIN_USER_ENABLED, DOMAIN_USER_DISABLED: whether the user switched the provider on in
@@ -21,22 +32,34 @@
  *     the domain times out) the probe reads it again every 2 s
  * stderr carries the log (the host's dial route, bell, every backend call).
  *
+ * --fake-server prints its own events too (fakeserverprobe.h, probehost.h), ends with
+ * CONTROL_CLOSED at the end of stdin, and lets the libraries log no debug messages
+ * (QT_LOGGING_RULES overrides that).
+ *
  * Exit status: 0 after a clean SIGTERM/SIGINT, a removal or DOMAIN_NOT_FOUND, 1 when the
- * domain could not be added, listed or removed, 2 for a usage error, 3 when a removal
- * timed out.
+ * domain could not be added, listed or removed (--fake-server: keeps running, see its ERROR
+ * lines), 2 for a usage error, 3 when a removal timed out.
  */
 
 #import "OCFileProviderKeys.h"
 
 #import <FileProvider/FileProvider.h>
 
+#include "controlchannel.h"
+#include "fakeserverprobe.h"
 #include "fileproviderhost.h"
+#include "probehost.h"
 #include "staticbackend.h"
+
+#include "account.h"
+#include "configfile.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QLoggingCategory>
 #include <QTimer>
+#include <QUuid>
 
 #include <dispatch/dispatch.h>
 
@@ -49,6 +72,8 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 using namespace std::chrono_literals;
 using namespace OCC::FileProvider;
 
@@ -58,6 +83,8 @@ namespace {
 
 const QString staticDomainId = QStringLiteral("fpprobe-static");
 const QString staticDisplayName = QStringLiteral("Probe");
+/// The fake server's account: fixed, so that a restart on the same state dir opens the same item store.
+const QUuid fakeAccountUuid(QStringLiteral("{6f707072-6f62-4566-a16b-6533e2f9d001}"));
 constexpr auto removeTimeout = 60s;
 constexpr auto userEnabledPoll = 2s;
 
@@ -118,14 +145,14 @@ void removeDomain(FileProviderHost *host)
  * has to tell "removed" from "not there (yet)", because an addDomain() whose probe was stopped
  * may still register the domain afterwards.
  */
-void removeIfRegistered(FileProviderHost *host)
+void removeIfRegistered(FileProviderHost *host, const QString &domainId)
 {
     if (qEnvironmentVariableIsSet("OWNCLOUD_FILEPROVIDER_TEST_ROOT")) {
         // the loopback host has no system domains to list
         removeDomain(host);
         return;
     }
-    NSString *identifier = staticDomainId.toNSString();
+    NSString *identifier = domainId.toNSString();
     [NSFileProviderManager getDomainsWithCompletionHandler:^(NSArray<NSFileProviderDomain *> *domains, NSError *error) {
         bool found = false;
         for (NSFileProviderDomain *domain in domains) {
@@ -191,8 +218,74 @@ private:
 
 int usage()
 {
-    std::fputs("usage: owncloud-fpprobe --static | --remove\n", stderr);
+    std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] | --fake-server --remove\n", stderr);
     return 2;
+}
+
+/// --remove: removes the domain if the system lists it, then exits.
+int runRemove(QCoreApplication &app, const QString &domainId)
+{
+    std::unique_ptr<FileProviderHost> host(createFileProviderHost(domainId, nullptr));
+    QTimer::singleShot(removeTimeout, &app, [] {
+        printEvent(QStringLiteral("ERROR removing the domain timed out"));
+        QCoreApplication::exit(3);
+    });
+    // from the event loop: a completion may be synchronous, and exit() before exec() is lost
+    QTimer::singleShot(0, &app, [h = host.get(), domainId] { removeIfRegistered(h, domainId); });
+    return app.exec();
+}
+
+/// --fake-server: see the file comment and fakeserverprobe.h.
+int runFakeServer(QCoreApplication &app, const QStringList &options)
+{
+    QString stateDir = QDir::tempPath() + QStringLiteral("/owncloud-fpprobe-fake");
+    if (options == QStringList{QStringLiteral("--remove")}) {
+        return runRemove(app, FakeServerProbe::domainId());
+    }
+    if (options.size() == 2 && options.first() == QLatin1String("--state-dir") && !options.last().isEmpty()) {
+        stateDir = options.last();
+    } else if (!options.isEmpty()) {
+        return usage();
+    }
+    stateDir = QDir(stateDir).absolutePath();
+    if (!QDir().mkpath(stateDir + QStringLiteral("/config")) || !QDir().mkpath(stateDir + QStringLiteral("/cache"))) {
+        printEvent(QStringLiteral("ERROR cannot create the state dir %1").arg(stateDir));
+        return 1;
+    }
+    // the item store goes to <config>/fileprovider/<account uuid>/, never into the app's own settings
+    OCC::ConfigFile::setConfDir(stateDir + QStringLiteral("/config"));
+    OCC::Account::setCommonCacheDirectory(stateDir + QStringLiteral("/cache"));
+    // 5,000 items in debug lines would distort the timings
+    QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+    qCInfo(lcProbe) << "Fake server probe, state in" << stateDir;
+
+    FakeServerProbe probe(fakeAccountUuid, printEvent);
+    ControlChannel control(STDIN_FILENO);
+    std::unique_ptr<UserEnabledWatch> userEnabled;
+
+    QObject::connect(&control, &ControlChannel::line, &probe, &FakeServerProbe::handleCommand);
+    QObject::connect(&control, &ControlChannel::closed, &app, [] {
+        printEvent(QStringLiteral("CONTROL_CLOSED"));
+        QCoreApplication::exit(0);
+    });
+    QObject::connect(&probe, &FakeServerProbe::quitRequested, &app, [] { QCoreApplication::exit(0); });
+    QObject::connect(&probe, &FakeServerProbe::domainAdded, &app, [&probe, &userEnabled] {
+        if (!userEnabled && probe.host()) {
+            userEnabled = std::make_unique<UserEnabledWatch>(probe.host());
+            userEnabled->read();
+        }
+    });
+    // aboutToQuit: DomainController stops the Spaces and disconnects the domain, as in the app
+    onTerminationSignal([] {
+        qCInfo(lcProbe) << "Terminating";
+        QCoreApplication::exit(0);
+    });
+
+    QTimer::singleShot(0, &probe, &FakeServerProbe::start);
+    const int status = app.exec();
+    // the watch reads the host, which the controller owns
+    userEnabled.reset();
+    return status;
 }
 
 } // namespace
@@ -206,27 +299,24 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("owncloud-fpprobe"));
 
     const QStringList args = app.arguments().mid(1);
-    if (args.size() != 1 || (args.first() != QLatin1String("--static") && args.first() != QLatin1String("--remove"))) {
+    const bool fakeServer = !args.isEmpty() && args.first() == QLatin1String("--fake-server");
+    if (!fakeServer && (args.size() != 1 || (args.first() != QLatin1String("--static") && args.first() != QLatin1String("--remove")))) {
         return usage();
     }
     if (qEnvironmentVariableIsSet("OWNCLOUD_FILEPROVIDER_TEST_ROOT")) {
         qCWarning(lcProbe) << "OWNCLOUD_FILEPROVIDER_TEST_ROOT is set: the loopback host stands in for the File Provider";
+    }
+    if (fakeServer) {
+        return runFakeServer(app, args.mid(1));
+    }
+    if (args.first() == QLatin1String("--remove")) {
+        return runRemove(app, staticDomainId);
     }
 
     StaticBackend backend(OCFP_PROTOCOL_VERSION, staticDomainId, printEvent);
     // destroyed before the backend it serves
     std::unique_ptr<FileProviderHost> host(createFileProviderHost(staticDomainId, nullptr));
     backend.setHost(host.get());
-
-    if (args.first() == QLatin1String("--remove")) {
-        QTimer::singleShot(removeTimeout, &app, [] {
-            printEvent(QStringLiteral("ERROR removing the domain timed out"));
-            QCoreApplication::exit(3);
-        });
-        // from the event loop: a completion may be synchronous, and exit() before exec() is lost
-        QTimer::singleShot(0, &app, [h = host.get()] { removeIfRegistered(h); });
-        return app.exec();
-    }
 
     QObject::connect(host.get(), &FileProviderHost::backendConnected, &app, [] { printEvent(QStringLiteral("CONNECTED")); });
     QObject::connect(host.get(), &FileProviderHost::backendDisconnected, &app, [] { printEvent(QStringLiteral("DISCONNECTED")); });

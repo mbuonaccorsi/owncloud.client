@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 ownCloud GmbH
+
+#pragma once
+
+#include <QElapsedTimer>
+#include <QMap>
+#include <QObject>
+#include <QPointer>
+#include <QSet>
+#include <QStringList>
+#include <QTimer>
+#include <QUuid>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+
+class FakeAM;
+class FileInfo;
+
+namespace OCC {
+class Account;
+}
+
+namespace OCC::FileProvider {
+
+class DomainController;
+class ProbeHost;
+class ProbeSpaceBackend;
+
+/** `owncloud-fpprobe --fake-server`: the real DomainController and SpaceBackend, behind the real host
+ * of domain "fpprobe-fake", serving a fake server (FakeAM) that the control commands below change.
+ *
+ * The account is built by hand (no AccountManager, AccountState or FolderMan: those would start the
+ * socket API of the app the probe is signed as). Its two Spaces are attached with VfsSetupParams
+ * built by hand, each with its own subtree of the fake server as its WebDAV url:
+ *
+ *   alpha  Space "fpprobe-alpha", folder "Alpha", <dav>/alpha
+ *          readme.txt, docs/{report.txt, notes.txt}, media/large.bin (1 MiB),
+ *          big/ (5,000 files, file-00000.txt ... file-04999.txt),
+ *          clash/ README.md + Readme.md (case), "Café.txt" (NFD) + "Café.txt" (NFC)
+ *   beta   Space "fpprobe-beta", folder "Beta", <dav>/beta
+ *          welcome.txt, shared/plan.txt (shared), deep/a/b/c/leaf.txt
+ *
+ * The seeded tree is the same in every run: ids, etags and mtimes are derived from the paths, so a
+ * probe restarted on the same state dir finds its items again. Every file carries a SHA1 checksum
+ * (oc:checksums, and OC-Checksum on GET, which the download validates); a file's bytes are
+ * <size> times one character. Every item is read-only on the wire (SpaceBackend::writable() is false).
+ *
+ * Commands (one per line; <space> is alpha or beta; paths are Space-relative, without spaces;
+ * a reply line for every command, ERROR command <verb>: <reason> when it can't be done):
+ *   add <space> <path> [<size> [<char>]]   a file (default 16 bytes of 'n'); a path ending in / adds a directory
+ *   edit <space> <path> [<size> [<char>]]  new contents (default: one byte more of the next letter), mtime now
+ *   rename <space> <path> <new name>       in the same directory
+ *   move <space> <path> <dir>              same name, into dir ("/" is the Space root)
+ *   delete <space> <path>                  a file or a directory
+ *     each replies CHANGED <verb> <space>/<path>[ <space>/<new path>]; the system sees it after a scan
+ *   scan [<space>]                         SpaceService::requestScan(): SCAN_REQUESTED space=<space> wait_for=<n>,
+ *                                          then SCAN_DONE space=<space> n=<n> error=<code> for the pass that saw
+ *                                          everything changed before the command (every pass prints SCAN_DONE)
+ *   offline [<space>] / online [<space>]   DomainController::setHostState(): HOST_STATE space=<space> state=<state>
+ *   info <space> <path>                    INFO space=<space> path=<path> type=<file|dir> size=<n> sha1=<hex|-> id=<id> etag=<etag>
+ *   withheld [<space>]                     WITHHELD space=<space> count=<n> names=<a|b|...> (SpaceBackend::withheldNames())
+ *   stall                                  STALL max_gap_ms=<n> window_ms=<n> ticks=<n>: the longest gap between two
+ *                                          main-thread heartbeats (every 20 ms) since the last stall, then resets
+ *   quit                                   BYE, then quitRequested()
+ *
+ * Other events: ATTACHED space=<space> id=<spaceId> path=<filesystem root>, ERROR attaching space=<space>: <text>,
+ * SPACE_STARTED space=<space> root=<id>, SPACE_START_FAILED space=<space> error=<code> message=<text>,
+ * SPACE_STATE space=<space> state=<BackendState> message=<text>, READY (both Spaces attached and started),
+ * and ProbeHost's and RecordingBackend's (probehost.h).
+ */
+class FakeServerProbe : public QObject
+{
+    Q_OBJECT
+
+public:
+    using Report = std::function<void(const QString &line)>;
+
+    static constexpr int bigFolderEntries = 5000;
+    static constexpr std::chrono::milliseconds heartbeatInterval{20};
+
+    /// The domain of the probe's host.
+    static QString domainId();
+    /// alpha, beta
+    static QStringList spaceKeys();
+    static QString spaceIdFor(const QString &spaceKey);
+    /// The fake server's tree: one directory per Space key.
+    static FileInfo seedTree();
+    /// The SHA1 (hex) of a fake file's bytes: size times c.
+    static QByteArray contentSha1(quint64 size, char c);
+
+    /** Creates the account and the fake server; nothing runs before start().
+     *
+     * ConfigFile's directory (the item store) and Account's cache directory must be set before.
+     */
+    FakeServerProbe(const QUuid &accountUuid, Report report, QObject *parent = nullptr);
+    /// Resets DomainController's factories and destroys the account (which shuts its controller down).
+    ~FakeServerProbe() override;
+
+    /// Installs DomainController's host and Space service factories and attaches both Spaces.
+    void start();
+
+    /// One control line, see above.
+    void handleCommand(const QString &line);
+
+    Account *account() const;
+    FakeAM *fakeAm() const;
+    /// nullptr before the domain setup.
+    ProbeHost *host() const;
+    DomainController *controller() const;
+
+Q_SIGNALS:
+    void quitRequested();
+    /// The host added the domain (after DOMAIN_ADDED).
+    void domainAdded();
+
+private:
+    friend class ProbeSpaceBackend;
+
+    struct Target
+    {
+        QString key;
+        QString path;
+        QString fullPath;
+    };
+
+    void report(const QString &line) const;
+    void commandError(const QString &verb, const QString &reason) const;
+    /// Parses "<space> <path>" from args[0..1]; false (after an error reply) when invalid.
+    bool target(const QString &verb, const QStringList &args, int index, Target *out) const;
+    /// The Space keys of an optional argument; empty (after an error reply) when invalid.
+    QStringList spacesArg(const QString &verb, const QStringList &args) const;
+
+    void add(const QStringList &args);
+    void edit(const QStringList &args);
+    void rename(const QStringList &args);
+    void move(const QStringList &args);
+    void remove(const QStringList &args);
+    void scan(const QStringList &args);
+    void setHostState(const QString &verb, const QStringList &args);
+    void info(const QStringList &args);
+    void withheld(const QStringList &args);
+    void stall();
+
+    void onBackendCreated(const QString &spaceKey, ProbeSpaceBackend *backend);
+    void onSpaceStarted(const QString &spaceKey, bool ok);
+    void onScanFinished(const QString &spaceKey);
+    void checkReady();
+    void onHeartbeat();
+
+    Report _report;
+    std::unique_ptr<Account> _account;
+    FakeAM *_fakeAm = nullptr;
+    QPointer<DomainController> _controller;
+    QPointer<ProbeHost> _host;
+    QMap<QString, QPointer<ProbeSpaceBackend>> _backends;
+    QSet<QString> _attached;
+    QSet<QString> _started;
+    bool _ready = false;
+
+    QTimer _heartbeat;
+    QElapsedTimer _sinceTick;
+    QElapsedTimer _window;
+    qint64 _maxGapMs = 0;
+    qint64 _ticks = 0;
+};
+
+} // namespace OCC::FileProvider
