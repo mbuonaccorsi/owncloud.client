@@ -1287,7 +1287,9 @@ private:
             fail(a, QStringLiteral("the switch completed without removing a classic folder"));
             return;
         }
-        const bool strictReport = qEnvironmentVariableIsSet("OWNCLOUD_FPSWITCH_STRICT_REPORT");
+        // strict unless OWNCLOUD_FPSWITCH_LENIENT_REPORT is set: that tolerates the conflict of the final sync being reported as
+        // its original (fixed, see testConflictOfTheFinalSyncIsReported()), to compare with the old behaviour
+        const bool strictReport = !qEnvironmentVariableIsSet("OWNCLOUD_FPSWITCH_LENIENT_REPORT");
         // what the report has to name, and what has to be named in it only because the engine's own conflict copies are not
         QSet<QString> required;
         QSet<QString> engineConflictCopies;
@@ -1352,8 +1354,8 @@ private:
         for (const auto &path : result.localOnlyFiles) {
             listed.insert(path);
         }
-        // The conflict of the final sync itself is reported as its original (which has the server's content now), and its copy is
-        // only reported by a sync that follows: see testConflictOfTheFinalSyncIsReported().
+        // The conflict of the final sync itself is reported by its copy, not its original (which has the server's content now):
+        // see testConflictOfTheFinalSyncIsReported(). Only a lenient run tolerates the old report.
         qsizetype requiredCount = 0;
         for (const auto &path : std::as_const(required)) {
             if (engineConflictCopies.contains(path) && !strictReport) {
@@ -2765,7 +2767,7 @@ private Q_SLOTS:
         }
         qInfo() << "randomised switches: completed" << RandomisedSwitchScenario::completedSwitches << "stopped" << RandomisedSwitchScenario::abortedSwitches
                 << "files reported as local-only" << RandomisedSwitchScenario::reportedLocalOnlyFiles << "edits nobody could know of"
-                << RandomisedSwitchScenario::toleratedLateEdits << "conflict reports of the known defect" << RandomisedSwitchScenario::toleratedConflictReports;
+                << RandomisedSwitchScenario::toleratedLateEdits << "conflict reports tolerated (lenient run)" << RandomisedSwitchScenario::toleratedConflictReports;
         QVERIFY(RandomisedSwitchScenario::completedSwitches > 0);
         QVERIFY(RandomisedSwitchScenario::abortedSwitches > 0);
     }
@@ -2969,7 +2971,6 @@ private Q_SLOTS:
         const QString copy = QDir::toNativeSeparators(classicPath + QLatin1Char('/') + copies.first());
         const QString original = QDir::toNativeSeparators(classicPath + QStringLiteral("/doc.txt"));
         const auto &reported = outcome->result.localOnlyFiles;
-        QEXPECT_FAIL("", "defect: the conflict is reported as the original, which has the server's content, not as the copy that exists only locally", Abort);
         QVERIFY2(reported.contains(copy) && !reported.contains(original), qPrintable(reported.join(QLatin1Char(','))));
     }
 

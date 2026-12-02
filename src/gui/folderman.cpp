@@ -1630,7 +1630,26 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
             if (!s.syncing) {
                 return;
             }
-            if (item->_status == SyncFileItem::FileIgnored || item->_status == SyncFileItem::Conflict) {
+            if (item->_status == SyncFileItem::Conflict && item->instruction() == CSYNC_INSTRUCTION_CONFLICT) {
+                // A conflict of this sync: the item is the original, which has the server's content now. What the user saved
+                // is in the conflict copy, named in the journal's conflict records by its base (any older copy of it, too).
+                const QByteArray base = item->_file.toUtf8();
+                SyncJournalDb *journal = f->journalDb();
+                bool copyFound = false;
+                for (const auto &copy : journal->conflictRecordPaths()) {
+                    const QString copyPath = folderPath + QString::fromUtf8(copy);
+                    if (journal->conflictRecord(copy).initialBasePath == base && QFileInfo::exists(copyPath)) {
+                        s.localOnly.insert(copyPath);
+                        copyFound = true;
+                    }
+                }
+                if (!copyFound) {
+                    // better the original than nothing: the user has to look there
+                    qCWarning(lcFolderMan) << "No conflict copy found for" << item->_file;
+                    s.localOnly.insert(folderPath + item->destination());
+                }
+            } else if (item->_status == SyncFileItem::FileIgnored || item->_status == SyncFileItem::Conflict) {
+                // an ignored file, or an older conflict copy (the item is the copy)
                 s.localOnly.insert(folderPath + item->destination());
             } else if (Progress::isWarningKind(item->_status)) {
                 s.runFailed = true;
