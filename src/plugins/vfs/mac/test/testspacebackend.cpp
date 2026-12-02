@@ -2205,6 +2205,1147 @@ private:
     QHash<QString, Op *> _moving;
 };
 
+
+// ---- the collision model (testModelBasedCollisions) ----
+
+/// The mtime of a content in the collision model: three values only, so that the conflict names of different writes coincide.
+qint64 collisionMtime(int token)
+{
+    return 1'700'300'000 + token % 3;
+}
+
+/** name, then the names a write of it may take (ruling 6a): conflictFileName() and its numbered successors, as the backend
+ * numbers them (" (2)" before the extension). Five of them are tried; the sixth is one too many.
+ */
+QStringList collisionFamily(const QString &name, qint64 mtime)
+{
+    QStringList names{name};
+    const QString copy = ConflictPolicy::conflictFileName(name, mtime);
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    const QString extension = dot > 0 ? name.mid(dot) : QString();
+    names.append(copy);
+    for (int number = 2; number <= 6; ++number) {
+        const QString suffix = QStringLiteral(" (%1)").arg(number);
+        if (!extension.isEmpty() && copy.endsWith(extension)) {
+            names.append(QString(copy.chopped(extension.size()) + suffix + extension));
+        } else {
+            names.append(QString(copy + suffix));
+        }
+    }
+    return names;
+}
+
+/** One randomised run of name collisions (ruling 6a) against a server that other people change.
+ *
+ * The server is a FileInfo tree behind the fixture's request hook, which answers as WebDAV does (409 for a missing parent, 405
+ * for an existing name on MKCOL, 412 for a MOVE with Overwrite: F onto a taken name) and either honours If-None-Match: * on a
+ * PUT (412) or ignores it as oCIS does (the PUT overwrites). "Another user" creates files and folders, and renames and moves
+ * files, at the name asked for and at its conflict names (same content as the local item or other, files and folders), before
+ * the request and at the arrival of its requests. Requests fail before the server acts, or are applied and their replies lost;
+ * the host state goes Offline and back while a write is in flight. The simulated fileproviderd issues one request at a time
+ * (createItem, or modifyItem for a rename or move), sends it again when it fails, and scans now and then.
+ *
+ * On a server that ignores If-None-Match a PUT cannot be made safe against a file that appears between the look and the PUT,
+ * so there the other user never takes a name the backend has just looked at and found free (nor the name of a PUT as it
+ * arrives). Everything else is open to it, on both servers.
+ *
+ * The checks:
+ * - at every request: nothing the backend sends overwrites (a PUT onto a name that exists, a MOVE onto one), the backend
+ *   deletes nothing, moves only the item of its request, and never moves an item that already is at a conflict name of the
+ *   request on to another one; a request makes no second copy of the same file (a retry adopts the copy of the first
+ *   attempt; a folder is the documented exception, a folder at a conflict name is no match: the next name);
+ * - at every request and every reply: no item of the server changes name, parent, type or bytes unless the other user moved
+ *   it or the request is its move (nothing is deleted, nothing replaced);
+ * - every reply: completed once, the descriptor closed, never FilenameCollision, an item with its place in the store, at the
+ *   name asked for or at one of the first five conflict names, which is on the server as the reply says (the new content,
+ *   or the item moved, or the folder); a conflict name only for an item the request made or moved (a file with the content
+ *   of the local one is adopted, and so is a folder at the name asked for);
+ * - a reply under another name: the server's item at the name asked for is known to the store (and signalled) soon after;
+ * - the store never has two live rows with one name;
+ * - at the end, on a quiet network and after a scan: the store is the server's tree, every request that did not succeed was
+ *   refused for lack of a free name among the five, every attempt completed exactly once.
+ */
+class CollisionModel
+{
+public:
+    enum class Kind { CreateFile, Reimport, CreateFolder, Rename, Move };
+
+    struct Op
+    {
+        int number = 0;
+        Kind kind = Kind::CreateFile;
+        QString parentId;
+        QString parentPath;
+        /// the name asked for, and its family
+        QString name;
+        QStringList family;
+        /// rename or move: the item
+        QString itemId;
+        int token = -1;
+        qint64 mtime = 0;
+        Item item;
+        ItemVersion base;
+        quint64 fields = 0;
+        quint64 options = 0;
+        int attempts = 0;
+        bool finished = false;
+        /// the ids the backend created for it (a PUT of a new file, a MKCOL)
+        QSet<QString> createdIds;
+        QString lastError;
+        ErrorCode lastCode = ErrorCode::Unsupported;
+        /// the item at the name asked for when a reply came under another name: the store must learn it
+        QString revealId;
+        bool isDir() const { return kind == Kind::CreateFolder; }
+        bool creates() const { return kind == Kind::CreateFile || kind == Kind::Reimport || kind == Kind::CreateFolder; }
+        bool hasContents() const { return kind == Kind::CreateFile || kind == Kind::Reimport; }
+    };
+
+    struct Attempt
+    {
+        int completions = 0;
+        bool fdClosed = false;
+    };
+
+    CollisionModel(quint32 seed, bool honoursIfNoneMatch, bool checksums)
+        : _seed(seed)
+        , _rng(seed)
+        , _honours(honoursIfNoneMatch)
+        , _checksums(checksums)
+        , _space(FileInfo())
+    {
+    }
+
+    ~CollisionModel()
+    {
+        // the backend answers what is pending when it goes away, after the members below are gone
+        _alive = false;
+        _space.recordRequests();
+    }
+
+    QString failure() const { return _failure; }
+    int stat(const QString &name) const
+    {
+        const auto it = _stats.find(name);
+        return it == _stats.end() ? 0 : it->second;
+    }
+    QString summary() const
+    {
+        QStringList parts;
+        for (const auto &[name, count] : _stats) {
+            parts.append(QStringLiteral("%1=%2").arg(name).arg(count));
+        }
+        return QStringLiteral("seed %1: ").arg(_seed) + parts.join(QLatin1Char(' '));
+    }
+
+    void run(int ops)
+    {
+        if (!_space.opened()) {
+            fail(QStringLiteral("the store did not open"));
+            return;
+        }
+        remote().fileId = "idroot";
+        setup();
+        for (int i = 0; i < ops && _failure.isEmpty(); ++i) {
+            if (Op *op = makeOp()) {
+                stage(*op);
+                runOp(*op);
+            }
+            if (_failure.isEmpty() && chance(25)) {
+                _space.backend->requestScan();
+            }
+        }
+        if (_failure.isEmpty()) {
+            finish();
+        }
+    }
+
+private:
+    // ---- helpers ----
+
+    bool chance(int percent) { return _rng.bounded(100) < percent; }
+
+    void fail(const QString &message)
+    {
+        if (_failure.isEmpty()) {
+            _failure = QStringLiteral("seed %1 (%2, %3), op %4: ")
+                           .arg(_seed)
+                           .arg(_honours ? "honours If-None-Match" : "ignores If-None-Match", _checksums ? "checksums" : "size and mtime")
+                           .arg(_current ? _current->number : 0)
+                + message;
+            if (qEnvironmentVariableIsSet("FP_MODEL_TRACE_DIR")) {
+                QFile file(qEnvironmentVariable("FP_MODEL_TRACE_DIR")
+                    + QStringLiteral("/collision-seed-%1-%2-%3.log").arg(_seed).arg(_honours ? "honours" : "ignores", _checksums ? "checksum" : "etag"));
+                if (file.open(QIODevice::WriteOnly)) {
+                    file.write((_log.join(QLatin1Char('\n')) + QStringLiteral("\nFAILED: ") + _failure).toUtf8());
+                }
+            }
+        }
+    }
+
+    void trace(const QString &line)
+    {
+        if (qEnvironmentVariableIsSet("FP_MODEL_TRACE_DIR")) {
+            _log.append(line);
+        }
+    }
+
+    static QString parentPathOf(const QString &path)
+    {
+        const auto slash = path.lastIndexOf(QLatin1Char('/'));
+        return slash < 0 ? QString() : path.left(slash);
+    }
+    static QString join(const QString &dir, const QString &name) { return dir.isEmpty() ? name : dir + QLatin1Char('/') + name; }
+    static bool isWithin(const QString &path, const QString &dir) { return path == dir || path.startsWith(dir + QLatin1Char('/')); }
+
+    FileInfo &remote() { return _space.remote(); }
+    FileInfo *serverAt(const QString &path) { return path.isEmpty() ? &remote() : remote().find(path); }
+    QByteArray freshId() { return QByteArrayLiteral("id") + QByteArray::number(++_lastId).rightJustified(5, '0'); }
+
+    QByteArray checksumHeaderOf(int token)
+    {
+        return QByteArrayLiteral("SHA1:") + checksumOf(tokenContent(token), CheckSums::Algorithm::SHA1);
+    }
+
+    /// A file of the server with token's content (the other user's, or the backend's PUT).
+    FileInfo *putFile(const QString &path, int token)
+    {
+        FileInfo *info = remote().create(path, static_cast<quint64>(tokenSize + token), char('a' + token % 26));
+        info->fileId = freshId();
+        info->fileSize = info->contentSize;
+        info->setLastModifiedFromSecondsUTC(collisionMtime(token));
+        info->checksums = _checksums ? checksumHeaderOf(token) : QByteArray();
+        remote().find(path, /*invalidateEtags=*/true);
+        return info;
+    }
+
+    FileInfo *putFolder(const QString &path)
+    {
+        FileInfo *info = remote().createDir(path);
+        info->fileId = freshId();
+        return info;
+    }
+
+    // ---- what the server has, as the model expects it ----
+
+    struct State
+    {
+        QString parentId;
+        QString name;
+        bool isDir = false;
+        qint64 size = 0;
+        char contentChar = 0;
+        bool operator==(const State &other) const
+        {
+            return std::tie(parentId, name, isDir, size, contentChar) == std::tie(other.parentId, other.name, other.isDir, other.size, other.contentChar);
+        }
+    };
+
+    void snapshotInto(const FileInfo &dir, const QString &path, std::map<QString, State> *out, std::map<QString, QString> *paths)
+    {
+        for (const auto &child : dir.children) {
+            const QString id = QString::fromUtf8(child.fileId);
+            (*out)[id] = State{QString::fromUtf8(dir.fileId), child.name, child.isDir, child.isDir ? 0 : static_cast<qint64>(child.contentSize),
+                child.isDir ? char(0) : child.contentChar};
+            const QString childPath = join(path, child.name);
+            if (paths) {
+                (*paths)[id] = childPath;
+            }
+            if (child.isDir) {
+                snapshotInto(child, childPath, out, paths);
+            }
+        }
+    }
+
+    /// No item changed but by the other user's own moves and the move of the request: nothing is renamed, replaced or overwritten.
+    void checkState(const QString &when)
+    {
+        std::map<QString, State> now;
+        snapshotInto(remote(), QString(), &now, nullptr);
+        for (const auto &[id, state] : _expected) {
+            const auto it = now.find(id);
+            if (it == now.end()) {
+                fail(QStringLiteral("%1: the server's %2 (%3) is gone").arg(when, id, state.name));
+                return;
+            }
+            if (!(it->second == state)) {
+                fail(QStringLiteral("%1: the server's %2 changed: %3 in %4 (%5 bytes of '%6') became %7 in %8 (%9 bytes of '%10')")
+                         .arg(when, id, state.name, state.parentId)
+                         .arg(state.size)
+                         .arg(QChar::fromLatin1(state.contentChar), it->second.name, it->second.parentId)
+                         .arg(it->second.size)
+                         .arg(QChar::fromLatin1(it->second.contentChar)));
+                return;
+            }
+        }
+        // what is new is expected from now on
+        for (const auto &[id, state] : now) {
+            _expected.emplace(id, state);
+        }
+    }
+
+    /// An item moved by someone entitled to: the other user, or the backend moving the item of its request.
+    void expectMoved(const QString &id, const QString &newParentId, const QString &newName)
+    {
+        const auto it = _expected.find(id);
+        if (it != _expected.end()) {
+            it->second.parentId = newParentId;
+            it->second.name = newName;
+        }
+    }
+
+    // ---- the other user ----
+
+    enum class Other { FileOther, FileSame, Folder, Noise };
+
+    bool isFreeFor(const QString &path, const QSet<QString> &prot)
+    {
+        return !prot.contains(path) && !serverAt(path) && serverAt(parentPathOf(path)) && serverAt(parentPathOf(path))->isDir;
+    }
+
+    /// A file or folder of the other user at path, or one of its noise files moved there.
+    bool otherTakes(const QString &path, Other what, const QSet<QString> &prot)
+    {
+        if (!isFreeFor(path, prot)) {
+            return false;
+        }
+        switch (what) {
+        case Other::FileOther:
+            putFile(path, _otherToken++);
+            ++_stats["other-file"];
+            break;
+        case Other::FileSame:
+            if (!_current || _current->token < 0) {
+                putFile(path, _otherToken++);
+            } else {
+                putFile(path, _current->token);
+                ++_stats["other-same-content"];
+            }
+            break;
+        case Other::Folder:
+            putFolder(path);
+            putFile(path + QStringLiteral("/inside"), _otherToken++);
+            ++_stats["other-folder"];
+            break;
+        case Other::Noise: {
+            // one of its own files, moved or renamed to the name
+            QStringList candidates;
+            for (const auto &id : std::as_const(_noise)) {
+                candidates.append(id);
+            }
+            if (candidates.isEmpty()) {
+                return false;
+            }
+            const QString id = candidates.at(_rng.bounded(candidates.size()));
+            std::map<QString, State> now;
+            std::map<QString, QString> paths;
+            snapshotInto(remote(), QString(), &now, &paths);
+            if (!paths.count(id)) {
+                _noise.remove(id);
+                return false;
+            }
+            const FileInfo *dest = serverAt(parentPathOf(path));
+            remote().rename(paths[id], path);
+            expectMoved(id, QString::fromUtf8(dest->fileId), path.mid(path.lastIndexOf(QLatin1Char('/')) + 1));
+            // at a name a request may take: it stays there
+            _noise.remove(id);
+            ++_stats["other-moved-in"];
+            break;
+        }
+        }
+        trace(QStringLiteral("  other takes %1").arg(path));
+        return true;
+    }
+
+    void otherNoise(const QSet<QString> &prot)
+    {
+        static const QStringList dirs{QString(), QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("A/sub"), QStringLiteral("B/bsub")};
+        const QString path = join(dirs.at(_rng.bounded(dirs.size())), QStringLiteral("n%1").arg(_rng.bounded(8)));
+        if (isFreeFor(path, prot)) {
+            const FileInfo *info = putFile(path, _otherToken++);
+            _noise.insert(QString::fromUtf8(info->fileId));
+        }
+    }
+
+    /// A name of the family of the request being served, the first more likely than the later.
+    QString someFamilyPath(const Op &op)
+    {
+        static const int weights[] = {35, 25, 15, 10, 7, 5, 3};
+        int roll = _rng.bounded(100);
+        int index = 0;
+        for (; index < 6 && roll >= weights[index]; ++index) {
+            roll -= weights[index];
+        }
+        return join(op.parentPath, op.family.at(index));
+    }
+
+    Other someOther(const Op &op)
+    {
+        const int roll = _rng.bounded(100);
+        if (op.kind == Kind::CreateFolder) {
+            return roll < 40 ? Other::Folder : roll < 80 ? Other::FileOther : Other::Noise;
+        }
+        if (op.hasContents()) {
+            return roll < 25 ? Other::FileSame : roll < 70 ? Other::FileOther : roll < 85 ? Other::Folder : Other::Noise;
+        }
+        return roll < 45 ? Other::FileOther : roll < 70 ? Other::Folder : Other::Noise;
+    }
+
+    /// The other user's work while the backend is at it.
+    void inject(const QSet<QString> &prot)
+    {
+        const int roll = _rng.bounded(100);
+        if (roll < 55 && _current) {
+            otherTakes(someFamilyPath(*_current), someOther(*_current), prot);
+        } else if (roll < 65 && _current) {
+            // everything the request may take, but one
+            const int spare = 1 + _rng.bounded(6);
+            for (int index = 0; index < 7; ++index) {
+                if (index != spare) {
+                    otherTakes(join(_current->parentPath, _current->family.at(index)), chance(30) ? Other::Folder : Other::FileOther, prot);
+                }
+            }
+            ++_stats["other-blockade"];
+        } else {
+            otherNoise(prot);
+        }
+    }
+
+    /// Before the request: the other user has been at the names already.
+    void stage(Op &op)
+    {
+        // _current is set for the sake of someOther() and otherTakes()
+        _current = &op;
+        const QSet<QString> none;
+        if (chance(60)) {
+            otherTakes(join(op.parentPath, op.family.at(0)), someOther(op), none);
+        }
+        if (chance(30)) {
+            otherTakes(join(op.parentPath, op.family.at(1)), someOther(op), none);
+        }
+        if (chance(15)) {
+            otherTakes(join(op.parentPath, op.family.at(2)), someOther(op), none);
+        }
+        if (chance(3)) {
+            // all of them, but a name (so, now and then, none is left)
+            const int spare = chance(50) ? 6 : _rng.bounded(7);
+            for (int index = 0; index < 7; ++index) {
+                if (index != spare) {
+                    otherTakes(join(op.parentPath, op.family.at(index)), chance(30) ? Other::Folder : Other::FileOther, none);
+                }
+            }
+            ++_stats["other-blockade"];
+        }
+        checkState(QStringLiteral("before the request"));
+    }
+
+    // ---- the server ----
+
+    QNetworkReply *errorReply(QNetworkAccessManager::Operation op, const QNetworkRequest &request, int status)
+    {
+        return new FakeErrorReply(op, request, fakeAm(_space.account()), status);
+    }
+
+    static QByteArray verbOf(QNetworkAccessManager::Operation op, const QNetworkRequest &request)
+    {
+        QByteArray verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+        if (verb.isEmpty() && op == QNetworkAccessManager::GetOperation) {
+            verb = "GET";
+        } else if (verb.isEmpty() && op == QNetworkAccessManager::PutOperation) {
+            verb = "PUT";
+        } else if (verb.isEmpty() && op == QNetworkAccessManager::DeleteOperation) {
+            verb = "DELETE";
+        }
+        return verb;
+    }
+
+    /// The request hook: the server, its faults and the other user.
+    QNetworkReply *handle(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device)
+    {
+        const QByteArray verb = verbOf(op, request);
+        const QString path = getFilePathFromUrl(request.url());
+        if (!_alive || path.isNull() || (verb != "PROPFIND" && verb != "PUT" && verb != "MKCOL" && verb != "MOVE" && verb != "DELETE")) {
+            return nullptr;
+        }
+        const bool isWrite = verb != "PROPFIND";
+        const QString destination = verb == "MOVE" ? getFilePathFromUrl(QUrl::fromEncoded(request.rawHeader("Destination"))) : QString();
+        trace(QStringLiteral("server: %1 %2 %3 %4").arg(QString::fromUtf8(verb), path, destination, QString::fromUtf8(request.rawHeader("If-None-Match"))));
+        checkState(QStringLiteral("at %1 %2").arg(QString::fromUtf8(verb), path));
+        if (verb == "DELETE") {
+            _violations.append(QStringLiteral("the backend sent DELETE %1").arg(path));
+            return errorReply(op, request, 500);
+        }
+        if (_chaos && chance(_mutationRate)) {
+            QSet<QString> prot;
+            if (!_honours) {
+                // a PUT that ignores If-None-Match overwrites what appeared since the look: not to be made safe
+                prot = _lookedFree;
+                if (verb == "PUT") {
+                    prot.insert(path);
+                }
+            }
+            inject(prot);
+        }
+        int fault = 0; // 1 fails before the server acts, 2 loses the reply
+        if (_chaos && chance(_faultRate)) {
+            fault = isWrite ? 1 + _rng.bounded(2) : 1;
+        }
+        if (fault == 1) {
+            ++_stats["fault-before"];
+            QNetworkReply *reply = errorReply(op, request, chance(50) ? 500 : 503);
+            if (chance(25)) {
+                static_cast<FakeErrorReply *>(reply)->setError(QNetworkReply::TimeoutError, QStringLiteral("timeout"));
+            }
+            return reply;
+        }
+        QNetworkReply *reply = serve(verb, op, request, device, path, destination);
+        if (reply && fault == 2) {
+            // applied, and the client never hears of it
+            ++_stats["fault-reply-lost"];
+            if (qobject_cast<FakeErrorReply *>(reply)) {
+                return reply;
+            }
+            delete reply;
+            return errorReply(op, request, 500);
+        }
+        return reply;
+    }
+
+    QNetworkReply *serve(const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device, const QString &path,
+        const QString &destination)
+    {
+        auto *am = fakeAm(_space.account());
+        if (verb == "PROPFIND") {
+            if (request.rawHeader("Depth") == "0") {
+                if (serverAt(path)) {
+                    _lookedFree.remove(path);
+                } else if (_current) {
+                    _lookedFree.insert(path);
+                }
+            }
+            return new FakePropfindReply(remote(), op, request, am);
+        }
+        if (!_current) {
+            _violations.append(QStringLiteral("%1 %2 outside of a request").arg(QString::fromUtf8(verb), path));
+            return errorReply(op, request, 500);
+        }
+        Op &owner = *_current;
+        _lookedFree.remove(path);
+        FileInfo *target = serverAt(path);
+        FileInfo *parent = serverAt(parentPathOf(path));
+        if (verb == "PUT") {
+            const QByteArray payload = device ? device->readAll() : QByteArray();
+            if (!parent || !parent->isDir) {
+                return errorReply(op, request, chance(50) ? 409 : 404);
+            }
+            if (target && target->isDir) {
+                return errorReply(op, request, 405);
+            }
+            if (target && request.rawHeader("If-None-Match") == "*" && _honours) {
+                ++_stats["put-412"];
+                return errorReply(op, request, 412);
+            }
+            const int token = static_cast<int>(payload.size()) - tokenSize;
+            if (payload != tokenContent(token) || token != owner.token) {
+                _violations.append(QStringLiteral("PUT %1 sent content that is not the request's (%2 bytes)").arg(path).arg(payload.size()));
+                return errorReply(op, request, 500);
+            }
+            if (target) {
+                // only a server that ignores If-None-Match gets here, and the backend has looked: it must not have sent this
+                _violations.append(QStringLiteral("PUT %1 overwrote %2 (a file of %3 bytes) with the content of op %4")
+                                       .arg(path, QString::fromUtf8(target->fileId))
+                                       .arg(target->contentSize)
+                                       .arg(owner.number));
+                target->contentSize = static_cast<quint64>(payload.size());
+                target->fileSize = target->contentSize;
+                target->contentChar = payload.at(0);
+                remote().find(path, /*invalidateEtags=*/true);
+                return errorReply(op, request, 500);
+            }
+            if (owner.hasContents() && !owner.createdIds.isEmpty()) {
+                _violations.append(QStringLiteral("PUT %1 made a second copy of the content of op %2 (the first is %3)")
+                                       .arg(path)
+                                       .arg(owner.number)
+                                       .arg(owner.createdIds.values().first()));
+            }
+            FileInfo *info = putFile(path, token);
+            info->setLastModifiedFromSecondsUTC(request.rawHeader("X-OC-Mtime").toLongLong());
+            const QString id = QString::fromUtf8(info->fileId);
+            owner.createdIds.insert(id);
+            _claimed.insert(id);
+            ++_stats["backend-put"];
+            return new ScriptedReply(op, request, am, 200, {}, {{"OC-ETag", info->etag}, {"ETag", info->etag}, {"OC-FileId", info->fileId}, {"X-OC-MTime", "accepted"}});
+        }
+        if (verb == "MKCOL") {
+            if (!parent || !parent->isDir) {
+                return errorReply(op, request, 409);
+            }
+            if (target) {
+                ++_stats["mkcol-405"];
+                return errorReply(op, request, 405);
+            }
+            FileInfo *created = putFolder(path);
+            owner.createdIds.insert(QString::fromUtf8(created->fileId));
+            _claimed.insert(QString::fromUtf8(created->fileId));
+            ++_stats["backend-mkcol"];
+            return new ScriptedReply(op, request, am, 201, {}, {{"OC-FileId", created->fileId}});
+        }
+        // MOVE
+        if (!target) {
+            return errorReply(op, request, 404);
+        }
+        FileInfo *destParent = serverAt(parentPathOf(destination));
+        if (destination.isEmpty() || !destParent || !destParent->isDir) {
+            return errorReply(op, request, 409);
+        }
+        if (isWithin(destination, path)) {
+            return errorReply(op, request, 403);
+        }
+        if (request.rawHeader("Overwrite") != "F") {
+            _violations.append(QStringLiteral("MOVE %1 -> %2 without Overwrite: F").arg(path, destination));
+            return errorReply(op, request, 500);
+        }
+        if (serverAt(destination)) {
+            ++_stats["move-412"];
+            return errorReply(op, request, 412);
+        }
+        const QString id = QString::fromUtf8(target->fileId);
+        if (owner.creates() || id != owner.itemId) {
+            // the item at the path was replaced after the backend checked its id (a MOVE cannot be made conditional on it): not
+            // possible here, the other user never moves what the system has
+            _violations.append(QStringLiteral("MOVE %1 -> %2 moves %3, the request is for %4").arg(path, destination, id, owner.itemId));
+            return errorReply(op, request, 500);
+        }
+        const QString destName = destination.mid(destination.lastIndexOf(QLatin1Char('/')) + 1);
+        const QString sourceName = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+        if (destName != owner.name && owner.family.contains(destName) && owner.family.contains(sourceName) && parentPathOf(path) == parentPathOf(destination)) {
+            _violations.append(QStringLiteral("MOVE %1 -> %2 moves an item that is at a conflict name already to another one").arg(path, destination));
+        }
+        remote().rename(path, destination);
+        expectMoved(id, QString::fromUtf8(destParent->fileId), destName);
+        ++_stats["backend-move"];
+        return new ScriptedReply(op, request, am, 201, {}, {});
+    }
+
+    // ---- the system ----
+
+    void setup()
+    {
+        // the server before the client has seen it
+        for (const char *dir : {"A", "B", "A/sub", "B/bsub"}) {
+            putFolder(QString::fromLatin1(dir));
+        }
+        for (const char *file : {"r1", "A/a1", "A/a2", "B/b1", "B/b2", "A/sub/s1"}) {
+            putFile(QString::fromLatin1(file), _otherToken++);
+        }
+        // known to the system: the initial items
+        _space.recordRequests([this](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device) {
+            return handle(op, request, device);
+        });
+        if (const auto started = _space.start(); started->error) {
+            fail(QStringLiteral("start: ") + started->error.message);
+            return;
+        }
+        exploreAll();
+        std::map<QString, State> now;
+        snapshotInto(remote(), QString(), &now, nullptr);
+        for (const auto &[id, state] : now) {
+            _claimed.insert(id);
+        }
+        // the folders the requests are made in stay where they are
+        for (const auto &dir : dirPaths()) {
+            _fixedDirs.insert(QString::fromUtf8(serverAt(dir)->fileId));
+        }
+        checkState(QStringLiteral("setup"));
+        _chaos = true;
+    }
+
+    /// Lists every folder the store has, as Finder would when the user opens them.
+    void exploreAll()
+    {
+        QSet<QString> seen;
+        for (bool more = true; more && _failure.isEmpty();) {
+            more = false;
+            for (const auto &row : _space.store.workingSet({}, -1)) {
+                if (row.isDir && !seen.contains(row.id)) {
+                    seen.insert(row.id);
+                    more = true;
+                    _space.enumerateAll(row.id);
+                    break;
+                }
+            }
+        }
+    }
+
+    static const QStringList &dirPaths()
+    {
+        static const QStringList dirs{QString(), QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("A/sub"), QStringLiteral("B/bsub")};
+        return dirs;
+    }
+
+    QString pickName()
+    {
+        static const QStringList pool{QStringLiteral("x"), QStringLiteral("y.txt"), QStringLiteral("z"), QStringLiteral("w.md"), QStringLiteral("v"),
+            QStringLiteral("u.txt")};
+        return pool.at(_rng.bounded(pool.size()));
+    }
+
+    /// A new request of the system, from what it has; nullptr when there is none to make now.
+    Op *makeOp()
+    {
+        auto op = std::make_unique<Op>();
+        op->number = static_cast<int>(_ops.size()) + 1;
+        const int roll = _rng.bounded(100);
+        op->kind = roll < 28 ? Kind::CreateFile : roll < 40 ? Kind::Reimport : roll < 54 ? Kind::CreateFolder : roll < 77 ? Kind::Rename : Kind::Move;
+        const QString parentPath = dirPaths().at(_rng.bounded(dirPaths().size()));
+        op->name = pickName();
+        if (op->creates()) {
+            op->parentPath = parentPath;
+            op->parentId = QString::fromUtf8(serverAt(parentPath)->fileId);
+            op->token = op->hasContents() ? ++_lastToken : -1;
+            op->mtime = collisionMtime(op->hasContents() ? op->token : op->number);
+            op->options = op->kind == Kind::Reimport ? CreateOption::MayAlreadyExist : 0;
+            op->item = Space::newItem(op->parentId, op->name, op->isDir(), op->mtime);
+            op->fields = ItemField::Filename | ItemField::ParentItemIdentifier | ItemField::ContentModificationDate | (op->hasContents() ? ItemField::Contents : 0);
+        } else {
+            // an item the system has and the other user doesn't touch
+            std::map<QString, State> now;
+            std::map<QString, QString> paths;
+            snapshotInto(remote(), QString(), &now, &paths);
+            QStringList items;
+            for (const auto &id : std::as_const(_claimed)) {
+                const auto row = _space.store.item(id);
+                if (row && row->parentId != rootContainerId() && !_fixedDirs.contains(id) && paths.count(id) && _space.store.relativePath(id)) {
+                    items.append(id);
+                }
+            }
+            std::sort(items.begin(), items.end());
+            if (items.isEmpty()) {
+                return nullptr;
+            }
+            op->itemId = items.at(_rng.bounded(items.size()));
+            const StoredItem row = *_space.store.item(op->itemId);
+            const QString itemPath = paths[op->itemId];
+            // a rename stays in the folder the system has the item in (the store's, which an unanswered request of an earlier
+            // reply may have left behind the server's)
+            QString targetPath = _space.store.relativePath(row.parentId).value_or(QString());
+            if (op->kind == Kind::Move) {
+                targetPath = dirPaths().at(_rng.bounded(dirPaths().size()));
+                if (row.isDir && isWithin(targetPath, itemPath)) {
+                    return nullptr;
+                }
+            }
+            if (targetPath == _space.store.relativePath(row.parentId).value_or(QString()) && op->name == row.name) {
+                return nullptr;
+            }
+            op->parentPath = targetPath;
+            op->parentId = QString::fromUtf8(serverAt(targetPath)->fileId);
+            op->mtime = collisionMtime(op->number);
+            op->item = _space.stored(op->itemId);
+            op->base = _space.versionOfStored(op->itemId);
+            op->item.name = op->name;
+            op->item.mtime = op->mtime;
+            op->fields = ItemField::Filename;
+            if (op->kind == Kind::Move) {
+                op->item.parentId = op->parentId;
+                op->fields |= ItemField::ParentItemIdentifier;
+            }
+        }
+        // names the system knows are not asked for: it would have no reason to
+        if (_space.store.childByName(op->parentId, op->name)) {
+            return nullptr;
+        }
+        op->family = collisionFamily(op->name, op->mtime);
+        _ops.push_back(std::move(op));
+        return _ops.back().get();
+    }
+
+    void launch(Op &op, std::shared_ptr<Attempt> attempt)
+    {
+        ++op.attempts;
+        _current = &op;
+        _lookedFree.clear();
+        const QString transferId = QStringLiteral("t%1.%2").arg(op.number).arg(op.attempts);
+        const int fd = op.hasContents() ? _space.newSource(tokenContent(op.token)) : -1;
+        if (op.hasContents() && fd < 0) {
+            fail(QStringLiteral("no source file"));
+            return;
+        }
+        trace(QStringLiteral("launch op %1 kind %2 attempt %3 name %4 in %5").arg(op.number).arg(static_cast<int>(op.kind)).arg(op.attempts).arg(op.name, op.parentPath));
+        const auto completion = [this, &op, fd, attempt](const Error &error, const Item &item, quint64 remaining, bool fetch) {
+            onDone(op, *attempt, fd, error, item, remaining, fetch);
+        };
+        if (op.creates()) {
+            _space.backend->createItem(op.item, op.fields, fd, op.options, transferId, completion);
+        } else {
+            _space.backend->modifyItem(op.item, op.base, op.fields, -1, 0, transferId, completion);
+        }
+    }
+
+    bool waitFor(const std::function<bool()> &condition)
+    {
+        const bool ok = QTest::qWaitFor([&] { return condition() || !_failure.isEmpty(); }, 15s);
+        if (!ok) {
+            fail(QStringLiteral("a request never completed"));
+        }
+        return ok;
+    }
+
+    /// One attempt: sent, maybe interrupted by the host state, completed.
+    void attempt(Op &op)
+    {
+        auto attempt = std::make_shared<Attempt>();
+        _attempts.push_back(attempt);
+        launch(op, attempt);
+        if (!_failure.isEmpty()) {
+            return;
+        }
+        if (_chaos && chance(7)) {
+            for (int turns = _rng.bounded(1, 7); turns > 0 && attempt->completions == 0; --turns) {
+                QCoreApplication::processEvents();
+            }
+            if (attempt->completions == 0) {
+                ++_stats["abort"];
+                _space.backend->setHostState(Vfs::HostState::Offline);
+                QCoreApplication::processEvents();
+                _space.backend->setHostState(Vfs::HostState::Online);
+            }
+        }
+        if (!waitFor([&] { return attempt->completions > 0; })) {
+            return;
+        }
+        // the store learns the server's item that has the name: soon after the reply
+        if (!op.revealId.isEmpty()) {
+            const QString id = op.revealId;
+            op.revealId.clear();
+            if (!QTest::qWaitFor([&] { return _space.store.item(id).has_value() || !_failure.isEmpty(); }, 15s)) {
+                fail(QStringLiteral("the server's item %1 that had the name is not known to the store after the reply").arg(id));
+                return;
+            }
+            ++_stats["taken-original-known"];
+        }
+        _chaos = _chaosWanted;
+    }
+
+    void runOp(Op &op)
+    {
+        // the system tries again a few times, with the other user's work going on
+        for (int tries = 0; tries < 4 && !op.finished && _failure.isEmpty(); ++tries) {
+            attempt(op);
+            if (!op.finished && _failure.isEmpty() && chance(40)) {
+                _space.backend->requestScan();
+                for (int turns = _rng.bounded(1, 6); turns > 0; --turns) {
+                    QCoreApplication::processEvents();
+                }
+            }
+        }
+        if (_failure.isEmpty()) {
+            checkState(QStringLiteral("after op %1").arg(op.number));
+            checkStore();
+        }
+    }
+
+    void checkStore()
+    {
+        if (const auto duplicates = _space.duplicateNames(); !duplicates.isEmpty()) {
+            fail(QStringLiteral("two live rows share a name: ") + duplicates.join(QLatin1Char(',')));
+        }
+    }
+
+    void onDone(Op &op, Attempt &attempt, int fd, const Error &error, const Item &item, quint64 remaining, bool fetch)
+    {
+        if (!_alive) {
+            return;
+        }
+        trace(QStringLiteral("done op %1: %2 %3 -> %4 %5 fetch %6").arg(op.number).arg(static_cast<int>(error.code)).arg(error.message, item.id, item.name).arg(fetch));
+        if (++attempt.completions > 1) {
+            fail(QStringLiteral("completed twice"));
+            return;
+        }
+        if (fd >= 0 && !isClosed(fd)) {
+            fail(QStringLiteral("the descriptor was open when the write completed"));
+        }
+        if (remaining != 0) {
+            fail(QStringLiteral("remainingFields %1").arg(remaining));
+        }
+        if (error.code == ErrorCode::FilenameCollision) {
+            fail(QStringLiteral("a write replied FilenameCollision (ruling 6a)"));
+            return;
+        }
+        if (!_violations.isEmpty()) {
+            fail(_violations.join(QStringLiteral("; ")));
+            return;
+        }
+        if (error) {
+            op.lastError = error.message;
+            op.lastCode = error.code;
+            ++_stats[QStringLiteral("error-%1").arg(static_cast<int>(error.code))];
+            if (error.code == ErrorCode::CannotSynchronize && fiveTaken(op)) {
+                ++_stats["five-names-taken"];
+            }
+            return;
+        }
+        checkReply(op, item, fetch);
+        checkState(QStringLiteral("at the reply to op %1").arg(op.number));
+        checkStore();
+        if (_failure.isEmpty()) {
+            op.finished = true;
+        }
+    }
+
+    /// Whether the first five conflict names of the request are all taken on the server: a refusal for lack of a name.
+    bool fiveTaken(const Op &op)
+    {
+        // a rename goes to the folder the store has the item in
+        QString dir = op.parentPath;
+        if (op.kind == Kind::Rename) {
+            if (const auto row = _space.store.item(op.itemId)) {
+                dir = _space.store.relativePath(row->parentId).value_or(dir);
+            }
+        }
+        for (int index = 1; index <= 5; ++index) {
+            if (!serverAt(join(dir, op.family.at(index)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void checkReply(Op &op, const Item &item, bool fetch)
+    {
+        if (item.id.isEmpty()) {
+            fail(QStringLiteral("a reply without an item"));
+            return;
+        }
+        const int index = static_cast<int>(op.family.indexOf(item.name));
+        if (index < 0 || index > 5) {
+            fail(QStringLiteral("the reply's name %1 is neither the name asked for nor one of its first five conflict names").arg(item.name));
+            return;
+        }
+        // a rename keeps the item in the folder the store has it in, which an earlier unanswered request may have left behind the
+        // system's: the reply says where it is
+        std::map<QString, State> now;
+        std::map<QString, QString> paths;
+        snapshotInto(remote(), QString(), &now, &paths);
+        const QString dir = item.parentId == QString::fromUtf8(remote().fileId) ? QString() : paths[item.parentId];
+        if (item.parentId != op.parentId && op.kind != Kind::Rename) {
+            fail(QStringLiteral("the reply's parent is %1, the request's is %2").arg(item.parentId, op.parentId));
+            return;
+        }
+        if (item.parentId != QString::fromUtf8(remote().fileId) && !paths.count(item.parentId)) {
+            fail(QStringLiteral("the reply's parent %1 is not on the server").arg(item.parentId));
+            return;
+        }
+        const FileInfo *info = serverAt(join(dir, item.name));
+        if (!info || QString::fromUtf8(info->fileId) != item.id) {
+            fail(QStringLiteral("the reply's item %1 %2 is not on the server where the reply puts it").arg(item.id, item.name));
+            return;
+        }
+        if (info->isDir != item.isDir) {
+            fail(QStringLiteral("the reply's item is a %1, the server's a %2").arg(item.isDir ? "folder" : "file", info->isDir ? "folder" : "file"));
+            return;
+        }
+        const bool madeHere = op.createdIds.contains(item.id);
+        const auto hasContentOf = [&](const FileInfo *file) {
+            return !file->isDir && file->contentSize == static_cast<quint64>(tokenSize + op.token) && file->contentChar == char('a' + op.token % 26);
+        };
+        if (!op.creates()) {
+            if (item.id != op.itemId || fetch) {
+                fail(QStringLiteral("a rename or move replied %1 (fetch %2), not the item %3").arg(item.id).arg(fetch).arg(op.itemId));
+                return;
+            }
+            ++_stats[index == 0 ? "move-to-requested-name" : "move-to-conflict-name"];
+        } else if (op.kind == Kind::CreateFolder) {
+            if (!info->isDir || fetch || (index > 0 && !madeHere)) {
+                fail(QStringLiteral("a folder create replied %1 %2 (made here %3, fetch %4)").arg(item.id, item.name).arg(madeHere).arg(fetch));
+                return;
+            }
+            ++_stats[index == 0 ? (madeHere ? "folder-at-requested-name" : "folder-merged") : "folder-at-conflict-name"];
+        } else if (fetch) {
+            // a re-import of a file that differs from the server's: the server's file is the reply, the local content is a copy
+            if (op.kind != Kind::Reimport || index != 0 || info->isDir || hasContentOf(info)) {
+                fail(QStringLiteral("a reply asking to fetch: %1 %2 for op kind %3").arg(item.id, item.name).arg(static_cast<int>(op.kind)));
+                return;
+            }
+            bool copy = false;
+            for (int i = 1; i <= 5 && !copy; ++i) {
+                const FileInfo *candidate = serverAt(join(dir, op.family.at(i)));
+                copy = candidate && hasContentOf(candidate);
+            }
+            if (!copy) {
+                fail(QStringLiteral("a conflict copy was announced, none has the local content"));
+                return;
+            }
+            ++_stats["reimport-conflict-copy"];
+        } else {
+            if (!hasContentOf(info)) {
+                fail(QStringLiteral("a file create replied %1 %2, which has other content than the local file (%3 bytes)").arg(item.id, item.name).arg(info->contentSize));
+                return;
+            }
+            if (index > 0 && !madeHere) {
+                // an earlier attempt's copy, or the other user's file of the same content
+                ++_stats["adopted-at-conflict-name"];
+            } else if (!madeHere) {
+                ++_stats["adopted-at-requested-name"];
+            } else {
+                ++_stats[index == 0 ? "created-at-requested-name" : "created-at-conflict-name"];
+            }
+        }
+        if (index > 0 && !fetch) {
+            // the server's item with the name: the store learns it after the reply
+            const FileInfo *original = serverAt(join(dir, op.name));
+            if (original && QString::fromUtf8(original->fileId) != item.id && chance(60)) {
+                op.revealId = QString::fromUtf8(original->fileId);
+                // quiet while it is awaited: a refused listing means a scan, which is not what is checked here
+                _chaos = false;
+            }
+        }
+    }
+
+    // ---- the end: everything settled, the store is the server's tree ----
+
+    bool quietScan()
+    {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (!_space.scan()) {
+                fail(QStringLiteral("a scan never finished"));
+                return false;
+            }
+            if (!_space.scans.last()) {
+                return true;
+            }
+        }
+        fail(QStringLiteral("the quiet scan failed: ") + _space.scans.last().message);
+        return false;
+    }
+
+    std::map<QString, std::tuple<QString, bool, qint64>> serverTree()
+    {
+        std::map<QString, std::tuple<QString, bool, qint64>> tree;
+        std::map<QString, State> now;
+        std::map<QString, QString> paths;
+        snapshotInto(remote(), QString(), &now, &paths);
+        for (const auto &[id, path] : paths) {
+            tree[path] = {id, now[id].isDir, now[id].size};
+        }
+        return tree;
+    }
+
+    void finish()
+    {
+        _chaos = false;
+        _chaosWanted = false;
+        _space.backend->setHostState(Vfs::HostState::Online);
+        // the system retries what failed, over a quiet network
+        for (int round = 0; round < 6 && _failure.isEmpty(); ++round) {
+            bool any = false;
+            exploreAll();
+            if (!quietScan()) {
+                return;
+            }
+            for (const auto &op : _ops) {
+                if (!op->finished && _failure.isEmpty()) {
+                    any = true;
+                    attempt(*op);
+                }
+            }
+            if (!any) {
+                break;
+            }
+        }
+        for (const auto &op : _ops) {
+            if (!op->finished && _failure.isEmpty() && !(op->lastCode == ErrorCode::CannotSynchronize && fiveTaken(*op))) {
+                fail(QStringLiteral("op %1 (kind %2 %3 in %4) never succeeded and was not refused for lack of a name: %5 (%6)")
+                         .arg(op->number)
+                         .arg(static_cast<int>(op->kind))
+                         .arg(op->name, op->parentPath, op->lastError)
+                         .arg(static_cast<int>(op->lastCode)));
+            }
+        }
+        exploreAll();
+        if (!quietScan() || !quietScan()) {
+            return;
+        }
+        // late completions: none
+        QTest::qWait(100);
+        for (const auto &attempt : _attempts) {
+            if (attempt->completions != 1) {
+                fail(QStringLiteral("an attempt completed %1 times").arg(attempt->completions));
+                return;
+            }
+        }
+        if (!_violations.isEmpty()) {
+            fail(_violations.join(QStringLiteral("; ")));
+            return;
+        }
+        checkState(QStringLiteral("at the end"));
+        checkStore();
+        // the store is the server's tree
+        const auto tree = serverTree();
+        std::map<QString, std::tuple<QString, bool, qint64>> stored;
+        for (const auto &row : _space.store.workingSet({}, -1)) {
+            const auto path = _space.store.relativePath(row.id);
+            if (!path) {
+                fail(QStringLiteral("the stored %1 has no path").arg(row.name));
+                return;
+            }
+            if (path->isEmpty()) {
+                continue;
+            }
+            stored[*path] = {row.id, row.isDir, row.isDir ? 0 : row.size};
+            const FileInfo *info = serverAt(*path);
+            if (info && !row.isDir && row.etag != QString::fromUtf8(info->etag)) {
+                fail(QStringLiteral("the stored %1 has another etag than the server").arg(*path));
+            }
+        }
+        if (stored != tree) {
+            QStringList out;
+            for (const auto &[path, entry] : stored) {
+                const auto it = tree.find(path);
+                if (it == tree.end()) {
+                    out.append(QStringLiteral("extra %1").arg(path));
+                } else if (it->second != entry) {
+                    out.append(QStringLiteral("different %1").arg(path));
+                }
+            }
+            for (const auto &[path, entry] : tree) {
+                if (!stored.count(path)) {
+                    out.append(QStringLiteral("missing %1").arg(path));
+                }
+            }
+            fail(QStringLiteral("the store is not the server's tree: ") + out.join(QStringLiteral(", ")));
+        }
+    }
+
+    quint32 _seed;
+    QRandomGenerator _rng;
+    bool _honours;
+    bool _checksums;
+    Space _space;
+    bool _alive = true;
+    bool _chaos = false;
+    bool _chaosWanted = true;
+    int _faultRate = 6;
+    int _mutationRate = 22;
+    int _lastToken = 0;
+    int _otherToken = 1000;
+    int _lastId = 0;
+    QString _failure;
+    QStringList _violations;
+    QStringList _log;
+    std::map<QString, int> _stats;
+    std::map<QString, State> _expected;
+    /// ids the system has (the initial items, and what the backend created)
+    QSet<QString> _claimed;
+    QSet<QString> _fixedDirs;
+    /// the other user's files it may move
+    QSet<QString> _noise;
+    /// the names the current request has looked at and found free
+    QSet<QString> _lookedFree;
+    std::vector<std::unique_ptr<Op>> _ops;
+    std::vector<std::shared_ptr<Attempt>> _attempts;
+    Op *_current = nullptr;
+};
+
 }
 
 class TestSpaceBackend : public QObject
@@ -6540,6 +7681,62 @@ private Q_SLOTS:
             QVERIFY2(movedToConflictName > 0, "no rename or move took a conflict name");
         }
     }
+
+    /** Name collisions (ruling 6a) against a server that other people change, on a server that honours If-None-Match and one that
+     * ignores it, with the server's checksums and without: see CollisionModel for what is simulated and checked.
+     * The timing of the fake network is not seeded: a seed repeats the choices, not always the interleaving.
+     * FP_COLLISION_MODEL_SEEDS=100 runs the seeds 1..100 instead of the default ones, FP_COLLISION_MODEL_OPS sets the length,
+     * FP_MODEL_TRACE_DIR=<dir> writes the log of a failing run to <dir>/collision-seed-N-<server>-<mode>.log.
+     */
+    void testModelBasedCollisions_data()
+    {
+        QTest::addColumn<quint32>("seed");
+        QTest::addColumn<bool>("honours");
+        QTest::addColumn<bool>("checksums");
+        const int wide = qEnvironmentVariableIntValue("FP_COLLISION_MODEL_SEEDS");
+        const quint32 seeds = wide > 0 ? static_cast<quint32>(wide) : 4;
+        for (quint32 seed = 1; seed <= seeds; ++seed) {
+            QTest::addRow("seed-%u-ignores-size-and-mtime", seed) << seed << false << false;
+            QTest::addRow("seed-%u-ignores-checksum", seed) << seed << false << true;
+            QTest::addRow("seed-%u-honours-size-and-mtime", seed) << seed << true << false;
+            QTest::addRow("seed-%u-honours-checksum", seed) << seed << true << true;
+        }
+    }
+
+    void testModelBasedCollisions()
+    {
+        QFETCH(quint32, seed);
+        QFETCH(bool, honours);
+        QFETCH(bool, checksums);
+        const int ops = qEnvironmentVariableIsSet("FP_COLLISION_MODEL_OPS") ? qEnvironmentVariableIntValue("FP_COLLISION_MODEL_OPS") : 30;
+        CollisionModel model(seed, honours, checksums);
+        model.run(ops);
+        if (qEnvironmentVariableIsSet("FP_MODEL_TRACE")) {
+            QTextStream(stderr) << "COLLISION MODEL " << model.summary() << Qt::endl;
+        }
+        QVERIFY2(model.failure().isEmpty(), qPrintable(model.failure()));
+
+        // the runs together must have met every kind of collision, or the invariants checked nothing
+        static int runs = 0;
+        static std::map<QString, int> seen;
+        ++runs;
+        const QStringList counted{QStringLiteral("created-at-requested-name"), QStringLiteral("created-at-conflict-name"),
+            QStringLiteral("adopted-at-requested-name"), QStringLiteral("adopted-at-conflict-name"), QStringLiteral("folder-at-conflict-name"),
+            QStringLiteral("folder-merged"), QStringLiteral("move-to-conflict-name"), QStringLiteral("reimport-conflict-copy"),
+            QStringLiteral("five-names-taken"), QStringLiteral("taken-original-known"), QStringLiteral("abort"), QStringLiteral("fault-reply-lost"),
+            QStringLiteral("fault-before"), QStringLiteral("put-412"), QStringLiteral("mkcol-405"), QStringLiteral("move-412"),
+            QStringLiteral("other-same-content"), QStringLiteral("other-blockade"), QStringLiteral("other-moved-in")};
+        for (const auto &name : counted) {
+            seen[name] += model.stat(name);
+        }
+        const int wide = qEnvironmentVariableIntValue("FP_COLLISION_MODEL_SEEDS");
+        if (runs == 4 * (wide > 0 ? wide : 4) && !qEnvironmentVariableIsSet("FP_COLLISION_MODEL_OPS")) {
+            for (const auto &name : counted) {
+                QVERIFY2(seen[name] > 0, qPrintable(QStringLiteral("no run met %1").arg(name)));
+            }
+        }
+    }
+
 };
 
 QTEST_GUILESS_MAIN(TestSpaceBackend)

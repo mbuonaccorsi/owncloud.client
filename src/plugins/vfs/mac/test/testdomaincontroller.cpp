@@ -1854,6 +1854,152 @@ private Q_SLOTS:
         QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), ItemField::Contents, true).code, ErrorCode::ServerUnreachable);
     }
 
+    /** An edit of a tombstoned file, through DomainController, a real SpaceBackend (FakeAM) and the loopback host: where the edit
+     * is saved, or that it is not, by where the file is stored (a live folder, a tombstoned one, none) and where the system has
+     * it (a live folder, a tombstoned one, a folder of another Space), for a rename and for a move. The stored folder decides
+     * a rename when it is live; else the folder of the request does, and when that is not live here either (gone, or another
+     * Space's) the answer is NoSuchItem naming the item, with nothing sent to the server. A move goes where it says, or nowhere.
+     */
+    void testEditOfATombstonedFileRouteMatrix_data()
+    {
+        QTest::addColumn<QString>("stored");
+        QTest::addColumn<QString>("request");
+        QTest::addColumn<bool>("move");
+        for (const char *stored : {"live", "tombstoned", "unknown"}) {
+            for (const char *request : {"live", "tombstoned", "other-space"}) {
+                for (const bool move : {false, true}) {
+                    QTest::addRow("%s stored folder, %s folder of the request, %s", stored, request, move ? "move" : "rename")
+                        << QString::fromLatin1(stored) << QString::fromLatin1(request) << move;
+                }
+            }
+        }
+    }
+
+    void testEditOfATombstonedFileRouteMatrix()
+    {
+        QFETCH(QString, stored);
+        QFETCH(QString, request);
+        QFETCH(bool, move);
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        DomainController::setHostFactory([&](const QString &domainId, QObject *parent) -> FileProviderHost * {
+            return new LoopbackFileProviderHost(domainId, dir.path(), parent);
+        });
+        // space-a is the real thing, space-b only has a live folder
+        DomainController::setSpaceServiceFactory([](Account *account, const SpaceRow &row, ItemStore *store, FileProviderHost *host, QObject *parent) -> SpaceService * {
+            if (row.spaceId == QLatin1String("space-a")) {
+                return new SpaceBackend(account, row, store, host, parent);
+            }
+            return new FakeSpaceService(row, store, {}, parent);
+        });
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("live"));
+        remote.mkdir(QStringLiteral("stored"));
+        auto accountState = createDummyAccountWithFileSupport(remote);
+        Account *account = accountState->account();
+        auto *am = dynamic_cast<FakeAM *>(account->accessManager());
+        QVERIFY(am);
+        QStringList writes;
+        am->setOverride([&writes](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            const QByteArray verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            if (verb == "MKCOL" || verb == "MOVE" || verb == "DELETE" || op == QNetworkAccessManager::PutOperation || op == QNetworkAccessManager::DeleteOperation) {
+                writes.append(QString::fromUtf8(verb) + QLatin1Char(' ') + getFilePathFromUrl(request.url()));
+            }
+            return nullptr;
+        });
+        DomainController *controller = DomainController::forAccount(account);
+        VfsSetupParams params(account, account->davUrl(), nullptr);
+        params.spaceId = QStringLiteral("space-a");
+        params.folderDisplayName = QStringLiteral("Personal");
+        bool attached = false;
+        controller->attachSpace(params, [&](const QString &error, const QString &) { attached = error.isEmpty(); });
+        QVERIFY(attached);
+        auto *backend = controller->findChild<SpaceBackend *>();
+        QVERIFY(backend);
+        QSignalSpy scans(backend, &SpaceService::scanFinished);
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        ItemStore *store = controller->store();
+
+        // the Space's root and its folders, as the system listed them
+        QTRY_VERIFY(store->space(QStringLiteral("space-a")) && !store->space(QStringLiteral("space-a"))->rootItemId.isEmpty());
+        const QString rootA = store->space(QStringLiteral("space-a"))->rootItemId;
+        bool listed = false;
+        controller->enumerateItems(rootA, {}, [&](const Error &error, const QList<Item> &, const QByteArray &) { listed = !error; });
+        QTRY_VERIFY(listed);
+        QTRY_VERIFY(scans.size() >= 1);
+        FileInfo &server = am->currentRemoteState();
+        const QString liveFolder = QString::fromUtf8(server.find(QStringLiteral("live"))->fileId);
+        const QString storedFolder = QString::fromUtf8(server.find(QStringLiteral("stored"))->fileId);
+        QVERIFY(store->item(liveFolder));
+        QVERIFY(store->item(storedFolder));
+        // folders of the store that the server doesn't have, tombstoned; a live one of the other Space
+        QVERIFY(store->upsert(storedItem(QStringLiteral("gone-stored"), QStringLiteral("space-a"), rootA, QStringLiteral("gone-stored"), true)) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("gone-stored")) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("gone-request"), QStringLiteral("space-a"), rootA, QStringLiteral("gone-request"), true)) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("gone-request")) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("b-folder"), QStringLiteral("space-b"), FakeSpaceService::rootId(QStringLiteral("space-b")), QStringLiteral("b-folder"), true)) > 0);
+
+        // the file: a row of the store under its folder, tombstoned (a scan found it nowhere)
+        const QString storedParent = stored == QLatin1String("live") ? storedFolder : stored == QLatin1String("tombstoned") ? QStringLiteral("gone-stored") : QStringLiteral("nowhere");
+        const QString requestParent = request == QLatin1String("live") ? liveFolder : request == QLatin1String("tombstoned") ? QStringLiteral("gone-request") : QStringLiteral("b-folder");
+        const QString storedName = QStringLiteral("edited.txt");
+        QVERIFY(store->upsert(storedItem(QStringLiteral("edited-file"), QStringLiteral("space-a"), storedParent, storedName)) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("edited-file")) > 0);
+        QVERIFY(!store->item(QStringLiteral("edited-file")));
+
+        // the system's request: a rename names the folder it has the file in, a move the new one
+        const QString newName = QStringLiteral("renamed.txt");
+        Item item;
+        item.id = QStringLiteral("edited-file");
+        item.parentId = requestParent;
+        item.name = move ? storedName : newName;
+        const quint64 fields = ItemField::Contents | (move ? ItemField::ParentItemIdentifier : ItemField::Filename);
+        const QByteArray bytes(23, 'E');
+        QTemporaryFile source;
+        QVERIFY(source.open());
+        QCOMPARE(source.write(bytes), bytes.size());
+        QVERIFY(source.flush());
+        const int fd = ::open(QFile::encodeName(source.fileName()).constData(), O_RDONLY);
+        QVERIFY(fd >= 0);
+        writes.clear();
+        int calls = 0;
+        Error result;
+        Item replied;
+        controller->modifyItem(item, {}, fields, fd, 0, QStringLiteral("t-route"), [&](const Error &e, const Item &i, quint64, bool) {
+            ++calls;
+            result = e;
+            replied = i;
+        });
+        QTRY_COMPARE(calls, 1);
+        QVERIFY(!isOpen(fd));
+
+        // by the rules above
+        const bool routed = move ? request == QLatin1String("live") : (stored == QLatin1String("live") || request == QLatin1String("live"));
+        if (!routed) {
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, QStringLiteral("edited-file"));
+            // nothing reached the server, and nothing is on it
+            QVERIFY2(writes.isEmpty(), qPrintable(writes.join(QLatin1Char(','))));
+            QVERIFY(!server.find(QStringLiteral("live/") + storedName) && !server.find(QStringLiteral("live/") + newName));
+            QVERIFY(!server.find(QStringLiteral("stored/") + storedName) && !server.find(QStringLiteral("stored/") + newName));
+            return;
+        }
+        QVERIFY2(!result, qPrintable(result.message));
+        // a rename of a file whose stored folder is live saves it there; every other edit in the folder of the request
+        const QString folder = !move && stored == QLatin1String("live") ? QStringLiteral("stored") : QStringLiteral("live");
+        const QString other = folder == QLatin1String("live") ? QStringLiteral("stored") : QStringLiteral("live");
+        const QString name = move ? storedName : newName;
+        const FileInfo *saved = server.find(folder + QLatin1Char('/') + name);
+        QVERIFY2(saved, qPrintable(QStringLiteral("writes: ") + writes.join(QLatin1Char(','))));
+        QCOMPARE(saved->contentSize, quint64(bytes.size()));
+        QCOMPARE(saved->contentChar, 'E');
+        QVERIFY(!server.find(other + QLatin1Char('/') + name));
+        QVERIFY(!server.find(other + QLatin1Char('/') + storedName) && !server.find(folder + QLatin1Char('/') + (move ? newName : storedName)));
+        QCOMPARE(replied.name, name);
+        QCOMPARE(replied.parentId, folder == QLatin1String("live") ? liveFolder : storedFolder);
+        QCOMPARE(replied.id, QString::fromUtf8(saved->fileId));
+    }
+
     void testPerformActionGroupsBySpace()
     {
         auto accountState = createDummyAccount();

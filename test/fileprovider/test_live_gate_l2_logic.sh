@@ -406,9 +406,9 @@ EOF
 # stubs for the step cases: local writes succeed; the server answers from $SERVER_LINE (info) and $ENTRIES (list)
 STUBS='
 local_write() { RC=0; return 0; }
-cat_check() { RC=0; [ "${CAT_OK:-1}" = 1 ]; }
+cat_check() { RC=0; case "$1" in *"${CAT_FAIL_ON:-/no-such-file}") return 1 ;; esac; [ "${CAT_OK:-1}" = 1 ]; }
 scan_space() { return 0; }
-wait_ls() { WAITED_MS=1; return 0; }
+wait_ls() { WAITED_MS=1; [ "${LS_OK:-1}" = 1 ]; }
 sleep() { :; }
 '
 
@@ -620,6 +620,22 @@ EOF
     assert_line "... counted" "FAIL one new item on the server (2)"
     CAT_OK=0 step6 local-not-converged "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
     assert_line "the local files don't have the bytes: FAIL" "-- Step 6: FAIL"
+    # the server is as it should be (name, id, bytes, one new item, no FilenameCollision) and the local files are not
+    CAT_FAIL_ON='clash (conflicted copy).txt' step6 local-copy-not-converged "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "the server's clash.txt untouched, the local renamed copy without the local bytes: FAIL" "-- Step 6: FAIL"
+    assert_line "... the server side is all ok (nothing changed)" "ok   no server item other than the new one changed name, id or bytes"
+    assert_line "... (the new item)" "ok   one new item on the server (1)"
+    assert_line "... (no FilenameCollision)" "ok   no write call answered FilenameCollision (0)"
+    assert_line "... (the server's clash.txt keeps its bytes)" "ok   the server's clash.txt keeps its bytes"
+    assert_line "... (the local clash.txt has the server's bytes)" "ok   locally: clash.txt has the server's bytes (exit 0)"
+    assert_line "... the renamed copy named" 'FAIL locally: "clash (conflicted copy).txt" has the local bytes (exit 0)'
+    CAT_FAIL_ON='/clash.txt' step6 local-original-not-converged "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "the local clash.txt without the server's bytes (the system kept the local file there): FAIL" "-- Step 6: FAIL"
+    assert_line "... named" "FAIL locally: clash.txt has the server's bytes (exit 0)"
+    assert_line "... the copy is fine" 'ok   locally: "clash (conflicted copy).txt" has the local bytes (exit 0)'
+    LS_OK=0 step6 local-copy-not-listed "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "the server as it should be, the local folder lacks a name: FAIL" "-- Step 6: FAIL"
+    assert_line "... named" 'FAIL locally: clash.txt and "clash (conflicted copy).txt" are listed'
     step6 quota-ok "'CREATE parent=p name=quota.bin error=None'" "$ds_ok" "$copy" 0 0 "$created"
     assert_line "quota.bin accepted although the PUT is refused: FAIL (no InsufficientQuota)" "-- Step 6: FAIL"
     assert_eq "... the failure is lifted all the same" "1" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin off$')"
@@ -653,6 +669,17 @@ EOF
     rate 0 10000 12000; assert_line "a shrinking interval: a loop" "STATUS=1 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 10000 2000, shrinking: 10000->2000"
     rate 0 1000 3000 7000 15000 31000 50000; assert_contains "seven in a minute: a loop" "$OUT" "STATUS=1 RATE=7 call(s), at most 7 in a minute (allowed 6)"
     rate 0 1000 3000 7000 15000 31000 63000; assert_contains "seven, never more than six in a minute, growing: fine" "$OUT" "STATUS=0 RATE=7 call(s), at most 6 in a minute (allowed 6)"
+    # the boundaries: six calls in a minute are allowed, a seventh inside it is a loop; an interval may be shorter than the one
+    # before by the polling's jitter (1000 ms), not by more
+    rate 0 1000 3000 7000 15000 31000; assert_line "six in a minute, growing: fine" "STATUS=0 RATE=6 call(s), at most 6 in a minute (allowed 6), intervals (ms): 1000 2000 4000 8000 16000"
+    rate 0 1000 3000 7000 15000 31000 60000; assert_contains "a seventh exactly a minute after the first: not in its minute" "$OUT" "STATUS=0 RATE=7 call(s), at most 6 in a minute (allowed 6)"
+    rate 0 1000 3000 7000 15000 31000 59999; assert_contains "a seventh a millisecond sooner: a loop" "$OUT" "STATUS=1 RATE=7 call(s), at most 7 in a minute (allowed 6), intervals (ms): 1000 2000 4000 8000 16000 28999"
+    rate 0 0 0 0 0 0 0; assert_contains "seven calls seen in one look: a loop (the rate, not a shrinking interval)" "$OUT" "STATUS=1 RATE=7 call(s), at most 7 in a minute (allowed 6), intervals (ms): 0 0 0 0 0 0"
+    rate 0 4000 7000; assert_line "shorter by exactly the jitter: fine" "STATUS=0 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 4000 3000"
+    rate 0 4000 6999; assert_line "shorter by a millisecond more: shrinking" "STATUS=1 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 4000 2999, shrinking: 4000->2999"
+    rate 0 4000 8000 11000 13999 15000; assert_contains "only the pair that shrinks by more than the jitter is named" "$OUT" "intervals (ms): 4000 4000 3000 2999 1001, shrinking: 2999->1001"
+    # as it is: each interval is compared with the one before it only, so a slow decay never trips the check (the rate alone stops a loop)
+    rate 0 10000 19100 27300 34600 41000; assert_line "intervals shrinking by less than the jitter every time: passes (pinned)" "STATUS=0 RATE=6 call(s), at most 6 in a minute (allowed 6), intervals (ms): 10000 9100 8200 7300 6400"
     unset -f rate
 
     # the times are when the gate saw the lines: two calls about 0.3 s and 1.2 s after the watch began
