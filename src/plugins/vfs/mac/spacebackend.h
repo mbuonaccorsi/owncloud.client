@@ -81,19 +81,30 @@ class TransferManager;
  * row of its directory with the same name (the server has this one there now), so no two live rows
  * share a (parent, name).
  * The working set is signalled only when rows other than the replied item changed.
+ * No write replies FilenameCollision (ruling 6a): the system answers it by renaming the item it
+ * names, the server's, which may be another user's. A name the server has is resolved on the new
+ * item: it takes conflictFileName() of the name (each listed first, as for every conflict copy: an
+ * item there → the next numbered one, a file there with the local content → adopted; at most
+ * MaxNameTakenRetries + 1 names, then CannotSynchronize) and the reply is that item, whose
+ * name differs from the request, so the system renames the local item. After a successful reply
+ * the server's item that has the name is listed again, stored and the working set signalled (gone
+ * or replaced: a scan), so that the system learns it once the local item has its new name; after a
+ * failed one nothing is announced.
  * - createItem(): names that are empty, "." or "..", contain "/", or that isExcludedName()
  *   matches → ExcludedFromSync, no server call. A directory: MKCOL; 405 (the name exists) → the
- *   server's item decides (two directories merge: adopt it; a file → FilenameCollision with it).
- *   A file: a depth-0 listing of the name first (a PUT would overwrite): none → PUT without
- *   If-Match; one → onCreateCollision() (adopt it, or FilenameCollision carrying it; the local
- *   checksum is computed off the main thread when the sizes match). A file without contents and
- *   with MayAlreadyExist that the server doesn't have → no error and an Item with an empty id
- *   ("not matched"); without MayAlreadyExist → CannotSynchronize. A missing parent (409/404) →
- *   NoSuchItem naming the parent, and a scan.
- * - modifyItem(): a rename or reparent is a MOVE with Overwrite: F (an existing destination →
- *   FilenameCollision carrying it; 404 → NoSuchItem, 409 → NoSuchItem naming the new parent, both
- *   with a scan), done before a content upload. Contents: when the base contentVersion differs
- *   from the stored one, or the PUT with If-Match: <stored etag> gets 412, the server's current
+ *   server's item decides (two directories merge: adopt it; a file → MKCOL under a conflict name).
+ *   A file: a depth-0 listing of the name first (a PUT would overwrite): none → PUT with
+ *   If-None-Match: *; one → onCreateCollision() (adopt it; a conflict name, PUT with
+ *   If-None-Match: *; or, for a re-import, a conflict copy; the local checksum is computed off the
+ *   main thread when the sizes match). A file without contents and with MayAlreadyExist that the
+ *   server has no file for → no error and an Item with an empty id ("not matched"); without
+ *   MayAlreadyExist → CannotSynchronize. A missing parent (409/404) → NoSuchItem naming the
+ *   parent, and a scan.
+ * - modifyItem(): a rename or reparent is a MOVE with Overwrite: F (412 and another item at the
+ *   destination → a MOVE to a conflict name of it in the target directory; 404 → NoSuchItem, 409 →
+ *   NoSuchItem naming the new parent, both with a scan), done before a content upload.
+ *   Contents: when the base contentVersion differs from the stored one, or the PUT with
+ *   If-Match: <stored etag> gets 412, the server's current
  *   item is listed: content equal to the local one → adopt it; else FailOnConflict →
  *   VersionConflict; else the local content goes up as conflictFileName() and the reply is the
  *   server's item at that path with shouldFetchContent (another id there: the system merges into
@@ -103,9 +114,11 @@ class TransferManager;
  *   away); a file of another id already at the name with the same content (an earlier attempt's
  *   upload whose reply was lost) is adopted instead of copied; else NoSuchItem naming the parent.
  *   An item a scan tombstoned while its edit was on its way, its folder live: the same edit of a
- *   deleted file, with the item as the edit found it. A file the store has tombstoned (moved on the server into a folder nobody
+ *   deleted file, with the item as the edit found it (its folder gone too: at the place the system
+ *   has it, when that folder is live). A file the store has tombstoned (moved on the server into a folder nobody
  *   listed looks deleted) with contents to save: the same edit of a deleted file, at its place as the
- *   system has it (new parent and name if changed), when that folder is live here; without contents,
+ *   system has it (new parent and name if changed; its stored folder gone: the system's parent and
+ *   name), when that folder is live here; without contents,
  *   or without that folder, NoSuchItem. contentModificationDate without contents is stored in mtime,
  *   no server call; the other fields are accepted and discarded.
  * - deleteItem(): the Space root → NotPermitted. A file whose stored contentVersion differs from
@@ -239,16 +252,44 @@ private:
      */
     void announceAgain(const QString &id);
     /** The path of an edited item; nullopt when the write was completed or handed on: a scan tombstoned the item while its edit
-     * was on its way and its folder is live → onEditOfDeleted() with row as the edit found it; else NoSuchItem.
+     * was on its way and its folder is live → onEditOfDeleted() with row as the edit found it (that folder gone too: at the
+     * parent and name of the request, when that folder is live); else NoSuchItem.
      */
     std::optional<QString> pathOfEdited(const WriteRef &write, const StoredItem &row);
     /// The parent of a write is gone on the server (404/409): NoSuchItem naming it, and a scan to learn where it went.
     void parentGone(const WriteRef &write, const QString &parentId);
     void createDirectory(const WriteRef &write, const QString &parentId, const QString &relPath);
     void createFile(const WriteRef &write, const QString &parentId, const QString &relPath, qint64 templateSize, quint64 options);
+    /// A file to create has no contents: "not matched" with MayAlreadyExist, else CannotSynchronize.
+    void finishWithoutContents(const WriteRef &write, const QString &relPath, quint64 options);
     void resolveCreateCollision(const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options);
+    /** The server has name in parentId (ruling 6a): creates the local item as conflictFileName(name) there (numbered by
+     * attempt, lookAtConflictName(); MKCOL, or a PUT with If-None-Match: *; taken → the next attempt) and replies with it. A
+     * file of the local content already at a conflict name (an earlier attempt whose reply was lost) is adopted instead.
+     */
+    void createUnderConflictName(const WriteRef &write, const QString &parentId, const QString &name, bool isDir, quint64 options, int attempt = 0);
+    using FreeConflictName = std::function<void(const QString &copyName, const QString &copyPath)>;
+    using TakenConflictName = std::function<void(const QString &copyName, const RemoteItem &existing)>;
+    /** conflictFileName(name) in parentId, numbered by attempt (0: none), listed first: nothing there → free, an item there →
+     * taken decides (adopt it, or the next attempt). Beyond MaxNameTakenRetries + 1 names → CannotSynchronize. The look keeps a
+     * server that ignores If-None-Match (oCIS) from overwriting what has the name, and a folder there from blocking it.
+     */
+    void lookAtConflictName(const WriteRef &write, const QString &parentId, const QString &name, int attempt, FreeConflictName free, TakenConflictName taken);
+    /// Whether server is a file with the write's contents: sameContent(), or without a usable server checksum equal size and mtime.
+    void hasContentsOf(const WriteRef &write, const RemoteItem &server, std::function<void(bool same)> done);
+    /// After a reply under another name (Write::taken): lists taken's path; still there → stored, working set signalled; else a scan.
+    void revealTaken(const StoredItem &taken);
     void moveItem(
         const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, std::function<void(const StoredItem &moved)> next);
+    /** The MOVE of row from source: attempt 0 to newName, a 412 there with another item → attempts 1... to the conflict names
+     * of newName in newParentId (ruling 6a), each looked at first (lookAtConflictName(); the item itself there already: done);
+     * success → the moved row (storeMoved()) to next.
+     */
+    void sendMove(const WriteRef &write, const StoredItem &row, const QString &source, const QString &newParentId, const QString &newName, int attempt,
+        const std::function<void(const StoredItem &moved)> &next);
+    /// One MOVE (Overwrite: F) of row from source to targetName in newParentId: 412 → taken; success → the moved row to next.
+    void moveTo(const WriteRef &write, const StoredItem &row, const QString &source, const QString &newParentId, const QString &targetName,
+        const std::function<void(const StoredItem &moved)> &next, const std::function<void(const QString &targetPath)> &taken);
     /// The item is not at its source: lists targetPath; there → done (storeMoved()), else a scan and CannotSynchronize.
     void findMoved(const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, const QString &targetPath,
         const std::function<void(const StoredItem &moved)> &next);
@@ -257,9 +298,9 @@ private:
     /// A content PUT with If-Match: <row.etag>; a row without etag is listed first and compared with the base.
     void uploadEdit(const WriteRef &write, const StoredItem &row, bool knownConflict, quint64 options);
     void onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options);
-    /** Uploads the write's content as conflictFileName(name) in parentId, stores the copy and the server's
-     * item at name, signals the working set and replies that item with shouldFetchContent (plan §4.7 row 1).
-     * originalId: the modified item, empty for a create.
+    /** Uploads the write's content as conflictFileName(name) in parentId (lookAtConflictName(); a file of the same content
+     * there is an earlier attempt's copy and is taken as it), stores the copy and the server's item at name, signals the
+     * working set and replies that item with shouldFetchContent (plan §4.7 row 1). originalId: the modified item, empty for a create.
      */
     void uploadConflictCopy(
         const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId, int attempt = 0);
@@ -272,7 +313,7 @@ private:
      * createOnly: If-None-Match: *, the PUT never overwrites (412 → VersionConflict: the name is taken).
      */
     void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done);
-    /// PUTs that must not overwrite and find the name taken are tried again at most this often (another look, another copy name).
+    /// PUTs, MKCOLs and MOVEs that must not overwrite and find the name taken are tried again at most this often (another look, another copy name).
     static constexpr int MaxNameTakenRetries = 4;
     /** Lists relPath (depth 0) after a successful write, stores the server's row under parentId and
      * completes the write with it (ruling 13). The listing failing, or finding another id than

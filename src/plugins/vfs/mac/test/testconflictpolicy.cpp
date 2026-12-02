@@ -217,23 +217,24 @@ private Q_SLOTS:
         QTest::addColumn<CreateCollisionAction>("expected");
 
         const auto adopt = CreateCollisionAction::AdoptServerItem;
-        const auto collide = CreateCollisionAction::FailWithFilenameCollision;
+        // never FilenameCollision (ruling 6a): the local item takes another name
+        const auto conflictName = CreateCollisionAction::CreateUnderConflictName;
         const auto copy = CreateCollisionAction::UploadConflictCopy;
         const quint64 mayExist = CreateOption::MayAlreadyExist;
 
         QTest::newRow("same content") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
         QTest::newRow("same content, hex case") << quint64(0) << fileSide(5, "SHA1:ABC") << fileSide(5, "SHA1:abc") << adopt;
-        QTest::newRow("different checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abd") << collide;
-        QTest::newRow("different size") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(6, "SHA1:abc") << collide;
-        QTest::newRow("different algorithm") << quint64(0) << fileSide(5, "MD5:abc") << fileSide(5, "SHA1:abc") << collide;
-        QTest::newRow("server has no checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, {}) << collide;
-        QTest::newRow("local not hashed") << quint64(0) << fileSide(5, {}) << fileSide(5, "SHA1:abc") << collide;
-        QTest::newRow("both unknown") << quint64(0) << fileSide(5, {}) << fileSide(5, {}) << collide;
-        QTest::newRow("empty files without checksums") << quint64(0) << fileSide(0, {}) << fileSide(0, {}) << collide;
+        QTest::newRow("different checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abd") << conflictName;
+        QTest::newRow("different size") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(6, "SHA1:abc") << conflictName;
+        QTest::newRow("different algorithm") << quint64(0) << fileSide(5, "MD5:abc") << fileSide(5, "SHA1:abc") << conflictName;
+        QTest::newRow("server has no checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, {}) << conflictName;
+        QTest::newRow("local not hashed") << quint64(0) << fileSide(5, {}) << fileSide(5, "SHA1:abc") << conflictName;
+        QTest::newRow("both unknown") << quint64(0) << fileSide(5, {}) << fileSide(5, {}) << conflictName;
+        QTest::newRow("empty files without checksums") << quint64(0) << fileSide(0, {}) << fileSide(0, {}) << conflictName;
         // directories merge, as in the classic client
         QTest::newRow("two dirs") << quint64(0) << dirSide() << dirSide() << adopt;
-        QTest::newRow("dir on file") << quint64(0) << dirSide() << fileSide(5, "SHA1:abc") << collide;
-        QTest::newRow("file on dir") << quint64(0) << fileSide(5, "SHA1:abc") << dirSide() << collide;
+        QTest::newRow("dir on file") << quint64(0) << dirSide() << fileSide(5, "SHA1:abc") << conflictName;
+        QTest::newRow("file on dir") << quint64(0) << fileSide(5, "SHA1:abc") << dirSide() << conflictName;
 
         // a re-import with local contents: never taken for the server's unless they are the same
         QTest::newRow("mayAlreadyExist, different content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(9, "SHA1:fff") << copy;
@@ -253,17 +254,26 @@ private Q_SLOTS:
         QTest::newRow("mayAlreadyExist, no checksum, mtimes unknown") << mayExist << fileSide(5, {}) << fileSide(5, {}) << copy;
         QTest::newRow("mayAlreadyExist, server checksum differs, same size and mtime")
             << mayExist << withMtime(fileSide(5, "SHA1:abc"), 1700000000) << withMtime(fileSide(5, "SHA1:abd"), 1700000000) << copy;
+        // the same rule for any create: a retried create whose PUT was applied (its reply lost) finds its own upload
         QTest::newRow("no checksum, same size and mtime, not a re-import")
-            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << collide;
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << adopt;
+        QTest::newRow("no checksum, same size, other mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000001) << conflictName;
+        QTest::newRow("no checksum, other size, same mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(6, {}), 1700000000) << conflictName;
+        QTest::newRow("server checksum differs, same size and mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, "SHA1:abc"), 1700000000) << withMtime(fileSide(5, "SHA1:abd"), 1700000000) << conflictName;
+        QTest::newRow("dataless, server without checksum, same size and mtime")
+            << quint64(0) << withMtime(datalessSide(5), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << conflictName;
         QTest::newRow("mayAlreadyExist, same content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
         // found dataless: nothing local to lose
         QTest::newRow("mayAlreadyExist, dataless") << mayExist << datalessSide(5) << fileSide(9, "SHA1:fff") << adopt;
-        QTest::newRow("dataless without mayAlreadyExist") << quint64(0) << datalessSide(5) << fileSide(9, "SHA1:fff") << collide;
-        QTest::newRow("mayAlreadyExist, dataless file on dir") << mayExist << datalessSide(5) << dirSide() << collide;
+        QTest::newRow("dataless without mayAlreadyExist") << quint64(0) << datalessSide(5) << fileSide(9, "SHA1:fff") << conflictName;
+        QTest::newRow("mayAlreadyExist, dataless file on dir") << mayExist << datalessSide(5) << dirSide() << conflictName;
         QTest::newRow("mayAlreadyExist, two dirs") << mayExist << dirSide() << dirSide() << adopt;
-        QTest::newRow("mayAlreadyExist, dir on file") << mayExist << dirSide() << fileSide(5, {}) << collide;
-        QTest::newRow("mayAlreadyExist, file on dir") << mayExist << fileSide(5, {}) << dirSide() << collide;
-        QTest::newRow("deletionConflicted only") << CreateOption::DeletionConflicted << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abd") << collide;
+        QTest::newRow("mayAlreadyExist, dir on file") << mayExist << dirSide() << fileSide(5, {}) << conflictName;
+        QTest::newRow("mayAlreadyExist, file on dir") << mayExist << fileSide(5, {}) << dirSide() << conflictName;
+        QTest::newRow("deletionConflicted only") << CreateOption::DeletionConflicted << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abd") << conflictName;
     }
 
     void testCreateCollision()
@@ -273,6 +283,44 @@ private Q_SLOTS:
         QFETCH(CollisionSide, server);
         QFETCH(CreateCollisionAction, expected);
         QCOMPARE(onCreateCollision(options, local, server), expected);
+    }
+
+    /** Ruling 6a over every combination: the server's item is never what gives way. A type mismatch always takes a conflict
+     * name; an adoption needs the same type; nothing else is answered (there is no FilenameCollision action).
+     */
+    void testCreateCollisionSweep()
+    {
+        const QList<quint64> optionSets{
+            0, CreateOption::MayAlreadyExist, CreateOption::DeletionConflicted, CreateOption::MayAlreadyExist | CreateOption::DeletionConflicted};
+        auto withMtime = fileSide(5, {});
+        withMtime.mtime = 1700000000;
+        const QList<CollisionSide> locals{
+            dirSide(), fileSide(5, "SHA1:abc"), fileSide(5, "SHA1:abd"), fileSide(6, {}), fileSide(5, {}), datalessSide(5), withMtime};
+        const QList<CollisionSide> servers{dirSide(), fileSide(5, "SHA1:abc"), fileSide(5, {}), withMtime};
+        int combinations = 0;
+        for (const quint64 options : optionSets) {
+            for (const auto &local : locals) {
+                for (const auto &server : servers) {
+                    const auto action = onCreateCollision(options, local, server);
+                    const QString what = QStringLiteral("options %1, local %2 %3, server %4 %5")
+                                             .arg(options)
+                                             .arg(local.isDir ? "dir" : "file", QString::fromUtf8(local.checksumHeader))
+                                             .arg(server.isDir ? "dir" : "file", QString::fromUtf8(server.checksumHeader));
+                    QVERIFY2(action == CreateCollisionAction::AdoptServerItem || action == CreateCollisionAction::CreateUnderConflictName
+                            || action == CreateCollisionAction::UploadConflictCopy,
+                        qPrintable(what));
+                    if (local.isDir != server.isDir) {
+                        QVERIFY2(action == CreateCollisionAction::CreateUnderConflictName, qPrintable(what));
+                    }
+                    if (action == CreateCollisionAction::UploadConflictCopy) {
+                        // the re-import copy replies with the server's file: only for two files
+                        QVERIFY2(!local.isDir && !server.isDir && (options & CreateOption::MayAlreadyExist), qPrintable(what));
+                    }
+                    ++combinations;
+                }
+            }
+        }
+        QCOMPARE(combinations, 4 * 7 * 4);
     }
 
     void testChecksumTypeToCompare()
