@@ -12,16 +12,25 @@
 #include "creds/abstractcredentials.h"
 #include "propagatedownload.h"
 #include "propagatorjobs.h"
+#include "putfilejob.h"
 
 #include <QCryptographicHash>
 #include <QFile>
+#include <QFutureWatcher>
 #include <QLoggingCategory>
 #include <QPointer>
+#include <QPromise>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <optional>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace OCC;
@@ -194,42 +203,109 @@ private:
 
 namespace {
 
-/// A GETFileJob that knows its current reply, to tell a job parked in the JobQueue (its reply
-/// finished, no finishedSignal yet) from one that is streaming or not sent yet.
-class DownloadJob : public GETFileJob
+/// A request parked in the JobQueue for a credential refresh: its reply finished, no finishedSignal
+/// yet. Not one that is streaming or not sent yet.
+bool isParked(const AbstractNetworkJob *job)
 {
-public:
-    using GETFileJob::GETFileJob;
+    const auto reply = job->reply();
+    return reply && reply->isFinished();
+}
 
-    void newReplyHook(QNetworkReply *reply) override
-    {
-        GETFileJob::newReplyHook(reply);
-        _currentReply = reply;
+/** The checksum of the file behind fd, read with pread() (the descriptor's offset is untouched).
+ *
+ * Runs on a pool thread. Null when the file can't be read or cancelled was set.
+ */
+QByteArray checksumOfDescriptor(int fd, CheckSums::Algorithm type, const std::atomic<bool> &cancelled)
+{
+    StreamingChecksum checksum(type);
+    if (type == CheckSums::Algorithm::DUMMY_FOR_TESTS) {
+        // a constant, as ComputeChecksum::computeNow() has it, without reading
+        return cancelled ? QByteArray() : checksum.result();
     }
+    QByteArray buffer(256 * 1024, Qt::Uninitialized);
+    off_t offset = 0;
+    while (!cancelled) {
+        const ssize_t n = ::pread(fd, buffer.data(), static_cast<size_t>(buffer.size()), offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            qCWarning(lcFpTransfers) << "Could not read the file to upload:" << strerror(errno);
+            return {};
+        }
+        if (n == 0) {
+            return checksum.result();
+        }
+        checksum.add(buffer.constData(), n);
+        offset += n;
+    }
+    return {};
+}
 
-    bool isParked() const { return _currentReply && _currentReply->isFinished(); }
-
-private:
-    QPointer<QNetworkReply> _currentReply;
-};
+/// As the classic client (PropagateUploadCommon::adjustLastJobTimeout): 3 minutes per GB for the
+/// server's work after the body, at most 30 minutes, never less than the default.
+std::chrono::seconds uploadTimeout(std::chrono::seconds timeout, qint64 size)
+{
+    using namespace std::chrono_literals;
+    const auto forSize = std::chrono::duration_cast<std::chrono::seconds>(3min * (static_cast<double>(size) / 1e9));
+    return std::max(timeout, std::min<std::chrono::seconds>(forSize, 30min));
+}
 
 }
 
-struct TransferManager::Download
+struct TransferManager::Result
 {
+    QString etag;
+    // downloads
+    qint64 size = 0;
+    qint64 mtime = 0;
+    QByteArray checksum;
+    // uploads
+    QString fileId;
+    int httpStatus = 0;
+};
+
+struct TransferManager::Transfer
+{
+    enum class Direction { Download, Upload };
+
+    Direction direction = Direction::Download;
     quint64 serial = 0;
     QString transferId;
     QPointer<Account> account;
     QUrl davUrl;
     QString relPath;
+
+    // downloads
     QString expectedEtag;
-    DownloadCompletion completion;
+    DownloadCompletion downloadCompletion;
     /// owns the descriptor; outlives the job (GETFileJob doesn't own its device)
     std::unique_ptr<ChecksummingFile> file;
-    QPointer<DownloadJob> job;
-    /// no progress for this long (including time parked in the JobQueue) ends the download
+
+    // uploads
+    qint64 mtime = 0;
+    std::optional<QString> ifMatchEtag;
+    UploadCompletion uploadCompletion;
+    /// owns the descriptor until the PUTFileJob takes it
+    std::unique_ptr<QFile> source;
+    qint64 size = 0;
+    CheckSums::Algorithm checksumType = CheckSums::Algorithm::NONE;
+    /// the OC-Checksum header; empty: none is sent
+    QByteArray checksumHeader;
+    /// stops the hashing thread
+    std::shared_ptr<std::atomic<bool>> hashCancelled;
+    /// not parented: deleted later, as complete() may run inside its finished()
+    QPointer<QFutureWatcher<QByteArray>> hashWatcher;
+    /// the descriptor once the PUTFileJob owns it (its child; outlives the job's own destructor)
+    QPointer<QFile> device;
+
+    /// the running GETFileJob or PUTFileJob
+    QPointer<AbstractNetworkJob> job;
+    /// no progress for this long (including time parked in the JobQueue) ends the transfer
     QPointer<QTimer> watchdog;
     QMetaObject::Connection authFailedConnection;
+
+    const char *kind() const { return direction == Direction::Download ? "Download" : "Upload"; }
 };
 
 namespace {
@@ -267,26 +343,73 @@ void TransferManager::download(Account *account, const QUrl &davUrl, const QStri
         return;
     }
 
-    auto download = std::make_unique<Download>();
-    download->serial = ++nextSerial;
+    auto download = std::make_unique<Transfer>();
+    download->direction = Transfer::Direction::Download;
     download->transferId = transferId;
     download->account = account;
     download->davUrl = davUrl;
     download->relPath = relPath;
     download->expectedEtag = expectedEtag.isEmpty() ? QString() : Utility::normalizeEtag(expectedEtag);
-    download->completion = std::move(completion);
+    download->downloadCompletion = std::move(completion);
     download->file = std::move(file);
-    _queued.push_back(std::move(download));
-    startQueued();
+    enqueue(std::move(download));
+}
+
+void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
+    const QString &transferId, UploadCompletion completion)
+{
+    Q_ASSERT(completion);
+    auto file = std::make_unique<QFile>();
+    QString problem;
+    struct stat info = {};
+    if (fd < 0) {
+        problem = QStringLiteral("invalid descriptor");
+    } else if (::fstat(fd, &info) != 0) {
+        problem = QString::fromLocal8Bit(strerror(errno));
+    } else if (!S_ISREG(info.st_mode)) {
+        problem = QStringLiteral("not a regular file");
+    } else if (const int flags = ::fcntl(fd, F_GETFL); flags == -1 || (flags & O_ACCMODE) == O_WRONLY) {
+        problem = QStringLiteral("not readable");
+    } else if (!file->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        problem = file->errorString();
+    }
+    if (!problem.isEmpty()) {
+        qCWarning(lcFpTransfers) << "Upload" << transferId << relPath << "got an unusable descriptor" << fd << problem;
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        completion({ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}}, {}, {}, 0);
+        return;
+    }
+    if (_shuttingDown) {
+        file->close();
+        completion({ErrorCode::Cancelled, tr("The transfer was cancelled"), {}}, {}, {}, 0);
+        return;
+    }
+
+    auto upload = std::make_unique<Transfer>();
+    upload->direction = Transfer::Direction::Upload;
+    upload->transferId = transferId;
+    upload->account = account;
+    upload->davUrl = davUrl;
+    upload->relPath = relPath;
+    upload->mtime = mtime;
+    if (ifMatchEtag && !ifMatchEtag->isEmpty()) {
+        upload->ifMatchEtag = ifMatchEtag;
+    }
+    upload->uploadCompletion = std::move(completion);
+    upload->source = std::move(file);
+    upload->size = static_cast<qint64>(info.st_size);
+    enqueue(std::move(upload));
 }
 
 void TransferManager::cancel(const QString &transferId)
 {
     std::vector<quint64> serials;
     for (const auto *list : {&_queued, &_running}) {
-        for (const auto &download : *list) {
-            if (download->transferId == transferId) {
-                serials.push_back(download->serial);
+        for (const auto &transfer : *list) {
+            if (transfer->transferId == transferId) {
+                serials.push_back(transfer->serial);
             }
         }
     }
@@ -295,9 +418,9 @@ void TransferManager::cancel(const QString &transferId)
         if (!self) {
             return;
         }
-        if (auto download = find(serial)) {
-            qCInfo(lcFpTransfers) << "Cancelling" << transferId << download->relPath;
-            complete(download, {ErrorCode::Cancelled, tr("The transfer was cancelled"), {}});
+        if (auto transfer = find(serial)) {
+            qCInfo(lcFpTransfers) << "Cancelling" << transferId << transfer->relPath;
+            complete(transfer, {ErrorCode::Cancelled, tr("The transfer was cancelled"), {}});
         }
     }
 }
@@ -307,8 +430,8 @@ void TransferManager::abortAll(const Error &error)
     // queued first, so that completing a running one doesn't start them
     std::vector<quint64> serials;
     for (const auto *list : {&_queued, &_running}) {
-        for (const auto &download : *list) {
-            serials.push_back(download->serial);
+        for (const auto &transfer : *list) {
+            serials.push_back(transfer->serial);
         }
     }
     QPointer<TransferManager> self(this);
@@ -316,8 +439,8 @@ void TransferManager::abortAll(const Error &error)
         if (!self) {
             return;
         }
-        if (auto download = find(serial)) {
-            complete(download, error);
+        if (auto transfer = find(serial)) {
+            complete(transfer, error);
         }
     }
 }
@@ -333,41 +456,56 @@ void TransferManager::setTimeout(std::chrono::seconds timeout)
     _timeout = timeout;
 }
 
-TransferManager::Download *TransferManager::find(quint64 serial) const
+TransferManager::Transfer *TransferManager::find(quint64 serial) const
 {
     for (const auto *list : {&_queued, &_running}) {
-        for (const auto &download : *list) {
-            if (download->serial == serial) {
-                return download.get();
+        for (const auto &transfer : *list) {
+            if (transfer->serial == serial) {
+                return transfer.get();
             }
         }
     }
     return nullptr;
 }
 
+void TransferManager::enqueue(std::unique_ptr<Transfer> transfer)
+{
+    transfer->serial = ++nextSerial;
+    _queued.push_back(std::move(transfer));
+    startQueued();
+}
+
 void TransferManager::startQueued()
 {
     QPointer<TransferManager> self(this);
     while (self && !_shuttingDown && runningCount() < _maxConcurrent && !_queued.empty()) {
-        auto download = std::move(_queued.front());
+        auto transfer = std::move(_queued.front());
         _queued.erase(_queued.begin());
-        start(std::move(download));
+        start(std::move(transfer));
     }
 }
 
-void TransferManager::start(std::unique_ptr<Download> owned)
+void TransferManager::start(std::unique_ptr<Transfer> owned)
 {
-    Download *download = owned.get();
+    Transfer *transfer = owned.get();
     _running.push_back(std::move(owned));
 
-    if (!download->account) {
-        complete(download, {ErrorCode::ServerUnreachable, tr("The account was deleted before the download could start"), {}});
+    if (!transfer->account) {
+        complete(transfer, {ErrorCode::ServerUnreachable, tr("The account was deleted before the transfer could start"), {}});
         return;
     }
+    if (transfer->direction == Transfer::Direction::Download) {
+        startDownload(transfer);
+    } else {
+        startUpload(transfer);
+    }
+}
 
+void TransferManager::startDownload(Transfer *download)
+{
     qCInfo(lcFpTransfers) << "Downloading" << download->transferId << download->relPath;
     // not parented to us: a completion may destroy us while the job is inside its own signal
-    auto job = new DownloadJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0);
+    auto job = new GETFileJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0);
     job->setTimeout(_timeout);
     download->job = job;
     download->file->setExpectedHeaderSource([job = QPointer<GETFileJob>(job)] {
@@ -396,61 +534,179 @@ void TransferManager::start(std::unique_ptr<Download> owned)
         }
         Q_EMIT progress(download->transferId, done, total);
     });
+    watchJob(download, _timeout);
+
+    job->start();
+}
+
+void TransferManager::startUpload(Transfer *upload)
+{
+    upload->checksumType = upload->account->capabilities().uploadChecksumType();
+    if (!uploadChecksumEnabled() || !StreamingChecksum::supports(upload->checksumType)) {
+        if (uploadChecksumEnabled()) {
+            qCWarning(lcFpTransfers) << "Upload" << upload->transferId << "sends no checksum: unsupported type" << upload->checksumType;
+        }
+        startPut(upload);
+        return;
+    }
+
+    // a duplicate for the thread, which closes it itself: complete() closes ours at once and
+    // never waits for the thread, and a descriptor number must never be closed while in use
+    const int threadFd = ::dup(upload->source->handle());
+    if (threadFd < 0) {
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << "could not duplicate its descriptor:" << strerror(errno);
+        complete(upload, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}});
+        return;
+    }
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    upload->hashCancelled = cancelled;
+    auto promise = std::make_shared<QPromise<QByteArray>>();
+    promise->start();
+    auto watcher = new QFutureWatcher<QByteArray>;
+    upload->hashWatcher = watcher;
+    // upload stays valid while connected: complete() disconnects before destroying it
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, upload] { onHashed(upload); });
+    // finished() is posted, never emitted from here
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, threadFd, type = upload->checksumType, cancelled] {
+        promise->addResult(checksumOfDescriptor(threadFd, type, *cancelled));
+        ::close(threadFd);
+        promise->finish();
+    });
+}
+
+void TransferManager::onHashed(Transfer *upload)
+{
+    QPointer<QFutureWatcher<QByteArray>> watcher = upload->hashWatcher;
+    Q_ASSERT(watcher);
+    const auto future = watcher->future();
+    const QByteArray checksum = future.resultCount() > 0 ? future.result() : QByteArray();
+    upload->hashWatcher.clear();
+    upload->hashCancelled.reset();
+    // we are inside its finished()
+    watcher->disconnect(this);
+    watcher->deleteLater();
+
+    if (checksum.isNull()) {
+        complete(upload, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}});
+        return;
+    }
+    upload->checksumHeader = ChecksumHeader(upload->checksumType, checksum).makeChecksumHeader();
+    startPut(upload);
+}
+
+void TransferManager::startPut(Transfer *upload)
+{
+    if (!upload->account) {
+        complete(upload, {ErrorCode::ServerUnreachable, tr("The account was deleted before the transfer could start"), {}});
+        return;
+    }
+    // the whole file, whatever the descriptor's offset
+    if (!upload->source->seek(0)) {
+        complete(upload, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload: %1").arg(upload->source->errorString()), {}});
+        return;
+    }
+
+    // as PropagateUploadCommon::headers()
+    QMap<QByteArray, QByteArray> headers;
+    headers[QByteArrayLiteral("Content-Type")] = QByteArrayLiteral("application/octet-stream");
+    if (upload->mtime > 0) {
+        headers[QByteArrayLiteral("X-OC-Mtime")] = QByteArray::number(upload->mtime);
+    }
+    if (upload->ifMatchEtag) {
+        const QString etag = Utility::normalizeEtag(*upload->ifMatchEtag);
+        // quoted, as the server sends its etags
+        headers[QByteArrayLiteral("If-Match")] = etag == QLatin1String("*") ? QByteArrayLiteral("*") : QStringLiteral("\"%1\"").arg(etag).toUtf8();
+    }
+    if (!upload->checksumHeader.isEmpty()) {
+        headers[checkSumHeaderC] = upload->checksumHeader;
+    }
+
+    qCInfo(lcFpTransfers) << "Uploading" << upload->transferId << upload->relPath << upload->size << "bytes" << upload->checksumHeader;
+    QPointer<QFile> device = upload->source.get();
+    const auto timeout = uploadTimeout(_timeout, upload->size);
+    // not parented to us: a completion may destroy us while the job is inside its own signal;
+    // the job owns the device (and so the descriptor) from here on
+    auto job = new PUTFileJob(upload->account, upload->davUrl, upload->relPath, std::unique_ptr<QIODevice>(upload->source.release()), headers);
+    job->setTimeout(timeout);
+    upload->job = job;
+    upload->device = device;
+
+    // upload stays valid while connected: complete() disconnects before destroying it
+    connect(job, &PUTFileJob::finishedSignal, this, [this, upload, job] {
+        const JobCallbackScope scope(this, job);
+        onUploadFinished(upload);
+    });
+    connect(job, &PUTFileJob::uploadProgress, this, [this, upload, job](qint64 done, qint64 total) {
+        const JobCallbackScope scope(this, job);
+        if (upload->watchdog) {
+            upload->watchdog->start();
+        }
+        Q_EMIT progress(upload->transferId, done, total);
+    });
+    watchJob(upload, timeout);
+
+    job->start();
+}
+
+void TransferManager::watchJob(Transfer *transfer, std::chrono::seconds timeout)
+{
+    AbstractNetworkJob *job = transfer->job;
+    Q_ASSERT(job);
+
     // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
     // or when aborted before it was ever sent (queued for credentials, then JobQueue::clear())
-    connect(job, &QObject::destroyed, this, [this, download, job] {
+    connect(job, &QObject::destroyed, this, [this, transfer, job] {
         const JobCallbackScope scope(this, job);
-        download->job.clear();
-        if (credentialsPending(download->account)) {
-            complete(download, {ErrorCode::NotAuthenticated, tr("The download is waiting for credentials"), {}});
+        transfer->job.clear();
+        if (credentialsPending(transfer->account)) {
+            complete(transfer, {ErrorCode::NotAuthenticated, tr("The transfer is waiting for credentials"), {}});
         } else {
-            complete(download, {ErrorCode::ServerUnreachable, tr("The download was interrupted"), {}});
+            complete(transfer, {ErrorCode::ServerUnreachable, tr("The transfer was interrupted"), {}});
         }
     });
 
     // A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends,
     // and nothing at all when JobQueue::clear() drops it: never rely on the job finishing.
-    if (auto credentials = download->account->credentials()) {
+    if (auto credentials = transfer->account->credentials()) {
         // Emitted for every failed refresh attempt, also a transient one that schedules another
         // (Credentials::handleRefreshError), after Account has run JobQueue::clear(): only a job
         // parked for the refresh is dead now. A streaming one carries on; one queued before it was
         // sent is deleted by JobQueue::clear() and ends in the destroyed() handler.
-        download->authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this, download] {
+        transfer->authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this, transfer] {
             // may be emitted from inside any network job's slotFinished: delete no job at once
             const JobCallbackScope scope(this, nullptr);
-            if (!download->job || !download->job->isParked()) {
+            if (!transfer->job || !isParked(transfer->job)) {
                 return;
             }
-            const auto credentials = download->account ? download->account->credentials() : nullptr;
+            const auto credentials = transfer->account ? transfer->account->credentials() : nullptr;
             if (credentials && credentials->ready()) {
                 // a transient refresh failure, another refresh is scheduled
-                complete(download, {ErrorCode::ServerUnreachable, tr("The credentials could not be refreshed"), {}});
+                complete(transfer, {ErrorCode::ServerUnreachable, tr("The credentials could not be refreshed"), {}});
             } else {
                 // signed out (Credentials::finishFailedRefresh forgets the credentials first)
-                complete(download, {ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
+                complete(transfer, {ErrorCode::NotAuthenticated, tr("The credentials were rejected"), {}});
             }
         });
     }
-    download->watchdog = new QTimer;
-    download->watchdog->setSingleShot(true);
-    download->watchdog->setInterval(watchdogInterval(_timeout));
-    connect(download->watchdog, &QTimer::timeout, this, [this, download] {
-        qCWarning(lcFpTransfers) << "Download" << download->transferId << download->relPath << "made no progress for"
-                                 << download->watchdog->interval() << "ms";
-        if (credentialsPending(download->account)) {
-            complete(download, {ErrorCode::NotAuthenticated, tr("The download is waiting for credentials"), {}});
+    transfer->watchdog = new QTimer;
+    transfer->watchdog->setSingleShot(true);
+    transfer->watchdog->setInterval(watchdogInterval(timeout));
+    connect(transfer->watchdog, &QTimer::timeout, this, [this, transfer] {
+        qCWarning(lcFpTransfers) << transfer->kind() << transfer->transferId << transfer->relPath << "made no progress for"
+                                 << transfer->watchdog->interval() << "ms";
+        if (credentialsPending(transfer->account)) {
+            complete(transfer, {ErrorCode::NotAuthenticated, tr("The transfer is waiting for credentials"), {}});
         } else {
-            complete(download, {ErrorCode::ServerUnreachable, tr("Connection timed out"), {}});
+            complete(transfer, {ErrorCode::ServerUnreachable, tr("Connection timed out"), {}});
         }
     });
-    download->watchdog->start();
-
-    job->start();
+    transfer->watchdog->start();
 }
 
-void TransferManager::onDownloadFinished(Download *download)
+void TransferManager::onDownloadFinished(Transfer *download)
 {
-    GETFileJob *job = download->job;
+    auto *job = static_cast<GETFileJob *>(download->job.data());
     Q_ASSERT(job);
 
     QNetworkReply *reply = job->reply();
@@ -517,14 +773,75 @@ void TransferManager::onDownloadFinished(Download *download)
     }
 
     qCInfo(lcFpTransfers) << "Downloaded" << download->transferId << download->relPath << file->written() << "bytes";
-    complete(download, {}, job->etag(), file->written(), static_cast<qint64>(job->lastModified()), file->expectedHeader());
+    Result result;
+    result.etag = job->etag();
+    result.size = file->written();
+    result.mtime = static_cast<qint64>(job->lastModified());
+    result.checksum = file->expectedHeader();
+    complete(download, {}, result);
 }
 
-void TransferManager::complete(Download *download, const Error &error, const QString &etag, qint64 size, qint64 mtime, const QByteArray &checksum)
+void TransferManager::onUploadFinished(Transfer *upload)
 {
-    std::unique_ptr<Download> owned;
+    auto *job = static_cast<PUTFileJob *>(upload->job.data());
+    Q_ASSERT(job);
+
+    QNetworkReply *reply = job->reply();
+    Result result;
+    result.httpStatus = job->httpStatusCode();
+    const int httpStatus = result.httpStatus;
+
+    if (reply->error() != QNetworkReply::NoError) {
+        Error error;
+        const QString message = httpStatus >= 400 ? job->errorStringParsingBody() : job->errorString();
+        if (httpStatus == 409) {
+            // the parent is gone (plan §4.7 row 5)
+            error = {ErrorCode::NoSuchItem, message, {}};
+        } else {
+            error = errorForFailedRequest(reply->error(), httpStatus, job->timedOut(), message);
+        }
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "failed:" << httpStatus << error.message;
+        complete(upload, error, result);
+        return;
+    }
+
+    // NoError is not success: the AccessManager doesn't follow redirects
+    if (httpStatus / 100 != 2) {
+        const Error error = errorForFailedRequest(QNetworkReply::NoError, httpStatus, false,
+            tr("Unexpected reply %1 from the server (Location: %2)").arg(QString::number(httpStatus), QString::fromUtf8(reply->rawHeader("Location"))));
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "failed:" << error.message;
+        complete(upload, error, result);
+        return;
+    }
+
+    // as getEtagFromReply() (owncloudpropagator_p.h)
+    QByteArray rawEtag = reply->rawHeader("OC-ETag");
+    if (rawEtag.isEmpty()) {
+        rawEtag = reply->rawHeader("ETag");
+    }
+    const QString etag = Utility::normalizeEtag(QString::fromUtf8(rawEtag));
+    if (etag.isEmpty()) {
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "got no etag with" << httpStatus;
+        complete(upload, {ErrorCode::CannotSynchronize, tr("No E-Tag received from server, check Proxy/Gateway"), {}}, result);
+        return;
+    }
+
+    qCInfo(lcFpTransfers) << "Uploaded" << upload->transferId << upload->relPath << upload->size << "bytes";
+    result.etag = etag;
+    result.fileId = QString::fromUtf8(reply->rawHeader("OC-FileId"));
+    complete(upload, {}, result);
+}
+
+void TransferManager::complete(Transfer *transfer, const Error &error)
+{
+    complete(transfer, error, Result());
+}
+
+void TransferManager::complete(Transfer *transfer, const Error &error, const Result &result)
+{
+    std::unique_ptr<Transfer> owned;
     for (auto *list : {&_queued, &_running}) {
-        auto it = std::find_if(list->begin(), list->end(), [download](const auto &d) { return d.get() == download; });
+        auto it = std::find_if(list->begin(), list->end(), [transfer](const auto &t) { return t.get() == transfer; });
         if (it != list->end()) {
             owned = std::move(*it);
             list->erase(it);
@@ -543,8 +860,14 @@ void TransferManager::complete(Download *download, const Error &error, const QSt
         owned->watchdog->stop();
         owned->watchdog->deleteLater();
     }
+    if (owned->hashWatcher) {
+        // the thread stops at its next read and closes its own duplicate
+        *owned->hashCancelled = true;
+        owned->hashWatcher->disconnect(this);
+        owned->hashWatcher->deleteLater();
+    }
 
-    QPointer<DownloadJob> job = owned->job;
+    QPointer<AbstractNetworkJob> job = owned->job;
     if (job) {
         job->disconnect(this);
         // a running request finishes synchronously (GETFileJob may still write its tail into the
@@ -552,11 +875,23 @@ void TransferManager::complete(Download *download, const Error &error, const QSt
         job->abort();
     }
     // closes the descriptor
-    owned->file->close();
+    if (owned->file) {
+        owned->file->close();
+    }
+    if (owned->source) {
+        owned->source->close();
+        owned->source.reset();
+    }
+    if (owned->device) {
+        // the PUTFileJob's (also from its destroyed(): its children go after)
+        owned->device->close();
+    }
     if (job) {
-        // GETFileJob doesn't own its device: keep the (closed) file alive for as long as the job,
-        // which a JobQueue retry could still make write into it
-        owned->file.release()->setParent(job);
+        if (owned->file) {
+            // GETFileJob doesn't own its device: keep the (closed) file alive for as long as the job,
+            // which a JobQueue retry could still make write into it
+            owned->file.release()->setParent(job);
+        }
         const bool emitting = std::find(_emittingJobs.cbegin(), _emittingJobs.cend(), job.data()) != _emittingJobs.cend()
             || std::find(_emittingJobs.cbegin(), _emittingJobs.cend(), nullptr) != _emittingJobs.cend();
         if (emitting) {
@@ -570,12 +905,17 @@ void TransferManager::complete(Download *download, const Error &error, const QSt
         owned->file.reset();
     }
 
-    auto completion = std::move(owned->completion);
+    auto downloadCompletion = std::move(owned->downloadCompletion);
+    auto uploadCompletion = std::move(owned->uploadCompletion);
     owned.reset();
 
     // the completion may start transfers, cancel others, or destroy us
     QPointer<TransferManager> self(this);
-    completion(error, etag, size, mtime, checksum);
+    if (downloadCompletion) {
+        downloadCompletion(error, result.etag, result.size, result.mtime, result.checksum);
+    } else {
+        uploadCompletion(error, result.etag, result.fileId, result.httpStatus);
+    }
     if (self) {
         startQueued();
     }

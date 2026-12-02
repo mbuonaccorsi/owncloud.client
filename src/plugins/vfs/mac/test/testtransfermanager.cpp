@@ -259,6 +259,57 @@ QByteArray checksumOf(const QByteArray &data, CheckSums::Algorithm algorithm)
     return ComputeChecksum::computeNow(&buffer, algorithm);
 }
 
+struct UploadOutcome
+{
+    int calls = 0;
+    Error error;
+    QString etag;
+    QString fileId;
+    int httpStatus = -1;
+    bool fdClosedAtCompletion = false;
+};
+
+TransferManager::UploadCompletion uploadRecorder(UploadOutcome &outcome, int fd)
+{
+    return [&outcome, fd](const Error &error, const QString &etag, const QString &fileId, int httpStatus) {
+        ++outcome.calls;
+        outcome.error = error;
+        outcome.etag = etag;
+        outcome.fileId = fileId;
+        outcome.httpStatus = httpStatus;
+        outcome.fdClosedAtCompletion = fd < 0 || isClosed(fd);
+    };
+}
+
+bool isPut(QNetworkAccessManager::Operation op, const QNetworkRequest &request)
+{
+    return op == QNetworkAccessManager::PutOperation || request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "PUT";
+}
+
+/// A PUT as the fake server saw it.
+struct SeenPut
+{
+    QNetworkRequest request;
+    QByteArray body;
+};
+
+/// Records a PUT without consuming its body (the FakeAM may still read it).
+SeenPut seePut(const QNetworkRequest &request, QIODevice *body)
+{
+    return {request, body ? body->peek(body->bytesAvailable()) : QByteArray()};
+}
+
+QByteArray pseudoRandom(qsizetype size)
+{
+    QByteArray data(size, Qt::Uninitialized);
+    quint32 state = 4711;
+    for (auto &c : data) {
+        state = state * 1664525u + 1013904223u;
+        c = static_cast<char>(state >> 24);
+    }
+    return data;
+}
+
 }
 
 class TestTransferManager : public QObject
@@ -283,6 +334,49 @@ class TestTransferManager : public QObject
             return QByteArrayLiteral("<unreadable>");
         }
         return file.readAll();
+    }
+
+    /// A file with content, opened read-only like the extension's handle. Returns (fd, path).
+    std::pair<int, QString> newSource(const QByteArray &content)
+    {
+        const QString path = _dir.filePath(QStringLiteral("src%1").arg(++_fileCounter));
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size()) {
+            return {-1, path};
+        }
+        file.close();
+        return {::open(QFile::encodeName(path).constData(), O_RDONLY), path};
+    }
+
+    /// A sparse file of size bytes, opened read-only.
+    std::pair<int, QString> newSparseSource(qint64 size)
+    {
+        const QString path = _dir.filePath(QStringLiteral("sparse%1").arg(++_fileCounter));
+        const int writeFd = ::open(QFile::encodeName(path).constData(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (writeFd < 0 || ::ftruncate(writeFd, size) != 0) {
+            return {-1, path};
+        }
+        ::close(writeFd);
+        return {::open(QFile::encodeName(path).constData(), O_RDONLY), path};
+    }
+
+    /// The number of descriptors open in this process.
+    static int openDescriptors()
+    {
+        int count = 0;
+        for (int fd = 0; fd < 4096; ++fd) {
+            if (fcntl(fd, F_GETFD) != -1) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /// The account's preferred upload checksum type; false when the capabilities don't yield it.
+    static bool setChecksumType(Account *account, CheckSums::Algorithm type)
+    {
+        account->setCapabilities({account->url(), TestUtils::testCapabilities(type)});
+        return account->capabilities().uploadChecksumType() == type;
     }
 
 private Q_SLOTS:
@@ -1373,6 +1467,971 @@ private Q_SLOTS:
         QCOMPARE(put(QStringLiteral("f"), '"' + current + '"'), 200);
         QCOMPARE(put(QStringLiteral("f"), "*"), 200);
         QCOMPARE(put(QStringLiteral("other"), QByteArray()), 200);
+    }
+
+    // uploads
+
+    void testUploadCreatesFile()
+    {
+        FileInfo root;
+        root.mkdir(QStringLiteral("dir"));
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        auto am = fakeAm(account);
+        QList<SeenPut> puts;
+        am->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            if (isPut(op, request)) {
+                puts.append(seePut(request, body));
+            }
+            return nullptr;
+        });
+
+        UploadOutcome outcome;
+        TransferManager manager;
+        QList<std::tuple<QString, qint64, qint64>> progress;
+        connect(&manager, &TransferManager::progress, this, [&](const QString &id, qint64 done, qint64 total) { progress.append({id, done, total}); });
+
+        const QByteArray content(100, 'u');
+        const auto [fd, path] = newSource(content);
+        QVERIFY(fd >= 0);
+        manager.upload(account, account->davUrl(), QStringLiteral("dir/new.txt"), fd, 1700000000, std::nullopt, QStringLiteral("t1"), uploadRecorder(outcome, fd));
+        QCOMPARE(outcome.calls, 0);
+        QCOMPARE(manager.runningCount(), 1);
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(outcome.httpStatus, 200);
+
+        const auto *info = am->currentRemoteState().find(QStringLiteral("dir/new.txt"));
+        QVERIFY(info);
+        QCOMPARE(info->contentSize, 100);
+        QCOMPARE(info->contentChar, 'u');
+        QCOMPARE(info->lastModifiedInSecondsUTC(), 1700000000);
+        QCOMPARE(outcome.etag, Utility::normalizeEtag(QString::fromUtf8(info->etag)));
+        QVERIFY(!outcome.etag.isEmpty());
+        QCOMPARE(outcome.fileId, QString::fromUtf8(info->fileId));
+        QVERIFY(!outcome.fileId.isEmpty());
+
+        QCOMPARE(puts.size(), 1);
+        const auto &request = puts.first().request;
+        QVERIFY(request.url().path().endsWith(QLatin1String("/dir/new.txt")));
+        QCOMPARE(puts.first().body, content);
+        // a new file: no If-Match
+        QVERIFY(!request.hasRawHeader("If-Match"));
+        QCOMPARE(request.rawHeader("X-OC-Mtime"), QByteArrayLiteral("1700000000"));
+        QCOMPARE(request.rawHeader("Content-Type"), QByteArrayLiteral("application/octet-stream"));
+        // the test account prefers the dummy checksum
+        QCOMPARE(request.rawHeader("OC-Checksum"), QByteArrayLiteral("DUMMY_FOR_TESTS:0x1"));
+
+        QVERIFY(!progress.isEmpty());
+        QCOMPARE(progress.last(), std::make_tuple(QStringLiteral("t1"), qint64(100), qint64(100)));
+        QCOMPARE(manager.runningCount(), 0);
+        QTest::qWait(20);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testUploadHeaders_data()
+    {
+        QTest::addColumn<bool>("withIfMatch");
+        QTest::addColumn<QString>("ifMatch");
+        QTest::addColumn<qint64>("mtime");
+        QTest::addColumn<QByteArray>("expectedIfMatch");
+        QTest::addColumn<QByteArray>("expectedMtime");
+
+        QTest::newRow("no If-Match") << false << QString() << qint64(1700000000) << QByteArray() << QByteArrayLiteral("1700000000");
+        QTest::newRow("empty If-Match is none") << true << QString() << qint64(1700000000) << QByteArray() << QByteArrayLiteral("1700000000");
+        QTest::newRow("bare etag") << true << QStringLiteral("abc") << qint64(1) << QByteArrayLiteral("\"abc\"") << QByteArrayLiteral("1");
+        QTest::newRow("quoted etag") << true << QStringLiteral("\"abc\"") << qint64(1) << QByteArrayLiteral("\"abc\"") << QByteArrayLiteral("1");
+        QTest::newRow("weak etag") << true << QStringLiteral("W/\"abc\"") << qint64(1) << QByteArrayLiteral("\"abc\"") << QByteArrayLiteral("1");
+        QTest::newRow("any") << true << QStringLiteral("*") << qint64(1) << QByteArrayLiteral("*") << QByteArrayLiteral("1");
+        QTest::newRow("mtime 0 is not sent") << false << QString() << qint64(0) << QByteArray() << QByteArray();
+        QTest::newRow("negative mtime is not sent") << true << QStringLiteral("e") << qint64(-5) << QByteArrayLiteral("\"e\"") << QByteArray();
+    }
+
+    void testUploadHeaders()
+    {
+        QFETCH(bool, withIfMatch);
+        QFETCH(QString, ifMatch);
+        QFETCH(qint64, mtime);
+        QFETCH(QByteArray, expectedIfMatch);
+        QFETCH(QByteArray, expectedMtime);
+
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e1\""}, {"OC-FileId", "00000042ocid"}});
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("abc");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, mtime, withIfMatch ? std::optional<QString>(ifMatch) : std::nullopt,
+            QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.etag, QStringLiteral("e1"));
+        QCOMPARE(outcome.fileId, QStringLiteral("00000042ocid"));
+        QCOMPARE(outcome.httpStatus, 201);
+        QVERIFY(outcome.fdClosedAtCompletion);
+
+        QCOMPARE(puts.size(), 1);
+        const auto &request = puts.first().request;
+        QCOMPARE(request.hasRawHeader("If-Match"), !expectedIfMatch.isNull());
+        QCOMPARE(request.rawHeader("If-Match"), expectedIfMatch);
+        QCOMPARE(request.hasRawHeader("X-OC-Mtime"), !expectedMtime.isNull());
+        QCOMPARE(request.rawHeader("X-OC-Mtime"), expectedMtime);
+        QCOMPARE(puts.first().body, QByteArrayLiteral("abc"));
+    }
+
+    void testUploadChecksum_data()
+    {
+        QTest::addColumn<int>("algorithm");
+        QTest::newRow("SHA1") << int(CheckSums::Algorithm::SHA1);
+        QTest::newRow("MD5") << int(CheckSums::Algorithm::MD5);
+        QTest::newRow("SHA256") << int(CheckSums::Algorithm::SHA256);
+        QTest::newRow("ADLER32") << int(CheckSums::Algorithm::ADLER32);
+        QTest::newRow("DUMMY_FOR_TESTS") << int(CheckSums::Algorithm::DUMMY_FOR_TESTS);
+    }
+
+    // several read chunks and an odd tail: the header carries the checksum libsync computes over the file
+    void testUploadChecksum()
+    {
+        QFETCH(int, algorithm);
+        const auto type = static_cast<CheckSums::Algorithm>(algorithm);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, type));
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e\""}});
+        });
+
+        const QByteArray content = pseudoRandom(1024 * 1024 + 123);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        manager.upload(account, account->davUrl(), QStringLiteral("big.bin"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 30000);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(outcome.fdClosedAtCompletion);
+
+        QCOMPARE(puts.size(), 1);
+        QVERIFY(puts.first().body == content);
+        const QByteArray header = puts.first().request.rawHeader("OC-Checksum");
+        QCOMPARE(header, CheckSums::toQString(type).toUtf8() + ':' + checksumOf(content, type));
+        QCOMPARE(header, ChecksumHeader(type, ComputeChecksum::computeNowOnFile(path, type)).makeChecksumHeader());
+    }
+
+    void testNoChecksumForUnknownType()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        auto capabilities = TestUtils::testCapabilities();
+        capabilities.insert(QStringLiteral("checksums"),
+            QVariantMap{{QStringLiteral("preferredUploadType"), QStringLiteral("FOO")}, {QStringLiteral("supportedTypes"), QVariantList{}}});
+        account->setCapabilities({account->url(), capabilities});
+        QCOMPARE(static_cast<int>(account->capabilities().uploadChecksumType()), static_cast<int>(CheckSums::Algorithm::PARSE_ERROR));
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e\""}});
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(puts.size(), 1);
+        QVERIFY(!puts.first().request.hasRawHeader("OC-Checksum"));
+        QCOMPARE(puts.first().body, QByteArrayLiteral("data"));
+    }
+
+    // the whole file is sent and hashed, whatever the descriptor's offset
+    void testUploadIgnoresDescriptorOffset()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e\""}});
+        });
+        const QByteArray content = QByteArrayLiteral("0123456789").repeated(1000);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        QCOMPARE(::lseek(fd, 4321, SEEK_SET), off_t(4321));
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(puts.size(), 1);
+        QVERIFY(puts.first().body == content);
+        QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
+    }
+
+    void testUploadIfMatch()
+    {
+        FileInfo root;
+        root.insert(QStringLiteral("f"), 10_B, 'a');
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        auto am = fakeAm(account);
+        am->setHonourIfMatch(true);
+        TransferManager manager;
+        const auto remote = [&] { return am->currentRemoteState().find(QStringLiteral("f")); };
+        const QString originalEtag = QString::fromUtf8(remote()->etag);
+
+        const auto upload = [&](const QString &name, const QByteArray &content, std::optional<QString> ifMatch) {
+            UploadOutcome outcome;
+            const auto [fd, path] = newSource(content);
+            manager.upload(account, account->davUrl(), name, fd, 1, ifMatch, QStringLiteral("t"), uploadRecorder(outcome, fd));
+            if (!QTest::qWaitFor([&] { return outcome.calls > 0; }, 5s)) {
+                outcome.calls = -1;
+            }
+            QTest::qWait(10);
+            return outcome;
+        };
+
+        // a stale base: 412, nothing written
+        auto outcome = upload(QStringLiteral("f"), QByteArray(20, 'b'), QStringLiteral("\"stale\""));
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::VersionConflict);
+        QCOMPARE(outcome.httpStatus, 412);
+        QCOMPARE(outcome.etag, QString());
+        QCOMPARE(outcome.fileId, QString());
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(remote()->contentSize, 10);
+        QCOMPARE(QString::fromUtf8(remote()->etag), originalEtag);
+
+        // the current base: replaced, with a new etag
+        outcome = upload(QStringLiteral("f"), QByteArray(20, 'b'), originalEtag);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(remote()->contentSize, 20);
+        QCOMPARE(remote()->contentChar, 'b');
+        QVERIFY(outcome.etag != originalEtag);
+        QCOMPARE(outcome.etag, QString::fromUtf8(remote()->etag));
+        QCOMPARE(outcome.fileId, QString::fromUtf8(remote()->fileId));
+
+        // the old base is stale now
+        outcome = upload(QStringLiteral("f"), QByteArray(30, 'c'), originalEtag);
+        QCOMPARE(outcome.error.code, ErrorCode::VersionConflict);
+        QCOMPARE(remote()->contentSize, 20);
+
+        // without If-Match the server's version is overwritten
+        outcome = upload(QStringLiteral("f"), QByteArray(5, 'd'), std::nullopt);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(remote()->contentSize, 5);
+        QCOMPARE(remote()->contentChar, 'd');
+
+        // If-Match on a file deleted remotely fails as a conflict too (plan §4.7 row 5)
+        outcome = upload(QStringLiteral("gone"), QByteArray(5, 'e'), QStringLiteral("whatever"));
+        QCOMPARE(outcome.error.code, ErrorCode::VersionConflict);
+        QVERIFY(!am->currentRemoteState().find(QStringLiteral("gone")));
+    }
+
+    void testUploadHttpErrors_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("401") << 401 << ErrorCode::NotAuthenticated;
+        QTest::newRow("403") << 403 << ErrorCode::NotPermitted;
+        QTest::newRow("404") << 404 << ErrorCode::NoSuchItem;
+        QTest::newRow("409") << 409 << ErrorCode::NoSuchItem;
+        QTest::newRow("412") << 412 << ErrorCode::VersionConflict;
+        QTest::newRow("413") << 413 << ErrorCode::CannotSynchronize;
+        QTest::newRow("423") << 423 << ErrorCode::CannotSynchronize;
+        QTest::newRow("500") << 500 << ErrorCode::CannotSynchronize;
+        QTest::newRow("503") << 503 << ErrorCode::ServerUnreachable;
+        QTest::newRow("507") << 507 << ErrorCode::InsufficientQuota;
+    }
+
+    void testUploadHttpErrors()
+    {
+        QFETCH(int, status);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->errorPaths().insert(QStringLiteral("f"), status);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, expected);
+        QVERIFY(!outcome.error.message.isEmpty());
+        QCOMPARE(outcome.httpStatus, status);
+        QCOMPARE(outcome.etag, QString());
+        QCOMPARE(outcome.fileId, QString());
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QVERIFY(!fakeAm(account)->currentRemoteState().find(QStringLiteral("f")));
+        QTest::qWait(20);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testUploadServerUnreachable()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new FakeErrorReply(op, request, fakeAm(account), 0);
+            reply->setAttribute(QNetworkRequest::HttpStatusCodeAttribute, QVariant());
+            reply->setError(QNetworkReply::HostNotFoundError, QStringLiteral("Host not found"));
+            return reply;
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(outcome.httpStatus, 0);
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    void testUploadReplyHeaders_data()
+    {
+        using Headers = QList<std::pair<QByteArray, QByteArray>>;
+        QTest::addColumn<int>("status");
+        QTest::addColumn<Headers>("headers");
+        QTest::addColumn<bool>("success");
+        QTest::addColumn<QString>("etag");
+        QTest::addColumn<QString>("fileId");
+        QTest::newRow("no etag") << 201 << Headers{{"OC-FileId", "id"}} << false << QString() << QString();
+        QTest::newRow("empty etag") << 200 << Headers{{"ETag", "\"\""}} << false << QString() << QString();
+        QTest::newRow("ETag only") << 201 << Headers{{"ETag", "\"e\""}} << true << QStringLiteral("e") << QString();
+        QTest::newRow("OC-ETag wins") << 201 << Headers{{"OC-ETag", "\"oc\""}, {"ETag", "\"plain\""}} << true << QStringLiteral("oc") << QString();
+        QTest::newRow("OC-ETag only") << 201 << Headers{{"OC-ETag", "oc"}} << true << QStringLiteral("oc") << QString();
+        QTest::newRow("weak etag") << 201 << Headers{{"ETag", "W/\"w\""}} << true << QStringLiteral("w") << QString();
+        QTest::newRow("OC-FileId") << 201 << Headers{{"ETag", "\"e\""}, {"OC-FileId", "00001234ocid"}} << true << QStringLiteral("e")
+                                   << QStringLiteral("00001234ocid");
+        QTest::newRow("OC-FileID spelling") << 200 << Headers{{"ETag", "\"e\""}, {"OC-FileID", "x"}} << true << QStringLiteral("e") << QStringLiteral("x");
+        QTest::newRow("204") << 204 << Headers{{"ETag", "\"e\""}} << true << QStringLiteral("e") << QString();
+    }
+
+    void testUploadReplyHeaders()
+    {
+        using Headers = QList<std::pair<QByteArray, QByteArray>>;
+        QFETCH(int, status);
+        QFETCH(Headers, headers);
+        QFETCH(bool, success);
+        QFETCH(QString, etag);
+        QFETCH(QString, fileId);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new ScriptedReply(op, request, fakeAm(account), status, {}, headers);
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(outcome.httpStatus, status);
+        if (success) {
+            QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        } else {
+            QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+        }
+        QCOMPARE(outcome.etag, etag);
+        QCOMPARE(outcome.fileId, fileId);
+    }
+
+    void testUploadRedirectIsNoSuccess()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new ScriptedReply(
+                op, request, fakeAm(account), 302, {}, {{"Location", "https://login.example.com/"}, {"ETag", "\"e\""}, {"Content-Length", "0"}});
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY2(outcome.error.message.contains(QLatin1String("302")), qPrintable(outcome.error.message));
+        QCOMPARE(outcome.httpStatus, 302);
+        QCOMPARE(outcome.etag, QString());
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    void testUploadUnusableDescriptors()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return nullptr;
+        });
+        TransferManager manager;
+        const auto check = [&](int fd, const char *what) {
+            UploadOutcome outcome;
+            manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+            // synchronously
+            QVERIFY2(outcome.calls == 1, what);
+            QVERIFY2(outcome.error.code == ErrorCode::CannotSynchronize, what);
+            QVERIFY2(outcome.fdClosedAtCompletion, what);
+            QVERIFY2(outcome.httpStatus == 0, what);
+        };
+
+        check(-1, "invalid");
+
+        const auto [writeFd, path] = newDestination();
+        check(writeFd, "write-only");
+
+        const int dirFd = ::open(QFile::encodeName(_dir.path()).constData(), O_RDONLY);
+        QVERIFY(dirFd >= 0);
+        check(dirFd, "directory");
+
+        int pipeFds[2];
+        QCOMPARE(::pipe(pipeFds), 0);
+        check(pipeFds[0], "pipe");
+        ::close(pipeFds[1]);
+
+        QTest::qWait(50);
+        QCOMPARE(requests, 0);
+        QCOMPARE(manager.runningCount() + manager.queuedCount(), 0);
+    }
+
+    void testUploadCancel()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return new FakeHangingReply(op, request, fakeAm(account));
+        });
+        UploadOutcome running;
+        UploadOutcome queued;
+        TransferManager manager;
+        manager.setMaxConcurrent(1);
+        const auto [fd1, path1] = newSource("one");
+        const auto [fd2, path2] = newSource("two");
+        manager.upload(account, account->davUrl(), QStringLiteral("a"), fd1, 1, std::nullopt, QStringLiteral("running"), uploadRecorder(running, fd1));
+        manager.upload(account, account->davUrl(), QStringLiteral("b"), fd2, 1, std::nullopt, QStringLiteral("queued"), uploadRecorder(queued, fd2));
+        QTRY_COMPARE(requests, 1);
+        QCOMPARE(manager.runningCount(), 1);
+        QCOMPARE(manager.queuedCount(), 1);
+
+        manager.cancel(QStringLiteral("queued"));
+        QCOMPARE(queued.calls, 1);
+        QCOMPARE(queued.error.code, ErrorCode::Cancelled);
+        QCOMPARE(queued.httpStatus, 0);
+        QVERIFY(queued.fdClosedAtCompletion);
+
+        manager.cancel(QStringLiteral("running"));
+        QCOMPARE(running.calls, 1);
+        QCOMPARE(running.error.code, ErrorCode::Cancelled);
+        QVERIFY(running.fdClosedAtCompletion);
+        QCOMPARE(manager.runningCount(), 0);
+
+        manager.cancel(QStringLiteral("running"));
+        manager.cancel(QStringLiteral("unknown"));
+        QTest::qWait(50);
+        QCOMPARE(running.calls, 1);
+        QCOMPARE(queued.calls, 1);
+        QCOMPARE(requests, 1);
+    }
+
+    void testUploadEndsWhileHashing_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("cancel") << QStringLiteral("cancel");
+        QTest::newRow("abortAll") << QStringLiteral("abortAll");
+        QTest::newRow("destroy") << QStringLiteral("destroy");
+    }
+
+    // the checksum is still being computed: nothing is sent, and the thread's duplicate descriptor goes too
+    void testUploadEndsWhileHashing()
+    {
+        QFETCH(QString, how);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA256));
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return nullptr;
+        });
+        const QByteArray content = pseudoRandom(8 * 1024 * 1024);
+        const int baseline = openDescriptors();
+        UploadOutcome outcome;
+        auto manager = std::make_unique<TransferManager>();
+        const auto [fd, path] = newSource(content);
+        manager->upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QCOMPARE(manager->runningCount(), 1);
+        if (how == QLatin1String("cancel")) {
+            manager->cancel(QStringLiteral("t"));
+        } else if (how == QLatin1String("abortAll")) {
+            manager->abortAll({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}});
+        } else {
+            manager.reset();
+        }
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, how == QLatin1String("abortAll") ? ErrorCode::ServerUnreachable : ErrorCode::Cancelled);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QTRY_COMPARE(openDescriptors(), baseline);
+        QTest::qWait(100);
+        QCOMPARE(requests, 0);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testUploadTimeout()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new FakeHangingReply(op, request, fakeAm(account));
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        manager.setTimeout(1s);
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTest::qWait(300);
+        QCOMPARE(outcome.calls, 0);
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    void testUploadTimeoutGrowsWithSize_data()
+    {
+        QTest::addColumn<qint64>("size");
+        QTest::addColumn<qint64>("expectedMs");
+        // 3 minutes per GB, at least the manager's timeout (7 s here), at most 30 minutes
+        QTest::newRow("small") << qint64(10) << qint64(7000);
+        QTest::newRow("100 MB") << qint64(100'000'000) << qint64(18'000);
+        QTest::newRow("2 GB") << qint64(2'000'000'000) << qint64(360'000);
+        QTest::newRow("20 GB") << qint64(20'000'000'000) << qint64(1'800'000);
+    }
+
+    void testUploadTimeoutGrowsWithSize()
+    {
+        QFETCH(qint64, size);
+        QFETCH(qint64, expectedMs);
+        // the dummy checksum reads nothing, so the sparse file is never read
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QList<QNetworkRequest> requests;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            requests.append(request);
+            return new FakeHangingReply(op, request, fakeAm(account));
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        manager.setTimeout(7s);
+        const auto [fd, path] = newSparseSource(size);
+        QVERIFY(fd >= 0);
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(requests.size(), 1);
+        QCOMPARE(qint64(requests.first().transferTimeout()), expectedMs);
+        manager.cancel(QStringLiteral("t"));
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    // downloads and uploads share the cap and one FIFO queue; hashing holds a slot
+    void testUploadsAndDownloadsShareTheCap()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        QList<QPointer<GatedReply>> replies;
+        QStringList started;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            auto reply = new GatedReply(op, request, fakeAm(account));
+            replies.append(reply);
+            started.append((isPut(op, request) ? QStringLiteral("PUT ") : QStringLiteral("GET ")) + request.url().path().section(QLatin1Char('/'), -1));
+            return reply;
+        });
+
+        std::array<UploadOutcome, 3> uploads;
+        std::array<Outcome, 3> downloads;
+        TransferManager manager;
+        manager.setMaxConcurrent(2);
+        // u0 d0 u1 d1 u2 d2
+        for (int i = 0; i < 3; ++i) {
+            const int up = newSource("up" + QByteArray::number(i)).first;
+            manager.upload(account, account->davUrl(), QStringLiteral("u%1").arg(i), up, 1, std::nullopt, QStringLiteral("u%1").arg(i),
+                uploadRecorder(uploads[i], up));
+            const int down = newDestination().first;
+            manager.download(account, account->davUrl(), QStringLiteral("d%1").arg(i), down, {}, QStringLiteral("d%1").arg(i), recorder(downloads[i], down));
+        }
+        // u0 is still hashing: it holds its slot
+        QCOMPARE(manager.runningCount(), 2);
+        QCOMPARE(manager.queuedCount(), 4);
+        QTRY_COMPARE(started.size(), 2);
+        QCOMPARE(started, (QStringList{QStringLiteral("GET d0"), QStringLiteral("PUT u0")}));
+
+        // u0 ends: u1 starts (hashing first), then d1 when d0 ends
+        replies[1]->release();
+        QTRY_COMPARE(uploads[0].calls, 1);
+        QVERIFY2(!uploads[0].error, qPrintable(uploads[0].error.message));
+        QCOMPARE(uploads[0].etag, QStringLiteral("gated"));
+        QTRY_COMPARE(started.size(), 3);
+        QCOMPARE(started.last(), QStringLiteral("PUT u1"));
+
+        manager.cancel(QStringLiteral("d0"));
+        QCOMPARE(downloads[0].error.code, ErrorCode::Cancelled);
+        QTRY_COMPARE(started.size(), 4);
+        QCOMPARE(started.last(), QStringLiteral("GET d1"));
+        QCOMPARE(manager.runningCount(), 2);
+        QCOMPARE(manager.queuedCount(), 2);
+
+        // abortAll ends every one exactly once
+        manager.abortAll({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}});
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(uploads[i].calls, 1);
+            QVERIFY(uploads[i].fdClosedAtCompletion);
+            QCOMPARE(downloads[i].calls, 1);
+            QVERIFY(downloads[i].fdClosedAtCompletion);
+        }
+        QCOMPARE(uploads[2].error.message, QStringLiteral("stopped"));
+        QCOMPARE(downloads[2].error.message, QStringLiteral("stopped"));
+        QTest::qWait(50);
+        QCOMPARE(started.size(), 4);
+        QCOMPARE(manager.runningCount() + manager.queuedCount(), 0);
+    }
+
+    // a PUT parked in the JobQueue for a credential refresh and ended must never be resent, not
+    // even with whatever file now has its descriptor number
+    void testUploadEndWhileParkedForCredentials_data()
+    {
+        QTest::addColumn<bool>("useAbortAll");
+        QTest::newRow("cancel") << false;
+        QTest::newRow("abortAll") << true;
+    }
+
+    void testUploadEndWhileParkedForCredentials()
+    {
+        QFETCH(bool, useAbortAll);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            if (puts.size() == 1) {
+                guard.block();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("mine");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(outcome.calls, 0);
+
+        if (useAbortAll) {
+            manager.abortAll({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}});
+        } else {
+            manager.cancel(QStringLiteral("t"));
+        }
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, useAbortAll ? ErrorCode::ServerUnreachable : ErrorCode::Cancelled);
+        QVERIFY(outcome.fdClosedAtCompletion);
+
+        // the old descriptor number now belongs to another file
+        const auto [victim, victimPath] = newSource("not yours");
+        QVERIFY(victim >= 0);
+
+        guard.unblock();
+        QTest::qWait(200);
+        ::close(victim);
+        QCOMPARE(puts.size(), 1);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY(!fakeAm(account)->currentRemoteState().find(QStringLiteral("f")));
+    }
+
+    void testParkedUploadAndCredentialsRejected_data()
+    {
+        QTest::addColumn<bool>("signedOut");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("transient refresh failure") << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("signed out") << true << ErrorCode::NotAuthenticated;
+    }
+
+    void testParkedUploadAndCredentialsRejected()
+    {
+        QFETCH(bool, signedOut);
+        QFETCH(ErrorCode, expected);
+        FileInfo root;
+        root.mkdir(QStringLiteral("d"));
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        auto credentials = account->credentials();
+        bool reject = true;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (reject && request.url().path().endsWith(QLatin1String("/d/first"))) {
+                Q_EMIT credentials->authenticationStarted();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+
+        UploadOutcome outcome;
+        UploadOutcome next;
+        TransferManager manager;
+        manager.setMaxConcurrent(1);
+        const auto [fd, path] = newSource("first");
+        const auto [fd2, path2] = newSource("second");
+        manager.upload(account, account->davUrl(), QStringLiteral("d/first"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        manager.upload(account, account->davUrl(), QStringLiteral("d/second"), fd2, 1, std::nullopt, QStringLiteral("next"), uploadRecorder(next, fd2));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(manager.queuedCount(), 1);
+
+        reject = false;
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(false);
+        }
+        Q_EMIT credentials->authenticationFailed();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, expected);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(true);
+        }
+        // the slot is free again
+        QTRY_COMPARE(next.calls, 1);
+        QVERIFY2(!next.error, qPrintable(next.error.message));
+        QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("d/second"))->contentSize, 6);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY(!fakeAm(account)->currentRemoteState().find(QStringLiteral("d/first")));
+    }
+
+    // a parked PUT that the refresh releases is resent whole
+    void testUploadRetriedAfterRefresh()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            puts.append(seePut(request, body));
+            if (puts.size() == 1) {
+                guard.block();
+                // as a server that read the body before refusing it
+                if (body) {
+                    body->readAll();
+                }
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        });
+        const QByteArray content(5000, 'r');
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        guard.unblock();
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(puts.size(), 2);
+        QCOMPARE(puts.last().body, content);
+        QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("f"))->contentSize, 5000);
+    }
+
+    void testUploadWatchdogWhileParked()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            guard.block();
+            return new FakeErrorReply(op, request, fakeAm(account), 401);
+        });
+        UploadOutcome outcome;
+        TransferManager manager;
+        manager.setTimeout(1s);
+        const auto [fd, path] = newSource("data");
+        QElapsedTimer timer;
+        timer.start();
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
+        QVERIFY(timer.elapsed() >= 1900);
+        // the refresh never ended: still waiting for credentials
+        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QVERIFY(outcome.fdClosedAtCompletion);
+    }
+
+    // queued for credentials before it was ever sent, then dropped by JobQueue::clear(): the job
+    // deletes itself without finishing; its device (the descriptor) is closed before the completion
+    void testUploadDroppedBeforeSent()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return nullptr;
+        });
+        guard.block();
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource("data");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(outcome.calls, 0);
+        guard.clear();
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(manager.runningCount(), 0);
+        QTest::qWait(50);
+        QCOMPARE(requests, 0);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    void testUploadCompletionDestroysManager()
+    {
+        FileInfo root;
+        root.mkdir(QStringLiteral("d"));
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!request.url().path().endsWith(QLatin1String("/d/first"))) {
+                return new FakeHangingReply(op, request, fakeAm(account));
+            }
+            return nullptr;
+        });
+        QPointer<TransferManager> manager = new TransferManager;
+        manager->setMaxConcurrent(2);
+        int calls = 0;
+        const auto [fd, path] = newSource("first");
+        manager->upload(account, account->davUrl(), QStringLiteral("d/first"), fd, 1, std::nullopt, QStringLiteral("first"),
+            [&](const Error &error, const QString &, const QString &, int) {
+                ++calls;
+                QVERIFY(!error);
+                delete manager.data();
+            });
+        std::array<UploadOutcome, 3> others;
+        for (int i = 0; i < 3; ++i) {
+            const int other = newSource("other").first;
+            manager->upload(account, account->davUrl(), QStringLiteral("d/o%1").arg(i), other, 1, std::nullopt, QStringLiteral("o%1").arg(i),
+                uploadRecorder(others[i], other));
+        }
+        QTRY_VERIFY(!manager);
+        QCOMPARE(calls, 1);
+        for (const auto &other : others) {
+            QCOMPARE(other.calls, 1);
+            QCOMPARE(other.error.code, ErrorCode::Cancelled);
+            QVERIFY(other.fdClosedAtCompletion);
+        }
+        QTest::qWait(50);
+        QCOMPARE(calls, 1);
+    }
+
+    void testUploadCompletionMayReenter()
+    {
+        FileInfo root;
+        root.insert(QStringLiteral("remote"), 16_B, 'g');
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        Outcome downloaded;
+        UploadOutcome second;
+        TransferManager manager;
+        const auto [fd1, path1] = newSource("first");
+        const auto [fd2, path2] = newDestination();
+        const auto [fd3, path3] = newSource("third");
+        manager.upload(account, account->davUrl(), QStringLiteral("up"), fd1, 1, std::nullopt, QStringLiteral("1"),
+            [&, fd2 = fd2, fd3 = fd3](const Error &error, const QString &, const QString &, int) {
+                QVERIFY(!error);
+                manager.download(account, account->davUrl(), QStringLiteral("remote"), fd2, {}, QStringLiteral("2"), recorder(downloaded, fd2));
+                manager.upload(account, account->davUrl(), QStringLiteral("up2"), fd3, 1, std::nullopt, QStringLiteral("3"), uploadRecorder(second, fd3));
+            });
+        QTRY_COMPARE(downloaded.calls, 1);
+        QTRY_COMPARE(second.calls, 1);
+        QVERIFY2(!downloaded.error, qPrintable(downloaded.error.message));
+        QVERIFY2(!second.error, qPrintable(second.error.message));
+        QCOMPARE(contents(path2), QByteArray(16, 'g'));
+        QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("up2"))->contentSize, 5);
+    }
+
+    void testUploadDestructionCompletesPending()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            return new FakeHangingReply(op, request, fakeAm(account));
+        });
+        UploadOutcome running;
+        UploadOutcome queued;
+        auto manager = std::make_unique<TransferManager>();
+        manager->setMaxConcurrent(1);
+        const auto [fd1, path1] = newSource("one");
+        const auto [fd2, path2] = newSource("two");
+        manager->upload(account, account->davUrl(), QStringLiteral("a"), fd1, 1, std::nullopt, QStringLiteral("1"), uploadRecorder(running, fd1));
+        manager->upload(account, account->davUrl(), QStringLiteral("b"), fd2, 1, std::nullopt, QStringLiteral("2"), uploadRecorder(queued, fd2));
+        QTest::qWait(20);
+        manager.reset();
+        QCOMPARE(running.calls, 1);
+        QCOMPARE(running.error.code, ErrorCode::Cancelled);
+        QVERIFY(running.fdClosedAtCompletion);
+        QCOMPARE(queued.calls, 1);
+        QCOMPARE(queued.error.code, ErrorCode::Cancelled);
+        QVERIFY(queued.fdClosedAtCompletion);
+
+        // and a manager being destroyed takes no new upload
+        UploadOutcome late;
+        QPointer<TransferManager> dying = new TransferManager;
+        dying->upload(account, account->davUrl(), QStringLiteral("x"), newSource("x").first, 1, std::nullopt, QStringLiteral("x"),
+            [&](const Error &, const QString &, const QString &, int) {
+                if (dying) {
+                    const auto [fd, path] = newSource("late");
+                    dying->upload(account, account->davUrl(), QStringLiteral("late"), fd, 1, std::nullopt, QStringLiteral("late"), uploadRecorder(late, fd));
+                }
+            });
+        delete dying.data();
+        QCOMPARE(late.calls, 1);
+        QCOMPARE(late.error.code, ErrorCode::Cancelled);
+        QVERIFY(late.fdClosedAtCompletion);
+        QTest::qWait(20);
+    }
+
+    void testLargeUploadToTheFakeServer()
+    {
+        FileInfo root;
+        root.mkdir(QStringLiteral("dir"));
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            if (isPut(op, request)) {
+                puts.append(seePut(request, body));
+            }
+            return nullptr;
+        });
+        const QByteArray content = pseudoRandom(5 * 1024 * 1024 + 123);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        manager.upload(account, account->davUrl(), QStringLiteral("dir/big"), fd, 1600000000, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 60000);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("dir/big"))->contentSize, content.size());
+        QCOMPARE(puts.size(), 1);
+        QVERIFY(puts.first().body == content);
+        QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
     }
 };
 
