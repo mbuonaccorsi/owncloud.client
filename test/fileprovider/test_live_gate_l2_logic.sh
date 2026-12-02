@@ -193,11 +193,12 @@ test_structure() {
     local pin unpin
     pin="$(sed -n 's/^PIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"; unpin="$(sed -n 's/^UNPIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"
     local plist="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/Info.plist"
-    local swift="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/CustomActions.swift"
+    # the extension's Swift takes the identifiers from the shared header (W5-A)
+    local keys="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/Shared/OCFileProviderKeys.h"
     local probe_src="$source_root/test/fileprovider/probe/fakeserverprobe.cpp"
     for id in "$pin" "$unpin"; do
         grep -qF "<string>$id</string>" "$plist" && pass || fail "the extension's Info.plist declares $id"
-        grep -qF "\"$id\"" "$swift" && pass || fail "CustomActions.swift names $id"
+        grep -qF "\"$id\"" "$keys" && pass || fail "OCFileProviderKeys.h names $id"
         grep -qF "\"$id\"" "$probe_src" && pass || fail "the probe's pin command uses $id"
     done
     local marker; marker="$(grep -o "grep -aq -- '[^']*' \"\$probe\" || die \"the probe at \$probe has no L2" "$gate" | sed "s/^grep -aq -- '\([^']*\)'.*/\1/")"

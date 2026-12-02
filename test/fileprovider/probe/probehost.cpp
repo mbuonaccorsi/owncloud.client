@@ -389,6 +389,11 @@ void ProbeHost::evictItem(const QString &id, std::function<void(const Error &err
     _inner->evictItem(id, std::move(completion));
 }
 
+void ProbeHost::waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion)
+{
+    _inner->waitForChangesBelow(id, std::move(completion));
+}
+
 void ProbeHost::requestDownload(const QString &id)
 {
     _inner->requestDownload(id);

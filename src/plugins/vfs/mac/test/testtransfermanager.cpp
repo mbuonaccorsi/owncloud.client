@@ -1441,7 +1441,9 @@ private:
             if (posts > 1 && !t.taint && _parkings == c.parkingsAtStart) {
                 fail(QStringLiteral("%1: %2 POSTs for one call without any cause").arg(c.transferId).arg(posts));
             }
-            if (success) {
+            // a server that takes nothing explains the next uploads' dropped rows (the no-progress guard) for as long as it does:
+            // a success meanwhile (a PUT, or a call that started before) doesn't end that
+            if (success && !(_window > 0 && _server->acceptLimit == 0)) {
                 t.taint = false;
             }
         }
