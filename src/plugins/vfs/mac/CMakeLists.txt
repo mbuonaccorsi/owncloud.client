@@ -13,7 +13,6 @@ if(APPLE)
         spacebackend.cpp
         remotechangescanner.cpp
         domaincontroller.cpp
-        offlinespaceservice.cpp
         fileproviderhost_loopback.cpp
         fileproviderhost_factory.cpp
         fileproviderhost_mac.mm

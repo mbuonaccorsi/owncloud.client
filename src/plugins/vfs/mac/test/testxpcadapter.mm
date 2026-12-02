@@ -8,6 +8,7 @@
  * extension's service. No NSFileProviderManager is involved.
  */
 
+#import "OCFileProviderInterfaces.h"
 #import "xpcbackendadapter_mac.h"
 
 #import <FileProvider/FileProvider.h>
@@ -258,8 +259,8 @@ Flag makeFlag()
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection
 {
     Q_UNUSED(listener);
-    connection.remoteObjectInterface = OCC::FileProvider::Xpc::backendInterface();
-    connection.exportedInterface = OCC::FileProvider::Xpc::extensionInterface();
+    connection.remoteObjectInterface = OCFPBackendInterface();
+    connection.exportedInterface = OCFPExtensionInterface();
     connection.exportedObject = self;
     [connection resume];
     self.accepted = connection;
@@ -332,6 +333,8 @@ struct HostFixture
     MacFileProviderHostSeam seam()
     {
         MacFileProviderHostSeam seam;
+        // the peer is this test binary: a branded build's requirement (OC_FP_TEAM_ID) would refuse it
+        seam.skipPeerRequirement = true;
         seam.bellName = bellName;
         seam.obtainConnection = [this](MacFileProviderHostSeam::ConnectionDone done) {
             ++*obtains;
@@ -720,9 +723,9 @@ private Q_SLOTS:
 
         // the app's side, set up like MacFileProviderHost does
         _appConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:_listener.endpoint];
-        _appConnection.exportedInterface = Xpc::backendInterface();
+        _appConnection.exportedInterface = OCFPBackendInterface();
         _appConnection.exportedObject = _adapter;
-        _appConnection.remoteObjectInterface = Xpc::extensionInterface();
+        _appConnection.remoteObjectInterface = OCFPExtensionInterface();
         [_appConnection resume];
 
         // the first message from the dialling side establishes the connection
@@ -1078,8 +1081,107 @@ private Q_SLOTS:
         QVERIFY(!Xpc::toNSError({}));
         NSError *error = Xpc::toNSError({ErrorCode::NoSuchItem, {}, {}});
         QVERIFY(!error.userInfo[OCFPErrorItemKey]);
+        QVERIFY(!error.userInfo[OCFPErrorMissingIdentifierKey]);
         // never an empty description
         QVERIFY(error.localizedDescription.length > 0);
+    }
+
+    void testMissingIdentifierCrossesTheWire()
+    {
+        _backend->error = {ErrorCode::NoSuchItem, QStringLiteral("No such item"), {}, QStringLiteral("the-new-parent")};
+
+        auto created = makeFlag();
+        __block NSError *createError = nil;
+        [proxy() createItemFromTemplate:Xpc::toDictionary(sampleItem())
+                                 fields:ItemField::Filename
+                               contents:nil
+                                options:0
+                             transferId:@"t1"
+                                  reply:^(NSDictionary *, NSUInteger, BOOL, NSError *error) {
+                                      createError = error;
+                                      *created = true;
+                                  }];
+        QTRY_VERIFY(created->load());
+        auto modified = makeFlag();
+        __block NSError *modifyError = nil;
+        [proxy() modifyItem:Xpc::toDictionary(sampleItem())
+                baseVersion:@{}
+              changedFields:ItemField::ParentItemIdentifier
+                   contents:nil
+                    options:0
+                 transferId:@"t2"
+                      reply:^(NSDictionary *, NSUInteger, BOOL, NSError *error) {
+                          modifyError = error;
+                          *modified = true;
+                      }];
+        QTRY_VERIFY(modified->load());
+        QVERIFY(createError);
+        QVERIFY(modifyError);
+
+        for (NSError *error in @[ createError, modifyError ]) {
+            QCOMPARE(QString::fromNSString(error.domain), QString::fromNSString(OCFPErrorDomain));
+            QCOMPARE(error.code, static_cast<NSInteger>(ErrorCode::NoSuchItem));
+            NSString *missing = error.userInfo[OCFPErrorMissingIdentifierKey];
+            QVERIFY([missing isKindOfClass:[NSString class]]);
+            QCOMPARE(QString::fromNSString(missing), QStringLiteral("the-new-parent"));
+        }
+
+        // without a missing id the key is absent: the extension picks the item
+        _backend->error = {ErrorCode::NoSuchItem, QStringLiteral("No such item"), {}};
+        auto fetched = makeFlag();
+        __block NSError *itemError = nil;
+        [proxy() itemForIdentifier:@"item-id"
+                             reply:^(NSDictionary *, NSError *error) {
+                                 itemError = error;
+                                 *fetched = true;
+                             }];
+        QTRY_VERIFY(fetched->load());
+        QCOMPARE(itemError.code, static_cast<NSInteger>(ErrorCode::NoSuchItem));
+        QVERIFY(!itemError.userInfo[OCFPErrorMissingIdentifierKey]);
+    }
+
+    void testCreateItemNotMatched()
+    {
+        // the backend's "not matched": an item without an id, no error
+        _backend->item = Item();
+        auto done = makeFlag();
+        __block NSDictionary *received = @{};
+        __block NSError *receivedError = [NSError errorWithDomain:@"unset" code:1 userInfo:nil];
+        __block NSUInteger remaining = 99;
+        __block BOOL fetch = YES;
+        [proxy() createItemFromTemplate:Xpc::toDictionary(sampleItem())
+                                 fields:ItemField::Filename | ItemField::ParentItemIdentifier
+                               contents:nil
+                                options:CreateOption::MayAlreadyExist
+                             transferId:@"t1"
+                                  reply:^(NSDictionary *replyItem, NSUInteger remainingFields, BOOL shouldFetchContent, NSError *error) {
+                                      received = replyItem;
+                                      receivedError = error;
+                                      remaining = remainingFields;
+                                      fetch = shouldFetchContent;
+                                      *done = true;
+                                  }];
+        QTRY_VERIFY(done->load());
+        QVERIFY(!received);
+        QVERIFY(!receivedError);
+        QCOMPARE(static_cast<int>(remaining), 0);
+        QVERIFY(!fetch);
+
+        // a modify always answers its item
+        auto modified = makeFlag();
+        __block NSDictionary *modifiedItem = nil;
+        [proxy() modifyItem:Xpc::toDictionary(sampleItem())
+                baseVersion:@{}
+              changedFields:ItemField::Filename
+                   contents:nil
+                    options:0
+                 transferId:@"t2"
+                      reply:^(NSDictionary *replyItem, NSUInteger, BOOL, NSError *) {
+                          modifiedItem = replyItem;
+                          *modified = true;
+                      }];
+        QTRY_VERIFY(modified->load());
+        QVERIFY(modifiedItem);
     }
 
     void testFileDescriptors()

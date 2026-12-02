@@ -119,13 +119,18 @@ enum class ErrorCode {
  *
  * item is the current item where the extension needs one to build its error
  * (FilenameCollision: the existing item; DeletionRejected: the current server item).
- * Crosses the wire as NSError(OCFPErrorDomain, code, {OCFPErrorItemKey, NSLocalizedDescriptionKey}).
+ * missingId names the item that does not exist, for NoSuchItem: the system deletes the item
+ * it names, so it is the unknown or deleted new parent of a create or move, else the item of
+ * the request. Empty: the extension picks (OCFileProviderKeys.h).
+ * Crosses the wire as NSError(OCFPErrorDomain, code, {NSLocalizedDescriptionKey, OCFPErrorItemKey,
+ * OCFPErrorMissingIdentifierKey}).
  */
 struct Error
 {
     ErrorCode code = ErrorCode::None;
     QString message;
     std::optional<Item> item;
+    QString missingId = {};
 
     /// true when this is an error
     explicit operator bool() const { return code != ErrorCode::None; }
