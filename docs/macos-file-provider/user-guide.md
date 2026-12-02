@@ -6,8 +6,9 @@ How it is built and tested is in [developer-guide.md](developer-guide.md).
 
 The feature is experimental. It exists only in builds made with `BUILD_FILE_PROVIDER=ON`; in
 other builds nothing on this page appears. This page describes the state after Wave 4 of the
-work. Items marked **(W4-J)**, **(W5-A)**, **(W5-B)** or **(W5-D)** change when that package
-lands.
+work (commit `b2eb49f54`). Where a later package changes something, the text says what happens
+today first, then adds a note in the form *(changes with W4-J: …)* or *(changes with W5-A: …)*
+naming the package and the change.
 
 ## Contents
 
@@ -28,8 +29,10 @@ lands.
   `<your display name> – <server host>`. Its Spaces are the folders inside it. The files live in
   `~/Library/CloudStorage/`, in a folder macOS names after the app and the account.
 - Folders and files appear without being downloaded. A file is downloaded when an application
-  opens it, and macOS may remove downloads again when the disk runs low. Finder's own
-  "Download Now" and "Remove Download" work as for other cloud providers.
+  opens it, and macOS may remove downloads again when the disk runs low. Finder offers its own
+  "Download Now" and "Remove Download". Removing a download and fetching the file again was
+  verified through the test probe's eviction command; Finder's menu itself has not been checked
+  by hand yet.
 - Files you create, change, rename, move or delete in that location are sent to the server.
   The client confirms each change only after the server accepted it; until then Finder shows
   the item as waiting to upload.
@@ -48,12 +51,14 @@ lands.
    preselected (unless the branding forces it). With it selected, no download location is
    needed; the field is disabled.
 2. Every Space of the account is added and appears in Finder.
-3. **macOS starts the provider switched off.** If the files don't appear, or the client shows
-   "Switched off in System Settings", switch it on once in **System Settings → General →
-   Login Items & Extensions → File Providers**. The account's folder list then shows the notice
-   "Finder access for this account is switched off in System Settings: its files can't be
-   opened or synchronized until you switch it on." with an **Open System Settings** button
-   that opens that pane. The setting is kept.
+3. **On recent macOS versions the provider starts switched off** (observed on macOS 27; the
+   client supports macOS 14.4 and newer, where this and the menu path below may differ). If the
+   files don't appear, or the client shows "Switched off in System Settings", switch it on once
+   in **System Settings → General → Login Items & Extensions → File Providers** (the path on
+   macOS 27). The account's folder list then shows the notice "Finder access for this account is
+   switched off in System Settings: its files can't be opened or synchronized until you switch
+   it on." with an **Open System Settings** button, which opens System Settings. The setting
+   is kept.
 4. Run the app from the Applications folder. macOS refuses virtual files for an app run from a
    quarantined location; the client then reports that the app should be moved to the
    Applications folder.
@@ -75,11 +80,11 @@ too: choosing the Space is the only step, there is no local folder or "choose wh
 | Rename or move within a Space | The item is moved on the server. |
 | Move between two Spaces | Refused: copy the item instead. |
 | Delete a file | It is deleted on the server (into the server's trash where the server has one). Refused if the file changed on the server meanwhile: the server's version comes back. |
-| Delete a folder | Deleted on the server when everything in it is known to the client and unchanged. Otherwise refused and its contents come back. A folder that was never opened can't be deleted until it has been opened once **(W5-A)**. |
+| Delete a folder | Deleted on the server when everything in it is known to the client and unchanged. Otherwise refused and its contents come back. A folder that was never opened can't be deleted until it has been opened once *(changes with W5-A: the client lists such a folder itself during the delete)*. |
 | Change only the modification date, Finder tags or extended attributes | Kept on this Mac only. A new modification date reaches the server with the next content upload. |
 | Rename, move or delete a Space's own folder, or create something next to the Space folders | Not possible. |
 | Change a read-only item (a share without write permission) | Finder doesn't allow it. |
-| "Always Keep Downloaded" in Finder's menu | Shown, but the client answers that it is not supported yet **(W5-A)**. |
+| "Always Keep Downloaded" in Finder's menu | Shown, but the client answers that it is not supported yet *(changes with W5-A: pins the item and downloads it)*. |
 
 ## Conflicts and name collisions
 
@@ -90,13 +95,20 @@ Nothing is overwritten silently. Conflict copies use the client's usual pattern,
   as a conflict copy, and the original on your Mac is replaced with the server's version. On
   recent macOS versions the system may instead keep your version as a copy itself. If both
   versions have the same content, nothing is copied.
-- **You create a file whose name already exists on the server**, with different content: your
-  file is uploaded under the conflict name and renamed to it on your Mac; the server's file is
-  not touched and appears next to it **(W4-J)**. With the same content, the existing file is
-  simply taken over. A folder created with the name of an existing server folder is merged
-  with it.
-- **You rename or move an item onto a name that already exists** in the target folder: the
-  item gets the conflict name there **(W4-J)**.
+- **You create a file whose name already exists on the server**, with the same content: the
+  existing file is simply taken over. A folder created with the name of an existing server
+  folder is merged with it.
+- **You create a file whose name already exists on the server, with different content.**
+  **Today the client reports a name collision, and macOS resolves it by renaming the file that
+  is already on the server** (for example to `name 2.txt`), which may be another user's file.
+  Avoid creating files under names that already exist on the server until this is fixed.
+  *(changes with W4-J: your file is uploaded under the conflict name and renamed to it on your
+  Mac, and the server's file keeps its name; that the server's file stays untouched is not yet
+  verified live.)*
+- **You rename or move an item onto a name that already exists** in the target folder: today
+  the client reports a name collision and macOS decides how to resolve it; what it does in
+  that case has not been observed. *(changes with W4-J: the moved item gets the conflict name
+  there.)*
 - **You edit a file that was deleted on the server**: it is uploaded again as a new file, if its
   folder still exists.
 - **You delete a file that was changed on the server**: the deletion is refused and the server's
@@ -168,12 +180,18 @@ works for the whole account: an account uses virtual files for all its Spaces or
 
 ### "Stop using virtual files"
 
+**Before you switch, make sure nothing is waiting to upload:** Finder must show no pending
+uploads in the account's location. Changes that were not uploaded yet may be lost (see below).
+
 1. Confirm the dialog. Each Space that was shown in Finder gets a synchronized folder again,
    under the account's sync folder (created if the account never had one), and all its files
    are downloaded. Spaces that weren't shown stay unsynchronized.
-2. The account's location disappears from Finder. **Changes that weren't uploaded yet are
-   preserved by macOS** in a separate folder. The client writes that folder's path to its log;
-   it does not show it yet **(W5-D)**.
+2. The account's location disappears from Finder. The Spaces are removed one after the other.
+   Only when the last one goes does the client ask macOS to keep changes that were not uploaded
+   yet in a separate folder, and whether macOS does so has not been verified. Changes waiting in
+   the other Spaces are not protected that way and may be lost; this is being investigated.
+   If macOS keeps something, the client writes the folder's path to its log *(changes with W5-D:
+   the client shows that location in a message)*.
 3. It is refused if this version of the client can't load the macOS File Provider, or if some
    of the account's Spaces could not be loaded (restart the client, then try again).
 4. Spaces that could not be added are named in the final message; add them with
@@ -181,18 +199,29 @@ works for the whole account: an account uses virtual files for all its Spaces or
 
 ## Removing a Space or an account
 
-- **Removing a Space's folder sync** removes its folder from Finder.
-- **Removing the last Space or the account** removes the account's location. macOS keeps changes
-  that were not uploaded yet in a separate folder, whose path is written to the client's log
-  **(W5-D shows it)**.
+**Before removing a Space's folder sync or an account, make sure nothing is waiting to
+upload:** Finder must show no pending uploads in that Space.
+
+- **Removing a Space's folder sync** removes its folder from Finder. Changes in it that were not
+  uploaded yet are not kept anywhere and may be lost; this is being investigated.
+- **Removing the last Space or the account** removes the account's location. The client asks
+  macOS to keep changes that were not uploaded yet in a separate folder (not yet verified to
+  work) and writes that folder's path to its log *(changes with W5-D: the client shows it in a
+  message)*.
 
 ## Current limits
 
 - Works only while the client runs (see [above](#while-the-app-is-not-running)).
-- "Always Keep Downloaded" and "Free up space" from the client are not available yet
-  **(W5-A, W5-D)**. Finder's "Download Now" and "Remove Download" work.
+- "Always Keep Downloaded" and "Free up space" are not available yet *(changes with W5-A and
+  W5-D: Finder's action and the folder row's actions work)*. Finder's own "Download Now" and
+  "Remove Download" are available.
 - An interrupted upload starts over; large uploads are not resumed after a network drop or a
-  restart **(W5-B)**. Interrupted downloads always start over.
+  restart *(changes with W5-B: large uploads resume where the server supports it)*. Interrupted
+  downloads always start over.
+- A name collision on create or rename can make macOS rename the file already on the server
+  *(changes with W4-J)*, see [Conflicts](#conflicts-and-name-collisions).
+- Removing a Space or switching back to synchronized folders may lose changes that were not
+  uploaded yet, see [above](#removing-a-space-or-an-account).
 - Packages and symbolic links are not uploaded.
 - An account can't mix virtual Spaces and synchronized folders.
 - The client shows no transfer progress for virtual files; Finder does.

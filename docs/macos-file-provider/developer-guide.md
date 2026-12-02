@@ -9,8 +9,9 @@ What users see is in [user-guide.md](user-guide.md). The design and its rulings 
 where they disagree, the execution plan wins.
 
 The feature is experimental and off by default (`BUILD_FILE_PROVIDER=OFF`). This guide
-describes the state of the branch after Wave 4. Items that Wave 5 changes are marked
-**(W5-A)**, **(W5-B)**, **(W5-C)** or **(W5-D)** after the package that changes them.
+describes the state of the branch after Wave 4 (commit `b2eb49f54`). Where a later package
+changes something, the text says what is true today first, then adds a note in the form
+*(changes with W5-A: …)* naming the package (W4-J, W5-A, W5-B, W5-C or W5-D) and the change.
 
 ## Contents
 
@@ -61,12 +62,12 @@ Finder-visible path is `Vfs::filesystemRoot()`, surfaced as `Folder::userVisible
 
 | Class | Files | Role |
 |---|---|---|
-| `VfsMac` | `vfs_mac.{h,cpp}` | The `Vfs` for one `Folder` (one Space). `startImpl()` attaches the Space to the account's `DomainController`; `stop()` detaches; `unregisterFolder()` removes it. Forwards `setHostState()` and reports `backendStateChanged()`. `setPinState`, `pinState` and `availability` are stubs **(W5-A)**. |
+| `VfsMac` | `vfs_mac.{h,cpp}` | The `Vfs` for one `Folder` (one Space). `startImpl()` attaches the Space to the account's `DomainController`; `stop()` detaches; `unregisterFolder()` removes it. Forwards `setHostState()` and reports `backendStateChanged()`. `setPinState`, `pinState` and `availability` are stubs *(changes with W5-A: resolved through the store)*. |
 | `DomainController` | `domaincontroller.{h,cpp}` | One per account (registry keyed by account UUID). Owns the `ItemStore`, the `FileProviderHost` and one `SpaceService` per attached Space. Adds the domain on the first attach and removes it (with `PreserveDirtyUserData`) when the last Space is removed. Implements `BackendService`: answers the synthetic root, the working set, sync anchors and change batches itself, and routes item calls to the owning Space by `ItemStore::spaceIdFor`. Handles the hello and version check, sign-out, pause, quit and the provider being switched off in System Settings. |
-| `SpaceBackend` | `spacebackend.{h,cpp}` | The `SpaceService` of one Space: listings, `fetchContents`, create, modify, delete, the conflict handling of plan §4.7, and the scan trigger. Its header documents every write rule. `performAction` (pinning) replies `Unsupported` **(W5-A)**. |
-| `ItemStore` | `itemstore.{h,cpp}` | One SQLite file per account, `<config dir>/fileprovider/<account uuid>/items.db`. Id-keyed rows with a change sequence and tombstones; sync anchors are `store_uuid` plus sequence. Main thread only. Schema v2 with an `uploads` table **(W5-B)**. |
-| `RemoteChangeScanner` | `remotechangescanner.{h,cpp}` | The etag-pruned PROPFIND walk. Walks only directories the system has listed and whose etag changed; commits upserts then tombstones in one transaction; signals the working set. A forced full pass every 6 hours **(W5-A)**. |
-| `TransferManager` | `transfermanager.{h,cpp}` | GET and PUT on descriptors handed over by the extension; at most 4 transfers at once, watchdog, cancel. Uploads send `X-OC-Mtime`, `OC-Checksum`, and `If-Match` or `If-None-Match: *` as the write requires. Resumable TUS uploads **(W5-B)**. |
+| `SpaceBackend` | `spacebackend.{h,cpp}` | The `SpaceService` of one Space: listings, `fetchContents`, create, modify, delete, the conflict handling of plan §4.7, and the scan trigger. Its header documents every write rule. `performAction` (pinning) replies `Unsupported` *(changes with W5-A: pin and unpin)*. |
+| `ItemStore` | `itemstore.{h,cpp}` | One SQLite file per account, `<config dir>/fileprovider/<account uuid>/items.db`. Id-keyed rows with a change sequence and tombstones; sync anchors are `store_uuid` plus sequence. Main thread only. Schema version 1 *(changes with W5-B: schema v2 adds an `uploads` table for resumable uploads)*. |
+| `RemoteChangeScanner` | `remotechangescanner.{h,cpp}` | The etag-pruned PROPFIND walk. Walks only directories the system has listed and whose etag changed; commits upserts then tombstones in one transaction; signals the working set. No periodic full pass yet *(changes with W5-A: a forced full pass every 6 hours)*. |
+| `TransferManager` | `transfermanager.{h,cpp}` | GET and PUT on descriptors handed over by the extension; at most 4 transfers at once, watchdog, cancel. Uploads are plain PUTs with `X-OC-Mtime`, `OC-Checksum`, and `If-Match` or `If-None-Match: *` as the write requires *(changes with W5-B: TUS uploads that resume, for large files on servers that offer TUS)*. |
 | `RemoteListingJob` | `remotelisting.{h,cpp}` | A `PropfindJob` parsed into `RemoteItem`s, including the directory's own entry (its `oc:id` and etag). |
 | `ConflictPolicy` | `conflictpolicy.{h,cpp}` | Conflict file names (`Utility::makeConflictFileName`), excluded names, and the pure decision functions of plan §4.7. |
 | item conversion | `itemconversion.{h,cpp}` | The single conversion from a stored row to the wire `Item`: versions, capabilities from `oc:permissions`, content policy. |
@@ -178,7 +179,7 @@ been tested; the live gates were run with an Apple Development identity.
 The plugin's source and test lists are filtered by `EXISTS`: a new file must also be added to
 the list in `src/plugins/vfs/mac/CMakeLists.txt` or `src/plugins/vfs/mac/test/CMakeLists.txt`.
 If a newly added file isn't picked up, delete the build directory and configure again.
-**(W5-C)** replaces these with explicit lists.
+*(changes with W5-C: explicit lists.)*
 
 **Never run the File Provider from a build with the stock identity** (`com.owncloud.desktopclient`).
 It would share domains, settings and keychain entries with an installed ownCloud client. The
@@ -252,15 +253,19 @@ by hand.
 
 ### Switch the provider on
 
-macOS starts third-party File Providers switched off. Until the user switches it on, adding
+On recent macOS versions (observed on macOS 27) third-party File Providers start switched off;
+the client supports macOS 14.4 and newer, where this and the settings path may differ. Until
+the user switches it on, adding
 the domain and the XPC connection succeed, but every system access fails ("Sync is not
 enabled", FP -2011) and `ls` or `cat` in the domain time out.
 
-Switch it on once in **System Settings → General → Login Items & Extensions → File Providers**.
+Switch it on once in **System Settings → General → Login Items & Extensions → File Providers**
+(the path on macOS 27).
 The entry appears only while a domain of the app exists, and the setting persists. The app
 notices the change (`NSFileProviderDomain.userEnabled`, `domainUserEnabled` in the host), shows
 "Switched off in System Settings" on the account's folders and offers an "Open System Settings"
-button, which opens that pane.
+button (`[FIFinderSyncController showExtensionManagementInterface]`), which opens System
+Settings; whether it lands on the File Providers pane has not been verified.
 
 The first access to `~/Library/CloudStorage` from a Terminal may show a privacy (TCC) dialog.
 
@@ -346,7 +351,7 @@ anything but the ad hoc identity. Its exit status is the number of failed checks
 | `OWNCLOUD_FPSWITCH_SEEDS=<n>` | `FileProviderModeSwitchTest` | Runs n more scenarios than the fixed ones. |
 | `OWNCLOUD_FPSWITCH_VERBOSE`, `OWNCLOUD_FPSWITCH_LIVE` | `FileProviderModeSwitchTest` | Print each scenario's journal at the end, or as it happens. |
 | `OWNCLOUD_FPSWITCH_LENIENT_REPORT` | `FileProviderModeSwitchTest` | Tolerates the old reporting of the final sync's conflict, for comparison. |
-| `FP_STRESS_SEED=<n>` | XCTest `MaterializedItemsStressTests` | Repeats a stress run with that seed. |
+| `FP_STRESS_SEED=<n>` | XCTest `MaterializedItemsStressTests` | Repeats a stress run with that seed. `xcodebuild test` passes only variables prefixed with `TEST_RUNNER_` to the tests, with the prefix removed: set `TEST_RUNNER_FP_STRESS_SEED=<n>`. |
 
 A failing model run prints its seed; rerun it alone with the seed variables above.
 
@@ -361,7 +366,7 @@ scripts never run `pluginkit` or `lsregister` themselves. **The probe is never p
 | Gate | Script | What it checks |
 |---|---|---|
 | L0 | [test/fileprovider/live_gate_l0.sh](../../test/fileprovider/live_gate_l0.sh) | `owncloud-fpprobe --static`: domain add, dial, hello both ways, `ls`, `cat`, reconnect, the bell after the extension is killed, domain removal. 9 steps. |
-| L1 | [test/fileprovider/live_gate_l1.sh](../../test/fileprovider/live_gate_l1.sh) | `--fake-server`: the real `DomainController` and `SpaceBackend` against a fake server with two Spaces, read-only: a 5,000-entry folder, remote changes, clashing names, refused writes, eviction, offline and online, quit and relaunch, self-registration. 14 steps. |
+| L1 | [test/fileprovider/live_gate_l1.sh](../../test/fileprovider/live_gate_l1.sh) | `--fake-server`: the real `DomainController` and `SpaceBackend` against a fake server with two Spaces: a 5,000-entry folder, remote changes, clashing names, refused writes, eviction, offline and online, quit and relaunch, self-registration. 14 steps. Written for the read-only domain of Wave 3: since W4-A made the domain writable, step 8 (writes must be refused) is expected to fail; L2 covers the writes *(changes with W5-C: the gate is updated)*. |
 | L2 | [test/fileprovider/live_gate_l2.sh](../../test/fileprovider/live_gate_l2.sh) | `--fake-server`, writable: create, edit, rename, move, delete, conflicts, safe-save, collisions, excluded names, quota, rejected deletes, xattrs and tags, eviction, pin actions, sign-out, pause, provider switched off, timing, quit. 17 steps; some ask for a manual observation. |
 
 Prerequisites: a build with `BUILD_FILE_PROVIDER=ON` and `BUILD_TESTING=ON`, signed by
@@ -417,8 +422,10 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 
 1. **Remove the domain through the app.** Removing the account, "Stop using virtual files", or
    removing every Space folder of the account removes the domain when the last Space goes
-   (with `preserveDirtyUserData`), deletes `items.db` and the stub directories. The location
-   where macOS preserved unsynced edits is written to the client's log at warning level.
+   (with `preserveDirtyUserData`), deletes `items.db` and the stub directories. If macOS
+   reports a location where it preserved unsynced edits, it is written to the client's log at
+   warning level. Removing a Space that is not the last one does not ask macOS to preserve
+   anything (see [Known limits](#known-limits)).
 2. **Probe domains:** `owncloud-fpprobe --remove` and `owncloud-fpprobe --fake-server --remove`;
    delete `$TMPDIR/owncloud-fpprobe-fake` to start the fake server from its seed.
 3. **The item store:** `<config dir>/fileprovider/<account uuid>/` holds `items.db` and the stubs.
@@ -442,7 +449,7 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 | Setup error "The File Provider extension of … was not found. Reinstall …" | The system can't find the provider (`NSFileProviderErrorProviderNotFound`): reinstall with `install_dev.sh --register`. |
 | `sign_dev.sh` reports a team mismatch | Set `OC_DEVELOPMENT_TEAM` (or the prefix) to the certificate's organisational unit, reconfigure and build again. |
 | `codesign --verify` fails after a build | Build `mac_sign_dev` again. |
-| A new source or test file is not compiled | Add it to the planned list in the plugin's CMake file and reconfigure **(W5-C)**. |
+| A new source or test file is not compiled | Add it to the planned list in the plugin's CMake file and reconfigure *(changes with W5-C: explicit lists)*. |
 
 ## Known limits
 
@@ -450,14 +457,31 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
   readable and listed folders browsable; everything else fails until the app is back.
 - All backend work runs on the GUI thread. Listing a 5,000-entry folder stalled the main thread
   for at most 279 ms in the live gates.
+- **Name collisions rename the server's file (until W4-J).** At `b2eb49f54` a `createItem`
+  whose name exists on the server with other content replies `FilenameCollision` carrying the
+  server's item, and Live Gate L2 step 6 showed `fileproviderd` then renaming the server's
+  existing file (possibly another user's) through `modifyItem`. A rename or move onto an
+  existing name (`MOVE` answering 412) also replies `FilenameCollision`, carrying the item now at
+  that name when its listing succeeds; what the system does then was not observed. *(changes with W4-J: ruling 6a,
+  the backend uploads or moves the new item under a conflict name and never replies
+  `FilenameCollision`; that the system then leaves the server's file alone is to be confirmed by
+  the L2 re-run.)*
+- **Unsynced edits on Space removal.** `removeSpace` of a Space that is not the account's last
+  drops its rows and signals the deletions to the system; only the last Space's removal calls
+  `removeDomain(PreserveDirtyUserData)`. Pending uploads in the other Spaces are therefore
+  probably lost, also during "Stop using virtual files", which removes the Spaces one by one.
+  Whether `PreserveDirtyUserData` actually preserves anything has not been verified live. Under
+  investigation in W5-A.
 - Pinning ("Always Keep Downloaded") replies `Unsupported`; `VfsMac` pin state and availability
-  are stubs **(W5-A)**.
+  are stubs *(changes with W5-A)*.
 - A recursive delete of a folder nobody has opened is rejected until it has been listed
-  **(W5-A)**.
-- Uploads are plain PUTs and start over after an interruption **(W5-B)**. Downloads are not
-  resumed: the extension hands a fresh temp file to every fetch.
+  *(changes with W5-A: listed inside the delete, with the same limits)*.
+- No periodic full re-list of listed directories; a change whose etag did not propagate is
+  missed until something else changes *(changes with W5-A: a forced pass every 6 hours)*.
+- Uploads are plain PUTs and start over after an interruption *(changes with W5-B)*. Downloads
+  are not resumed: the extension hands a fresh temp file to every fetch.
 - The location where macOS preserved unsynced data after a domain removal is only logged
-  **(W5-D shows it)**.
+  *(changes with W5-D: shown in a message)*.
 - Names that clash by case or Unicode normalisation: the second one is withheld and logged, not
   shown in the client's GUI.
 - Packages, symbolic links and other non-regular files are not uploaded.
@@ -465,4 +489,4 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 - Orphaned domains are not cleaned up automatically.
 - Release signing, notarisation, the Craft pipeline and Sparkle updates with the extension are
   not done.
-- macOS CI does not build with `BUILD_FILE_PROVIDER=ON` yet **(W5-C)**.
+- macOS CI does not build with `BUILD_FILE_PROVIDER=ON` yet *(changes with W5-C)*.

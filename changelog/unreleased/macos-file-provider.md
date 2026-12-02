@@ -8,8 +8,8 @@ account's Spaces. When the same file was changed on both sides, the local
 version is kept as a conflict copy. .DS_Store files, Office and LibreOffice
 lock files, ignored names, packages and symbolic links stay local. The option
 is offered, not preselected, when adding an account. It works while the client
-is running, and macOS starts the provider switched off: it has to be switched
-on once in System Settings. The feature is experimental and built only with
+is running. Recent macOS versions start the provider switched off, so it has
+to be switched on once in System Settings. The feature is experimental and built only with
 BUILD_FILE_PROVIDER=ON.
 
 https://github.com/owncloud/client/issues/12196
