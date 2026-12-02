@@ -216,7 +216,16 @@ void TusUploadJob::slotRequestFinished()
         return;
     }
 
-    _offset = job->reply()->rawHeader(uploadOffset()).toLongLong();
+    const qint64 offset = job->reply()->rawHeader(uploadOffset()).toLongLong();
+    if (offset < 0 || offset > _size) {
+        qCWarning(lcTusUploadJob) << _relPath << "The server reported the offset" << offset << "of" << _size;
+        _lastRequest.clear();
+        _error = QNetworkReply::ProtocolFailure;
+        _errorString = tr("The server reported an upload offset of %1 bytes for a file of %2 bytes").arg(offset).arg(_size);
+        Q_EMIT finished();
+        return;
+    }
+    _offset = offset;
     // first response after a POST request
     if (_uploadUrl.isEmpty()) {
         _uploadUrl = job->reply()->header(QNetworkRequest::LocationHeader).toUrl();

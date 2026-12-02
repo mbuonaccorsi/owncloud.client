@@ -360,6 +360,11 @@ QString networkReplyErrorString(const QNetworkReply &reply)
 void AbstractNetworkJob::retry()
 {
     OC_ENFORCE(!_verb.isEmpty());
+    if (_aborted) {
+        // aborted while it waited in the JobQueue, and not deleted yet
+        qCInfo(lcNetworkJob) << "Not restarting aborted" << this;
+        return;
+    }
     _retryCount++;
     qCInfo(lcNetworkJob) << "Restarting" << this << "for the" << _retryCount << "time";
     if (_requestBody) {
@@ -385,6 +390,8 @@ void AbstractNetworkJob::abort()
         _aborted = true;
         _reply->abort();
     } else {
+        // not sent yet: the JobQueue must not send it when it unblocks
+        _aborted = true;
         deleteLater();
     }
 }

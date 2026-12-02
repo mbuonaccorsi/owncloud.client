@@ -151,7 +151,7 @@ void PropagateUploadFileTUS::slotUploadFinished()
     AbstractNetworkJob *job = _tusJob->lastRequest();
     if (_tusJob->error() != QNetworkReply::NoError) {
         if (!job) {
-            // prepareDevice failed
+            // nothing to classify: prepareDevice failed, the request was dropped, or its offset was invalid
             abortWithError(SyncFileItem::SoftError, _tusJob->errorString());
             return;
         }

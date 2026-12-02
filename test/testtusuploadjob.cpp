@@ -414,15 +414,9 @@ class TestTusUploadJob : public QObject
         return true;
     }
 
-    static qint64 bodyOf(const QString &line)
-    {
-        return line.mid(line.lastIndexOf(QLatin1String("body=")) + 5).toLongLong();
-    }
+    static qint64 bodyOf(const QString &line) { return line.mid(line.lastIndexOf(QLatin1String("body=")) + 5).toLongLong(); }
 
-    static QString verbOfLine(const QString &line)
-    {
-        return line.left(line.indexOf(QLatin1Char(' ')));
-    }
+    static QString verbOfLine(const QString &line) { return line.left(line.indexOf(QLatin1Char(' '))); }
 
     /// The log lines of the TUS requests (everything but the discovery PROPFINDs).
     static QStringList tusLines(const QStringList &log)
@@ -471,8 +465,8 @@ class TestTusUploadJob : public QObject
         return true;
     }
 
-    static QNetworkReply *failWith(QNetworkReply::NetworkError error, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent,
-        int httpStatus = 0)
+    static QNetworkReply *failWith(
+        QNetworkReply::NetworkError error, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent, int httpStatus = 0)
     {
         auto *reply = new FakeErrorReply(op, request, parent, httpStatus);
         reply->setError(error, QStringLiteral("injected"));
@@ -503,8 +497,8 @@ class TestTusUploadJob : public QObject
             }
             return nullptr;
         };
-        server.lostReply = [rng, enabled](const QByteArray &, QNetworkAccessManager::Operation op, const QNetworkRequest &request,
-                               QObject *parent) -> QNetworkReply * {
+        server.lostReply = [rng, enabled](
+                               const QByteArray &, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
             if (!*enabled) {
                 return nullptr;
             }
@@ -788,6 +782,66 @@ private Q_SLOTS:
         // the upload stays resumable
         QCOMPARE(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._url.toString(),
             fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+    }
+
+    void testPropagatorQueueClearedMidUpload()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        const QByteArray content = randomBytes(10);
+        writeLocal(*fakeFolder, QStringLiteral("A/tus"), content);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        // the queue blocks when the creation is on its way, and is cleared as a sign-out would: the queued chunk is dropped
+        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation, const QNetworkRequest &, QObject *) -> QNetworkReply * {
+            if (verb == "POST") {
+                guard.block();
+                QTimer::singleShot(50, fakeFolder->syncEngine(), [&guard] { guard.clear(); });
+            }
+            return nullptr;
+        };
+        ItemCompletedSpy completeSpy(*fakeFolder);
+        bool ok = true;
+        QVERIFY(syncWithin(*fakeFolder, &ok, 5s));
+        QVERIFY(!ok);
+        const auto item = completeSpy.findItem(QStringLiteral("A/tus"));
+        QVERIFY(item);
+        QCOMPARE(item->_status, SyncFileItem::SoftError);
+        QCOMPARE(item->_errorString, QStringLiteral("The request was cancelled"));
+        QCOMPARE(tusLines(server->takeLog()).size(), 1);
+        // the upload can be continued
+        QVERIFY(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
+        server->requestHook = nullptr;
+        fakeFolder->syncJournal()->wipeErrorBlacklist();
+        QVERIFY(syncWithin(*fakeFolder, &ok));
+        QVERIFY(ok);
+        QCOMPARE(serverData(*server, QStringLiteral("/A/tus")), content);
+        QCOMPARE(server->uploads().size(), 1);
+    }
+
+    void testPropagatorAbortWhileQueued()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        const QByteArray content = randomBytes(10);
+        writeLocal(*fakeFolder, QStringLiteral("A/tus"), content);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation, const QNetworkRequest &, QObject *) -> QNetworkReply * {
+            if (verb == "POST") {
+                guard.block();
+                QTimer::singleShot(50, fakeFolder->syncEngine(), [&] { fakeFolder->syncEngine()->abort(QStringLiteral("test")); });
+                QTimer::singleShot(150, fakeFolder->syncEngine(), [&guard] { guard.unblock(); });
+            }
+            return nullptr;
+        };
+        bool ok = true;
+        QVERIFY(syncWithin(*fakeFolder, &ok, 5s));
+        QVERIFY(!ok);
+        // the queue unblocks after the abort: the dropped chunk is never sent
+        QTest::qWait(300);
+        QCOMPARE(tusLines(server->takeLog()).size(), 1);
+        QVERIFY(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
     }
 
     void testCreateAndChunkedUpload()
@@ -1231,6 +1285,31 @@ private Q_SLOTS:
         QVERIFY(server->log.isEmpty());
     }
 
+    void testAbortedQueuedRequestIsNeverSent()
+    {
+        // what PropagateUploadCommon::abortNetworkJobs does to a request that waits in a blocked queue,
+        // with the queue unblocking before the aborted request is deleted
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        guard.block();
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        QPointer<AbstractNetworkJob> request;
+        connect(job, &TusUploadJob::requestStarted, this, [&request](AbstractNetworkJob *started) { request = started; });
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(request);
+        QVERIFY(!request->hasReply());
+        request->abort();
+        QVERIFY(request->aborted());
+        guard.unblock();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(job->error(), QNetworkReply::OperationCanceledError);
+        QTest::qWait(20);
+        QVERIFY(server->log.isEmpty());
+    }
+
     void testQueueDropsTheRequest()
     {
         std::unique_ptr<FakeTusServer> server;
@@ -1635,7 +1714,8 @@ private Q_SLOTS:
         writeLocal(*fakeFolder, QStringLiteral("A/tus"), content);
         QPointer<QNetworkReply> hanging;
         auto *engine = fakeFolder->syncEngine();
-        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request,
+                                  QObject *parent) -> QNetworkReply * {
             if (verb == "POST" && !hanging) {
                 hanging = new FakeHangingReply(op, request, parent);
                 QTimer::singleShot(20, engine, [engine] { engine->abort(QStringLiteral("test")); });
@@ -1924,7 +2004,8 @@ private Q_SLOTS:
         // the HEAD of the resume never answers, and the engine is told to stop: the request is cancelled and the sync ends
         auto *engine = fakeFolder->syncEngine();
         QPointer<QNetworkReply> hanging;
-        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+        server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request,
+                                  QObject *parent) -> QNetworkReply * {
             if (verb == "HEAD" && !hanging) {
                 hanging = new FakeHangingReply(op, request, parent);
                 QTimer::singleShot(20, engine, [engine] { engine->abort(QStringLiteral("test")); });
@@ -2140,12 +2221,10 @@ private Q_SLOTS:
     }
 
     /*
-     * DEFECT, pinned as it is (the propagator before the extraction behaved the same way, with the size as an
-     * unsigned number): the job has no guard against a server offset beyond the size, and none against a server
-     * that makes no progress. It asks for chunk after chunk, for ever; here the test stops it after four
-     * confirmations. When the job learns to stop, these two tests are to say how.
+     * A server offset beyond the size ends the job. (Before, the job, like the propagator before the
+     * extraction, sent PATCHes of a negative length for ever.)
      */
-    void testJobServerOffsetBeyondTheSizeIsNotStopped()
+    void testJobServerOffsetBeyondTheSizeEndsTheJob()
     {
         std::unique_ptr<FakeTusServer> server;
         auto fakeFolder = tusFolder(4, server, false);
@@ -2164,21 +2243,27 @@ private Q_SLOTS:
         second->setResumeUrl(first->uploadUrl());
         QSignalSpy finished(second, &TusUploadJob::finished);
         QSignalSpy confirmed(second, &TusUploadJob::offsetConfirmed);
-        connect(second, &TusUploadJob::offsetConfirmed, this, [&] {
-            if (confirmed.size() >= 4) {
-                second->abort();
-            }
-        });
         second->start();
-        QTRY_VERIFY_WITH_TIMEOUT(confirmed.size() >= 4, 5000);
-        QCOMPARE(finished.size(), 0);
-        // HEAD, then PATCHes of a negative length at an offset that never moves
-        QCOMPARE(chunks(*devices), (QStringList{QStringLiteral("4+-1"), QStringLiteral("4+-1"), QStringLiteral("4+-1")}));
+        QVERIFY(finished.wait());
+        QTest::qWait(50);
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(second->error(), QNetworkReply::ProtocolFailure);
+        QVERIFY(second->errorString().contains(QLatin1String("4")));
+        QVERIFY(!second->lastRequest());
+        QVERIFY(confirmed.isEmpty());
+        QCOMPARE(second->offset(), qint64(0));
+        // the HEAD only: nothing opened, nothing sent after it
+        QVERIFY(devices->requested.isEmpty());
         const QStringList log = server->takeLog();
+        QCOMPARE(log.size(), 1);
         QCOMPARE(verbOfLine(log.first()), QStringLiteral("HEAD"));
-        QCOMPARE(headerOf(log.last(), QStringLiteral("content-length")), QStringLiteral("-1"));
     }
 
+    /*
+     * DEFECT, pinned as it is (the propagator before the extraction behaved the same way): the job has no
+     * guard against a server that makes no progress. It asks for chunk after chunk, for ever; here the test
+     * stops it after a few confirmations. When the job learns to stop, this test is to say how.
+     */
     void testJobServerThatKeepsNothingIsNotStopped()
     {
         std::unique_ptr<FakeTusServer> server;
@@ -2227,8 +2312,9 @@ private Q_SLOTS:
         for (const auto &line : server->takeLog()) {
             verbs.append(verbOfLine(line));
         }
-        QCOMPARE(verbs, (QStringList{QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("HEAD"), QStringLiteral("PATCH"), QStringLiteral("HEAD"),
-                            QStringLiteral("PATCH"), QStringLiteral("HEAD")}));
+        QCOMPARE(verbs,
+            (QStringList{QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("HEAD"), QStringLiteral("PATCH"), QStringLiteral("HEAD"),
+                QStringLiteral("PATCH"), QStringLiteral("HEAD")}));
     }
 
     void testJobHeadersOnEveryRequest()

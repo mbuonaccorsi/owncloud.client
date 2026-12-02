@@ -49,7 +49,8 @@ class SimpleNetworkJob;
  * then tell where to resume. A request after the creation that fails with
  * QNetworkReply::TimeoutError is followed by one HEAD of uploadUrl() for the offset before the upload goes on or fails.
  * A request waiting in the account's blocked JobQueue that the queue drops (JobQueue::clear()) ends
- * the job with OperationCanceledError and no lastRequest().
+ * the job with OperationCanceledError and no lastRequest(). A server offset below 0 or beyond size()
+ * ends it with ProtocolFailure and no lastRequest(); offset() keeps the last valid one.
  */
 class OWNCLOUDSYNC_EXPORT TusUploadJob : public QObject
 {
@@ -113,7 +114,10 @@ public:
     SimpleNetworkJob *lastRequest() const { return _lastRequest; }
 
 Q_SIGNALS:
-    /// A request was started; for callers that track or abort network jobs.
+    /**
+     * A request was started; for callers that track or abort network jobs. Emitted before this job
+     * connects to the request, so the caller's connections to it run first.
+     */
     void requestStarted(AbstractNetworkJob *job);
 
     /**
