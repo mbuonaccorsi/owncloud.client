@@ -52,6 +52,25 @@ public:
     /// The user-visible root directory of the domain (under ~/Library/CloudStorage).
     virtual void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) = 0;
 
+    /** Whether the user lets the domain sync (NSFileProviderDomain.userEnabled), read fresh from the system.
+     *
+     * Third-party providers start switched off: until the user switches the app on in System
+     * Settings > General > Login Items & Extensions > File Providers (see openProviderSettings()),
+     * addDomain() succeeds and the extension connects, but every sync job fails ("Sync is not
+     * enabled") and file access in the domain times out. The setting is only listed while a domain
+     * exists, so ask after addDomain(); an error when the domain isn't registered.
+     *
+     * A reading that differs from the previous one also emits domainUserEnabledChanged(), after
+     * the completion. Not pure, so that test hosts need no change: the default reports enabled.
+     */
+    virtual void domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion) { completion({}, true); }
+
+    /** Shows the system settings where the user switches the provider on.
+     *
+     * Not pure, so that test hosts need no change: the default does nothing.
+     */
+    virtual void openProviderSettings() {}
+
     /** Serves backend to the extension.
      *
      * Call it after a successful addDomain(): at first setup, after re-adding a
@@ -91,6 +110,13 @@ public:
 Q_SIGNALS:
     void backendConnected();
     void backendDisconnected();
+
+    /** The user switched the domain on or off in System Settings.
+     *
+     * Only on a change from the previous reading, on the main thread; the first reading after
+     * addDomain() is no change. Nothing is emitted while the domain isn't added.
+     */
+    void domainUserEnabledChanged(bool enabled);
 };
 
 /** Creates the host for a domain.

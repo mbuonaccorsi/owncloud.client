@@ -18,6 +18,7 @@
 #include "fptypes.h"
 
 #include <QElapsedTimer>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QThread>
@@ -25,18 +26,23 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <fcntl.h>
 #include <memory>
 #include <notify.h>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 using namespace OCC::FileProvider;
 
 namespace {
 
 const char testRootEnv[] = "OWNCLOUD_FILEPROVIDER_TEST_ROOT";
+/// Set for the child process of testHostTeardownRace(): TestXpcAdapter::initMain() runs the teardown rounds instead of the tests.
+const char teardownChildEnv[] = "OCFP_TEST_TEARDOWN_CHILD";
 
 /// Records every call and whether it arrived on the main thread; replies with error/item, or holds the replies.
 class FakeBackend : public BackendService
@@ -356,6 +362,114 @@ struct HostFixture
     void ringBell() { notify_post(bellName.toUtf8().constData()); }
 };
 
+NSError *fileProviderError(NSInteger code, NSError *underlying = nil)
+{
+    return [NSError errorWithDomain:NSFileProviderErrorDomain code:code userInfo:underlying ? @{NSUnderlyingErrorKey : underlying} : @{}];
+}
+
+/** A MacFileProviderHost seam standing in for the system around the domain: the registration
+ * commands are recorded (pluginkit and lsregister never run), addDomain and the userEnabled
+ * readings answer from here, on another queue like the system.
+ */
+struct SystemFixture
+{
+    QTemporaryDir bundleDir;
+    /// <bundleDir>/App.app, with Contents/PlugIns/FileProviderExt.appex unless withoutExtension()
+    QString bundle = bundleDir.path() + QStringLiteral("/App.app");
+    QString appex = bundle + QStringLiteral("/Contents/PlugIns/FileProviderExt.appex");
+
+    /// "<program> <arguments>", in the order they ran
+    QStringList commands;
+    /// commands wait for finishCommands()
+    bool holdCommands = false;
+    int commandExitCode = 0;
+    std::vector<MacFileProviderHostSeam::CommandDone> heldCommands;
+
+    /// the errors of the next addDomain calls, in order; success when none is left
+    NSMutableArray<NSError *> *addErrors = [NSMutableArray array];
+    QStringList addedDomains;
+
+    std::shared_ptr<std::atomic<bool>> userEnabled = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<bool>> listed = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<int>> reads = std::make_shared<std::atomic<int>>(0);
+    int settingsShown = 0;
+
+    SystemFixture() { QDir().mkpath(appex + QStringLiteral("/Contents")); }
+    Q_DISABLE_COPY_MOVE(SystemFixture)
+
+    void withoutExtension() { QDir(bundle + QStringLiteral("/Contents/PlugIns")).removeRecursively(); }
+
+    QString pluginkit() const { return QStringLiteral("/usr/bin/pluginkit -a ") + appex; }
+    QString lsregister() const
+    {
+        return QStringLiteral("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R ") + bundle;
+    }
+
+    void finishCommands()
+    {
+        // a finished command may start the next one
+        while (!heldCommands.empty()) {
+            auto done = heldCommands.front();
+            heldCommands.erase(heldCommands.begin());
+            done(commandExitCode, {});
+        }
+    }
+
+    MacFileProviderHostSeam seam()
+    {
+        MacFileProviderHostSeam seam;
+        seam.appBundlePath = bundle;
+        seam.runCommand = [this](const QString &program, const QStringList &arguments, MacFileProviderHostSeam::CommandDone done) {
+            commands.append(program + QLatin1Char(' ') + arguments.join(QLatin1Char(' ')));
+            if (holdCommands) {
+                heldCommands.push_back(done);
+            } else {
+                done(commandExitCode, {});
+            }
+        };
+        seam.addDomain = [this](NSFileProviderDomain *domain, std::function<void(NSError *)> done) {
+            addedDomains.append(QString::fromNSString(domain.identifier));
+            NSError *error = addErrors.firstObject;
+            if (error) {
+                [addErrors removeObjectAtIndex:0];
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                done(error);
+            });
+        };
+        auto enabled = userEnabled;
+        auto isListed = listed;
+        auto readCount = reads;
+        seam.readUserEnabled = [enabled, isListed, readCount](const QString &, std::function<void(NSError *, bool, bool)> done) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ++*readCount;
+                done(nil, isListed->load(), enabled->load());
+            });
+        };
+        seam.openProviderSettings = [this] { ++settingsShown; };
+        return seam;
+    }
+};
+
+/// Adds the domain and waits for the completion; returns its error.
+QString addDomainAndWait(FileProviderHost &host, const QString &displayName)
+{
+    auto result = std::make_shared<std::optional<QString>>();
+    host.addDomain(displayName, [result](const QString &error) {
+        QVERIFY(!result->has_value());
+        *result = error;
+    });
+    if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) {
+        return QStringLiteral("no completion");
+    }
+    return **result;
+}
+
+void postDomainDidChange()
+{
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSFileProviderDomainDidChange object:nil];
+}
+
 class TestXpcAdapter : public QObject
 {
     Q_OBJECT
@@ -375,6 +489,60 @@ class TestXpcAdapter : public QObject
         return [_extension.accepted remoteObjectProxyWithErrorHandler:^(NSError *) {
             ++*errors;
         }];
+    }
+
+public:
+    /// Called by QTest's main before anything else; the child of testHostTeardownRace() runs only teardownChild().
+    static void initMain()
+    {
+        if (qEnvironmentVariableIsSet(teardownChildEnv)) {
+            std::exit(teardownChild());
+        }
+    }
+
+    /** An application destroyed while system queues keep completing host calls.
+     *
+     * Starts many userEnabled readings that complete on a global queue after a random delay,
+     * and destroys the host and the application at once: the completions arrive while
+     * ~QCoreApplication runs and after it. They must be dropped, never posted to an
+     * application on its way out. One application per process: the test utilities' startup
+     * function doesn't survive a second one. Returns 0; a crash is the failure.
+     */
+    static int teardownChild()
+    {
+        constexpr int readings = 400;
+        auto pending = std::make_shared<std::atomic<int>>(0);
+        MacFileProviderHostSeam seam;
+        seam.readUserEnabled = [pending](const QString &, std::function<void(NSError *, bool, bool)> done) {
+            ++*pending;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(arc4random_uniform(4000)) * NSEC_PER_USEC),
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    done(nil, true, true);
+                    --*pending;
+                });
+        };
+        int argc = 1;
+        char name[] = "teardown";
+        char *argv[] = {name, nullptr};
+        auto app = std::make_unique<QCoreApplication>(argc, argv);
+        setMacFileProviderHostSeam(seam);
+        {
+            MacFileProviderHost host(QStringLiteral("teardown-domain"), nullptr);
+            for (int i = 0; i < readings; ++i) {
+                host.domainUserEnabled([](const QString &, bool) {});
+            }
+            // some completions get delivered, most are still on their way
+            QThread::usleep(static_cast<unsigned long>(500 + arc4random_uniform(1000)));
+            QCoreApplication::processEvents();
+        }
+        app.reset();
+        // every completion has run, after the application was gone
+        for (int i = 0; i < 500 && pending->load() > 0; ++i) {
+            QThread::usleep(10000);
+        }
+        std::printf("TEARDOWN_DONE pending=%d\n", pending->load());
+        std::fflush(stdout);
+        return 0;
     }
 
 private Q_SLOTS:
@@ -1354,6 +1522,69 @@ private Q_SLOTS:
             }));
     }
 
+    void testLoopbackUserEnabled()
+    {
+        QTemporaryDir root;
+        LoopbackFileProviderHost host(QStringLiteral("dom"), root.path(), nullptr);
+        QSignalSpy changed(&host, &FileProviderHost::domainUserEnabledChanged);
+
+        // not added: an error, and flipping changes nothing visible yet
+        QString error;
+        bool enabled = true;
+        int completions = 0;
+        const auto read = [&] {
+            host.domainUserEnabled([&](const QString &e, bool on) {
+                ++completions;
+                error = e;
+                enabled = on;
+            });
+        };
+        read();
+        QCOMPARE(completions, 1);
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!enabled);
+        host.setUserEnabled(false);
+        host.setUserEnabled(true);
+        QCOMPARE(changed.count(), 0);
+
+        // added: enabled by default, synchronously
+        host.addDomain(QStringLiteral("d"), [](const QString &) {});
+        read();
+        QCOMPARE(completions, 2);
+        QVERIFY(error.isEmpty());
+        QVERIFY(enabled);
+
+        // the user switches it off: one signal, and readings follow
+        host.setUserEnabled(false);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(changed.last().first().toBool(), false);
+        host.setUserEnabled(false);
+        QCOMPARE(changed.count(), 1);
+        read();
+        QVERIFY(error.isEmpty());
+        QVERIFY(!enabled);
+
+        host.setUserEnabled(true);
+        QCOMPARE(changed.count(), 2);
+        QCOMPARE(changed.last().first().toBool(), true);
+
+        host.openProviderSettings();
+        QCOMPARE(host.calls(),
+            (QStringList{
+                QStringLiteral("domainUserEnabled()"),
+                QStringLiteral("addDomain(d)"),
+                QStringLiteral("domainUserEnabled()"),
+                QStringLiteral("domainUserEnabled()"),
+                QStringLiteral("openProviderSettings()"),
+            }));
+
+        // a refused domain id is an error, like the other calls
+        LoopbackFileProviderHost refused(QStringLiteral("a/b"), root.path(), nullptr);
+        QString refusedError;
+        refused.domainUserEnabled([&](const QString &e, bool) { refusedError = e; });
+        QVERIFY(refusedError.contains(QStringLiteral("Invalid domain id")));
+    }
+
     void testLargePageRoundTrips()
     {
         constexpr int count = 5000;
@@ -1750,6 +1981,268 @@ private Q_SLOTS:
         QTest::qWait(500);
         QCOMPARE(connected.count(), 0);
         QCOMPARE(fixture.extension.pings, 0);
+    }
+
+    void testHostRegistersExtensionBeforeFirstAddDomain()
+    {
+        SystemFixture system;
+        system.holdCommands = true;
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost first(QStringLiteral("domain-one"), nullptr);
+        MacFileProviderHost second(QStringLiteral("domain-two"), nullptr);
+        QStringList errors;
+        first.addDomain(QStringLiteral("One"), [&](const QString &error) { errors.append(error); });
+        second.addDomain(QStringLiteral("Two"), [&](const QString &error) { errors.append(error); });
+
+        // one registration for both, before any addDomain; it runs asynchronously
+        QCOMPARE(system.commands, QStringList{system.pluginkit()});
+        QTest::qWait(100);
+        QVERIFY(system.addedDomains.isEmpty());
+        QVERIFY(errors.isEmpty());
+
+        // a failed pluginkit is logged, and the domains are added anyway
+        system.commandExitCode = 1;
+        system.finishCommands();
+        QTRY_COMPARE(errors.size(), 2);
+        QCOMPARE(errors, (QStringList{QString(), QString()}));
+        QCOMPARE(system.addedDomains, (QStringList{QStringLiteral("domain-one"), QStringLiteral("domain-two")}));
+
+        // once per process
+        QCOMPARE(addDomainAndWait(first, QStringLiteral("One")), QString());
+        QCOMPARE(system.commands, QStringList{system.pluginkit()});
+        QCOMPARE(system.addedDomains.size(), 3);
+    }
+
+    void testHostRegistrationWithoutExtension()
+    {
+        SystemFixture system;
+        system.withoutExtension();
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+
+        // nothing to register: no command, the domain is added
+        QCOMPARE(addDomainAndWait(host, QStringLiteral("Name")), QString());
+        QVERIFY(system.commands.isEmpty());
+        QCOMPARE(system.addedDomains, QStringList{QStringLiteral("domain-uuid")});
+
+        // a provider-not-found failure has nothing to repair either: no retry
+        [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+        QVERIFY(!addDomainAndWait(host, QStringLiteral("Name")).isEmpty());
+        QVERIFY(system.commands.isEmpty());
+        QCOMPARE(system.addedDomains.size(), 2);
+    }
+
+    void testHostRepairsRegistrationOnce_data()
+    {
+        QTest::addColumn<int>("firstCode");
+        QTest::addColumn<bool>("underlyingOnly");
+        QTest::addColumn<int>("secondCode");
+        QTest::addColumn<bool>("repairs");
+        QTest::addColumn<bool>("succeeds");
+        // 0: success
+        QTest::newRow("provider not found, then added") << -2001 << false << 0 << true << true;
+        QTest::newRow("application extension not found, then added") << -2014 << false << 0 << true << true;
+        QTest::newRow("-2014 as the underlying error") << -2014 << true << 0 << true << true;
+        QTest::newRow("still not found: retried once only") << -2001 << false << -2001 << true << false;
+        QTest::newRow("another error: no repair") << -2002 << false << 0 << false << false;
+    }
+
+    void testHostRepairsRegistrationOnce()
+    {
+        QFETCH(int, firstCode);
+        QFETCH(bool, underlyingOnly);
+        QFETCH(int, secondCode);
+        QFETCH(bool, repairs);
+        QFETCH(bool, succeeds);
+
+        SystemFixture system;
+        NSError *first = fileProviderError(firstCode);
+        if (underlyingOnly) {
+            first = [NSError errorWithDomain:@"SomeOtherDomain" code:1 userInfo:@{NSUnderlyingErrorKey : first}];
+        }
+        [system.addErrors addObject:first];
+        if (secondCode != 0) {
+            [system.addErrors addObject:fileProviderError(secondCode)];
+        }
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+
+        const QString error = addDomainAndWait(host, QStringLiteral("Name"));
+        QCOMPARE(error.isEmpty(), succeeds);
+        if (repairs) {
+            QCOMPARE(system.commands, (QStringList{system.pluginkit(), system.lsregister(), system.pluginkit()}));
+            QCOMPARE(system.addedDomains.size(), 2);
+        } else {
+            QCOMPARE(system.commands, QStringList{system.pluginkit()});
+            QCOMPARE(system.addedDomains.size(), 1);
+        }
+        QTest::qWait(100);
+        QCOMPARE(system.addedDomains.size(), repairs ? 2 : 1);
+    }
+
+    void testHostRepairIsSharedAndAsynchronous()
+    {
+        SystemFixture system;
+        [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+        [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+        system.holdCommands = true;
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost first(QStringLiteral("domain-one"), nullptr);
+        MacFileProviderHost second(QStringLiteral("domain-two"), nullptr);
+        QStringList errors;
+        first.addDomain(QStringLiteral("One"), [&](const QString &error) { errors.append(error); });
+        second.addDomain(QStringLiteral("Two"), [&](const QString &error) { errors.append(error); });
+        QCOMPARE(system.commands, QStringList{system.pluginkit()});
+        system.finishCommands();
+        QCOMPARE(system.addedDomains.size(), 2);
+        // both adds fail and ask for a repair: one lsregister, held
+        QTRY_COMPARE(system.heldCommands.size(), size_t(1));
+        QCOMPARE(system.commands, (QStringList{system.pluginkit(), system.lsregister()}));
+
+        // the main thread isn't blocked meanwhile, and nothing is retried before the repair ends
+        QTest::qWait(100);
+        QCOMPARE(system.addedDomains.size(), 2);
+        QVERIFY(errors.isEmpty());
+
+        system.finishCommands();
+        QTRY_COMPARE(errors.size(), 2);
+        QCOMPARE(errors, (QStringList{QString(), QString()}));
+        // one repair for both
+        QCOMPARE(system.commands, (QStringList{system.pluginkit(), system.lsregister(), system.pluginkit()}));
+        QCOMPARE(system.addedDomains.size(), 4);
+    }
+
+    void testHostDomainUserEnabled()
+    {
+        SystemFixture system;
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy changed(&host, &FileProviderHost::domainUserEnabledChanged);
+        bool onMainThread = true;
+        connect(&host, &FileProviderHost::domainUserEnabledChanged, this, [&] {
+            onMainThread = onMainThread && QThread::currentThread() == QCoreApplication::instance()->thread();
+        });
+
+        struct Reading
+        {
+            int completions = 0;
+            QString error;
+            bool enabled = false;
+        };
+        const auto read = [&host] {
+            auto reading = std::make_shared<Reading>();
+            host.domainUserEnabled([reading](const QString &error, bool enabled) {
+                ++reading->completions;
+                reading->error = error;
+                reading->enabled = enabled;
+            });
+            return reading;
+        };
+
+        // before addDomain: readings work, but nothing is followed
+        auto before = read();
+        QTRY_COMPARE(before->completions, 1);
+        QVERIFY(before->error.isEmpty());
+        QVERIFY(before->enabled);
+        system.userEnabled->store(false);
+        postDomainDidChange();
+        QTest::qWait(200);
+        QCOMPARE(changed.count(), 0);
+        system.userEnabled->store(true);
+
+        // addDomain takes the first reading: no change yet
+        const int readsBefore = system.reads->load();
+        QCOMPARE(addDomainAndWait(host, QStringLiteral("Name")), QString());
+        QTRY_COMPARE(system.reads->load(), readsBefore + 1);
+        QTest::qWait(100);
+        QCOMPARE(changed.count(), 0);
+
+        // the user switches it off: one signal, on the main thread
+        system.userEnabled->store(false);
+        postDomainDidChange();
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(changed.last().first().toBool(), false);
+        // notifications without a change emit nothing
+        postDomainDidChange();
+        postDomainDidChange();
+        QTest::qWait(300);
+        QCOMPARE(changed.count(), 1);
+        auto off = read();
+        QTRY_COMPARE(off->completions, 1);
+        QVERIFY(!off->enabled);
+        QTest::qWait(100);
+        QCOMPARE(changed.count(), 1);
+
+        // a reading through domainUserEnabled() that sees the change emits too, after its completion
+        system.userEnabled->store(true);
+        auto on = read();
+        QTRY_COMPARE(on->completions, 1);
+        QVERIFY(on->enabled);
+        QTRY_COMPARE(changed.count(), 2);
+        QCOMPARE(changed.last().first().toBool(), true);
+        QVERIFY(onMainThread);
+
+        // not listed by the system: an error, and no signal
+        system.listed->store(false);
+        auto missing = read();
+        QTRY_COMPARE(missing->completions, 1);
+        QVERIFY(!missing->error.isEmpty());
+        QVERIFY(!missing->enabled);
+        postDomainDidChange();
+        QTest::qWait(200);
+        QCOMPARE(changed.count(), 2);
+
+        // an invalid domain id never reaches the system
+        const int reads = system.reads->load();
+        MacFileProviderHost refused(QStringLiteral("a/b"), nullptr);
+        QString refusedError;
+        refused.domainUserEnabled([&](const QString &error, bool) { refusedError = error; });
+        QVERIFY(refusedError.contains(QStringLiteral("Invalid domain id")));
+        QTest::qWait(100);
+        QCOMPARE(system.reads->load(), reads);
+    }
+
+    void testHostStopsFollowingDomainChangesWhenGone()
+    {
+        SystemFixture system;
+        setMacFileProviderHostSeam(system.seam());
+        auto host = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-uuid"), nullptr);
+        QCOMPARE(addDomainAndWait(*host, QStringLiteral("Name")), QString());
+        QTRY_COMPARE(system.reads->load(), 1);
+
+        // a notification already on its way when the host goes, and one after
+        system.userEnabled->store(false);
+        postDomainDidChange();
+        host.reset();
+        postDomainDidChange();
+        QTest::qWait(300);
+        QCOMPARE(system.reads->load(), 1);
+    }
+
+    void testHostOpenProviderSettings()
+    {
+        SystemFixture system;
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        host.openProviderSettings();
+        QCOMPARE(system.settingsShown, 1);
+    }
+
+    void testHostTeardownRace()
+    {
+        // child processes: each destroys its application while completions arrive
+        for (int run = 0; run < 10; ++run) {
+            QProcess child;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert(QString::fromLatin1(teardownChildEnv), QStringLiteral("1"));
+            child.setProcessEnvironment(environment);
+            child.start(QCoreApplication::applicationFilePath(), {});
+            QVERIFY(child.waitForFinished(60000));
+            const QByteArray output = child.readAllStandardOutput();
+            QVERIFY2(child.exitStatus() == QProcess::NormalExit, child.readAllStandardError().right(2000).constData());
+            QCOMPARE(child.exitCode(), 0);
+            QVERIFY2(output.contains("TEARDOWN_DONE pending=0"), output.right(2000).constData());
+        }
     }
 
     void testFactoryWithoutTestRoot()

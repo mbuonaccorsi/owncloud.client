@@ -111,6 +111,14 @@ for cmd in open launchctl pluginkit lsregister osascript killall fileproviderctl
     chmod +x "$work/nolaunch/$cmd"
 done
 
+# lsregister and pluginkit for install_dev.sh --register: recorded; the ones in register-fail fail.
+mkdir -p "$work/register" "$work/register-fail"
+for cmd in lsregister pluginkit; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 0\n' "$cmd" "$work/REGISTER_CALLS" > "$work/register/$cmd"
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$cmd" "$work/REGISTER_CALLS" > "$work/register-fail/$cmd"
+    chmod +x "$work/register/$cmd" "$work/register-fail/$cmd"
+done
+
 # codesign stand-in for sign_dev.sh: records every call; -dv reports $STUB_TEAM as the signed team.
 cat > "$work/stub/codesign" <<'SH'
 #!/bin/sh
@@ -342,6 +350,9 @@ test_install_dev() {
     d="$work/in-args"; signed_app "$d" App $id; mkdir -p "$d/dest"
     ins; assert_rc_refused "no arguments are refused" "usage"
     ins a b c; assert_rc_refused "three arguments are refused" "usage"
+    ins --register; assert_rc_refused "--register alone is refused" "usage"
+    ins --register a b c; assert_rc_refused "--register with three arguments is refused" "usage"
+    ins "$d/App.app" --register; assert_rc_refused "--register after the bundle is refused" "no such directory: --register"
     ins "$d/Nope.app" "$d/dest"; assert_rc_refused "a non-bundle is refused" "not an app bundle"
     ins "$d/App.app" "$d/no-such-dir"; assert_rc_refused "a missing destination directory is refused" "no such directory"
 
@@ -403,6 +414,34 @@ test_install_dev() {
     assert_rc_ok "a destination with the same bundle id is replaced"
     assert_absent "the replaced copy has no leftovers from the old one" "$d/dest/App.app/Contents/Resources/stale.txt"
     run codesign --verify --strict --deep "$d/dest/App.app"; assert_rc_ok "the replacement verifies"
+
+    # -- --register: lsregister on the installed copy, then pluginkit -a on its extension; never without --register
+    : > "$work/REGISTER_CALLS"
+    d="$work/in-register"; mkbundle "$d" App $id ext:""; codesign --force --deep --sign - "$d/App.app" >/dev/null 2>&1; mkdir -p "$d/dest"
+    run env PATH="$work/register:$PATH" "$inst" "$d/App.app" "$d/dest"
+    assert_rc_ok "install without --register"
+    assert_eq "without --register nothing is registered" "" "$(cat "$work/REGISTER_CALLS")"
+    run env PATH="$work/register:$PATH" "$inst" --register "$d/App.app" "$d/dest"
+    assert_rc_ok "install --register"
+    assert_contains "--register still installs without starting" "$OUT" "Installed $id to $d/dest/App.app (not started)"
+    assert_contains "--register reports the registration" "$OUT" "Registered $d/dest/App.app and its File Provider extension"
+    assert_eq "--register registers the installed copy, then its extension" \
+        "lsregister -f -R $d/dest/App.app|pluginkit -a $d/dest/App.app/Contents/PlugIns/FileProviderExt.appex" \
+        "$(paste -sd '|' "$work/REGISTER_CALLS")"
+    run codesign --verify --strict --deep "$d/dest/App.app"; assert_rc_ok "the registered copy verifies"
+
+    : > "$work/REGISTER_CALLS"
+    d="$work/in-register-plain"; signed_app "$d" App $id; mkdir -p "$d/dest"
+    run env PATH="$work/register:$PATH" "$inst" --register "$d/App.app" "$d/dest"
+    assert_rc_ok "install --register of an app without the extension"
+    assert_contains "--register says there is no extension" "$OUT" "it has no File Provider extension"
+    assert_eq "without the extension only lsregister runs" "lsregister -f -R $d/dest/App.app" "$(paste -sd '|' "$work/REGISTER_CALLS")"
+
+    : > "$work/REGISTER_CALLS"
+    d="$work/in-register-fail"; mkbundle "$d" App $id ext:""; codesign --force --deep --sign - "$d/App.app" >/dev/null 2>&1; mkdir -p "$d/dest"
+    run env PATH="$work/register-fail:$PATH" "$inst" --register "$d/App.app" "$d/dest"
+    assert_rc_refused "a failing lsregister fails the install" "lsregister -f -R $d/dest/App.app failed"
+    assert_eq "after a failing lsregister pluginkit doesn't run" "lsregister -f -R $d/dest/App.app" "$(paste -sd '|' "$work/REGISTER_CALLS")"
 
     # -- never launched
     assert_absent "no installed or built app was started" "$LAUNCH_MARKER"
@@ -474,6 +513,7 @@ test_live_gate_l0() {
 
     # the help is the header
     l0 --help; assert_rc_ok "--help"; assert_contains "--help shows the steps" "$OUT" "bell: kill this app's extension process"
+    assert_contains "--help says a switched-off provider fails step 1" "$OUT" "reports DOMAIN_USER_DISABLED"
 
     assert_absent "the dry runs started neither an app nor the probe" "$LAUNCH_MARKER"
     assert_eq "no open, launchctl, pluginkit, lsregister, osascript, killall or fileproviderctl call" "" "$(cat "$work/LAUNCH_CALLS")"
@@ -737,6 +777,10 @@ test_build() {
     if [ "$(sed -n 's/^BUILD_FILE_PROVIDER:BOOL=//p' "$build_dir/CMakeCache.txt")" != ON ]; then skip "build: BUILD_FILE_PROVIDER is not ON in $build_dir"; return; fi
     build_target mac_sign_dev; if [ $? -eq 0 ]; then pass; else fail "build: mac_sign_dev" "$(tail -15 "$work/build.out")"; return; fi
     [ -d "$build_dir/bin/owncloud.app/Contents/PlugIns/FileProviderExt.appex" ] && pass || fail "build: FileProviderExt.appex is in the bundle"
+    # System Settings names the File Provider after the bundle
+    local name; name="$(plist_get "$build_dir/bin/owncloud.app/Contents/Info.plist" :CFBundleName)"
+    if [ -n "$name" ]; then pass; else fail "build: the app has a CFBundleName"; fi
+    plist_assert "build: CFBundleDisplayName is CFBundleName" "$build_dir/bin/owncloud.app/Contents/Info.plist" :CFBundleDisplayName "$name"
     if [ "$(sed -n 's/^BUILD_TESTING:BOOL=//p' "$build_dir/CMakeCache.txt")" = ON ]; then
         assert_exists "build: the probe is in Contents/MacOS" "$build_dir/bin/owncloud.app/Contents/MacOS/$PROBE"
     else

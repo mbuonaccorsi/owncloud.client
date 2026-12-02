@@ -26,6 +26,9 @@ namespace OCC::FileProvider {
  *   reconnectDomain()                   signalErrorResolved(<ErrorCode name>)
  *   reportTransferProgress(<transferId>, <completed>, <total>)
  *   requestExtensionTermination(<reason>)
+ *   domainUserEnabled()                 openProviderSettings()
+ *
+ * The domain is enabled by the user unless a test calls setUserEnabled(false).
  */
 class LoopbackFileProviderHost : public FileProviderHost
 {
@@ -38,6 +41,8 @@ public:
     void addDomain(const QString &displayName, std::function<void(const QString &error)> completion) override;
     void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) override;
     void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override;
+    void domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion) override;
+    void openProviderSettings() override;
     void connectBackend(BackendService *backend) override;
     void signalEnumerator(const QString &containerId) override;
     void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
@@ -61,6 +66,13 @@ public:
     /// The display name of the last addDomain().
     QString displayName() const;
 
+    /** Plays the user switching the domain on or off in System Settings.
+     *
+     * Emits domainUserEnabledChanged() synchronously when the value changes while the domain is
+     * added; before addDomain() the value is only stored. Not recorded in calls().
+     */
+    void setUserEnabled(bool enabled);
+
     /// The name of an error code, as recorded by signalErrorResolved().
     static QString errorCodeName(ErrorCode code);
 
@@ -71,6 +83,7 @@ private:
     QStringList _calls;
     BackendService *_backend = nullptr;
     bool _domainAdded = false;
+    bool _userEnabled = true;
 };
 
 } // namespace OCC::FileProvider

@@ -6,6 +6,8 @@
 #include <QDir>
 #include <QLoggingCategory>
 
+#include <utility>
+
 using namespace OCC::FileProvider;
 
 Q_LOGGING_CATEGORY(lcFpLoopback, "plugins.vfs.mac.loopback", QtInfoMsg)
@@ -93,6 +95,34 @@ void LoopbackFileProviderHost::domainRootPath(std::function<void(const QString &
         return;
     }
     completion({}, _rootPath);
+}
+
+void LoopbackFileProviderHost::domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion)
+{
+    _calls.append(QStringLiteral("domainUserEnabled()"));
+    if (_rootPath.isEmpty()) {
+        completion(refusedError(_domainId), false);
+        return;
+    }
+    if (!_domainAdded) {
+        completion(QStringLiteral("The domain is not added"), false);
+        return;
+    }
+    completion({}, _userEnabled);
+}
+
+void LoopbackFileProviderHost::openProviderSettings()
+{
+    _calls.append(QStringLiteral("openProviderSettings()"));
+}
+
+void LoopbackFileProviderHost::setUserEnabled(bool enabled)
+{
+    if (std::exchange(_userEnabled, enabled) == enabled || !_domainAdded) {
+        return;
+    }
+    qCInfo(lcFpLoopback) << "The user switched the domain" << (enabled ? "on" : "off");
+    Q_EMIT domainUserEnabledChanged(enabled);
 }
 
 void LoopbackFileProviderHost::connectBackend(BackendService *backend)

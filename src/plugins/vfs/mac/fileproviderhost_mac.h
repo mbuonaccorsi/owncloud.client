@@ -5,6 +5,8 @@
 
 #include "fileproviderhost.h"
 
+#include <QStringList>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -13,12 +15,24 @@ namespace OCC::FileProvider {
 
 /** The real host: one NSFileProviderDomain, and the XPC connection to its extension.
  *
- * Domains are added, listed and removed with NSFileProviderManager. The
- * connection to the extension's service OCFPServiceName(extension bundle id)
+ * Domains are added, listed and removed with NSFileProviderManager. Before the
+ * first addDomain() of the process, the app's FileProviderExt.appex is
+ * registered with `pluginkit -a` (a copy made with ditto stays unknown to
+ * fileproviderd until then, and addDomain() fails with FP -2001, underlying
+ * -2014). If addDomain() still fails that way and the app has the extension,
+ * the bundle is registered with `lsregister -f -R`, the extension with
+ * `pluginkit -a` again, and addDomain() is retried once. The commands run asynchronously, never blocking the main
+ * thread, and are logged.
+ *
+ * domainUserEnabled() reads NSFileProviderDomain.userEnabled from the system's
+ * domain list; after a successful addDomain() the host follows
+ * NSFileProviderDomainDidChange and emits domainUserEnabledChanged() on a change.
+ * openProviderSettings() calls +[FIFinderSyncController showExtensionManagementInterface]
+ * (FinderSync.framework, loaded on first use).
+ *
+ * The connection to the extension's service OCFPServiceName(extension bundle id)
  * comes from -[NSFileProviderManager getServiceWithName:itemIdentifier:] on
- * the root container; if that fails, from the user-visible root URL
- * (getFileProviderServicesForItemAtURL, inside start/stopAccessingSecurityScopedResource).
- * The peer is pinned to OC_FP_TEAM_ID and the extension's bundle id (not
+ * the root container. The peer is pinned to OC_FP_TEAM_ID and the extension's bundle id (not
  * pinned, with a warning, when the team is empty: ad hoc builds). The first
  * message is a ping, which establishes the connection; backendConnected() is
  * emitted on its reply. An attempt that hasn't got its ping reply within 10 s
@@ -32,10 +46,14 @@ namespace OCC::FileProvider {
  * synchronously: a slot must not delete the host (use deleteLater()).
  *
  * Constructing it touches no system API; that starts with addDomain() or connectBackend().
+ * Construct it while the QCoreApplication exists: completions and signals arriving
+ * from system queues are posted to that application, and dropped once its destructor
+ * has started.
  *
  * A domainId that is not a single path component (empty, ".", "..", or
  * containing '/') is refused before any system call: addDomain(),
- * removeDomain(), domainRootPath() and every dial complete with an error.
+ * removeDomain(), domainRootPath(), domainUserEnabled() and every dial
+ * complete with an error.
  */
 class MacFileProviderHost : public FileProviderHost
 {
@@ -49,6 +67,8 @@ public:
     void addDomain(const QString &displayName, std::function<void(const QString &error)> completion) override;
     void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) override;
     void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override;
+    void domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion) override;
+    void openProviderSettings() override;
     void connectBackend(BackendService *backend) override;
     void signalEnumerator(const QString &containerId) override;
     void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
@@ -72,6 +92,10 @@ private:
     void connectionLost(quint64 generation, const char *how);
     /// Invalidates the connection, cancels the attempt in flight; emits backendDisconnected() last if it was established.
     void dropConnection();
+    /// A fresh reading of userEnabled: emits domainUserEnabledChanged() last if it differs from the previous one.
+    void userEnabledRead(bool enabled);
+    /// Reads userEnabled again after NSFileProviderDomainDidChange; one reading at a time, a change during one is read after it.
+    void refreshUserEnabled();
 
     std::unique_ptr<Private> d;
 };
@@ -80,6 +104,7 @@ private:
 
 #ifdef __OBJC__
 @class NSError;
+@class NSFileProviderDomain;
 @class NSXPCConnection;
 
 namespace OCC::FileProvider {
@@ -96,9 +121,27 @@ struct MacFileProviderHostSeam
     QString bellName;
     /// The watchdog of one attempt: obtaining the connection plus its ping reply.
     std::chrono::milliseconds attemptTimeout = std::chrono::seconds(10);
+
+    /// The end of a registration command: its exit code (-1 when it couldn't run, crashed or timed out) and its output.
+    using CommandDone = std::function<void(int exitCode, const QString &output)>;
+    /// Replaces running pluginkit and lsregister (QProcess); done on the main thread, possibly synchronously.
+    std::function<void(const QString &program, const QStringList &arguments, CommandDone done)> runCommand;
+    /// Replaces the app bundle (-[NSBundle mainBundle]) whose Contents/PlugIns/FileProviderExt.appex is registered.
+    QString appBundlePath;
+    /// Replaces +[NSFileProviderManager addDomain:completionHandler:]; done may be called on any thread.
+    std::function<void(NSFileProviderDomain *domain, std::function<void(NSError *error)> done)> addDomain;
+    /// Replaces reading userEnabled from +[NSFileProviderManager getDomainsWithCompletionHandler:]; done may be
+    /// called on any thread, found is false when the system doesn't list the domain.
+    std::function<void(const QString &domainId, std::function<void(NSError *error, bool found, bool enabled)> done)> readUserEnabled;
+    /// Replaces +[FIFinderSyncController showExtensionManagementInterface].
+    std::function<void()> openProviderSettings;
 };
 
-/// Main thread only; applies to dials and bell registrations made afterwards. Pass {} to restore the defaults.
+/** Main thread only; applies to calls made afterwards. Pass {} to restore the defaults.
+ *
+ * Also forgets that this process registered the extension, so that the next addDomain()
+ * registers it again; don't call it while a registration command runs.
+ */
 void setMacFileProviderHostSeam(MacFileProviderHostSeam seam);
 
 } // namespace OCC::FileProvider
