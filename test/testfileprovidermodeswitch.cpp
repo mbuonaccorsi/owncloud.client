@@ -227,7 +227,10 @@ private:
 
 // An account that really connects: the fake server answers the connection check and the server settings, and serves one
 // space whose webDavUrl is the account's dav url, so its classic folder syncs with the fake server's files.
-AccountStateRaii connectedAccount(const QString &spaceId)
+// hang a request of the fake server: returns the reply that never finishes, or null for the normal answer
+using HangingRequests = std::function<bool(QNetworkAccessManager::Operation, const QNetworkRequest &)>;
+
+AccountStateRaii connectedAccount(const QString &spaceId, const HangingRequests &hang = {})
 {
     std::ignore = TestUtils::folderMan();
     auto *account = new Account(QUuid::createUuid(), QStringLiteral("admin"), QUrl(QStringLiteral("http://localhost/owncloud")));
@@ -257,6 +260,9 @@ AccountStateRaii connectedAccount(const QString &spaceId)
                 {QStringLiteral("webDavUrl"), account->davUrl().adjusted(QUrl::StripTrailingSlash).toString()}}}}};
     const QByteArray drivesJson = QJsonDocument(QJsonObject{{QStringLiteral("value"), drives}}).toJson();
     credentials->setOverride([=](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+        if (hang && hang(op, request)) {
+            return new FakeHangingReply(op, request, am);
+        }
         if (op != QNetworkAccessManager::GetOperation) {
             return nullptr;
         }
@@ -954,6 +960,89 @@ private Q_SLOTS:
         QCOMPARE(fileProviderFolder->definition().virtualFilesMode(), Vfs::MacFileProvider);
         QTRY_VERIFY(fileProviderFolder->isReady());
         QCOMPARE(readFile(classicPath + QStringLiteral("/pending.txt")), fileContents);
+    }
+
+    void testRealSwitchWaitsForASyncQueuedBehindOthers()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        FolderMan *folderMan = TestUtils::folderMan();
+        folderMan->setAccountReadyForSyncCheckForTesting({});
+        auto restoreCheck = qScopeGuard([folderMan] { folderMan->setAccountReadyForSyncCheckForTesting([](AccountState *) { return true; }); });
+
+        // the account that switches, and another one whose syncs can be made to hang
+        auto hangOther = std::make_shared<bool>(false);
+        auto accountState = connectedAccount(QStringLiteral("space-a"));
+        auto otherState = connectedAccount(QStringLiteral("space-b"), [hangOther](QNetworkAccessManager::Operation op, const QNetworkRequest &request) {
+            return *hangOther && op == QNetworkAccessManager::CustomOperation
+                && request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == QByteArrayLiteral("PROPFIND");
+        });
+        auto root = TestUtils::createTempDir();
+        auto otherRoot = TestUtils::createTempDir();
+        QVERIFY(root.isValid() && otherRoot.isValid());
+        Folder *folder = nullptr;
+        Folder *other = nullptr;
+        for (auto [state, syncRoot, spaceId, out] : {std::tuple{accountState.get(), root.path(), QStringLiteral("space-a"), &folder},
+                 std::tuple{otherState.get(), otherRoot.path(), QStringLiteral("space-b"), &other}}) {
+            Account *account = state->account();
+            account->setDefaultSyncRoot(syncRoot);
+            Q_EMIT account->credentialsFetched();
+            QTRY_VERIFY_WITH_TIMEOUT(state->readyForSync(), 10s);
+            QTRY_VERIFY(account->spacesManager()->isReady());
+            folderMan->setUpInitialSyncFolders(state, false);
+            QTRY_VERIFY(folderMan->folder(account->uuid(), spaceId));
+            *out = folderMan->folder(account->uuid(), spaceId);
+            QTRY_VERIFY((*out)->isReady());
+        }
+        // their first syncs (a ready folder of a connected account queues itself) are over
+        for (Folder *f : {folder, other}) {
+            QTRY_VERIFY_WITH_TIMEOUT(!f->isSyncRunning() && f->syncResult().status() == SyncResult::Success, 20s);
+        }
+        Account *account = accountState->account();
+        auto *am = dynamic_cast<FakeAM *>(account->accessManager());
+        QVERIFY(am);
+
+        // Once the folder's final sync has looked at its files: the other account's long sync is queued ahead of everything,
+        // and the user saves a file, which the watcher reports while the final sync is still running (the folder is queued
+        // again, behind the other sync).
+        *hangOther = true;
+        const QString edit = folder->path() + QStringLiteral("edit.txt");
+        bool injected = false;
+        QObject::connect(folder->syncEngine(), &SyncEngine::finished, folder, [&] {
+            if (injected) {
+                return;
+            }
+            injected = true;
+            // ("sync now": high priority)
+            folderMan->forceFolderSync(other);
+            QVERIFY(writeFile(edit, fileContents));
+            folder->slotWatchedPathsChanged({edit}, Folder::ChangeReason::Other);
+        });
+        QSignalSpy otherStarted(other, &Folder::syncStarted);
+
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        QTRY_VERIFY_WITH_TIMEOUT(injected && !otherStarted.isEmpty(), 20s);
+        // the other sync hangs, the folder's sync for the edit waits behind it: no switch, whatever the quiet period
+        QTest::qWait(1000 + 4 * FolderMan::fileProviderSwitchQuietPeriod.count());
+        QCOMPARE(outcome->doneCount, 0);
+        QVERIFY(folderMan->isSwitchingToFileProvider(account->uuid()));
+        QCOMPARE(folderMan->folder(account->uuid(), QStringLiteral("space-a")), folder);
+        QVERIFY(!am->currentRemoteState().find(QStringLiteral("edit.txt")));
+
+        // the other sync ends: the folder's runs, uploads the edit, and only then is the account switched
+        *hangOther = false;
+        other->slotTerminateSync(QStringLiteral("test"));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome->doneCount, 1, 30s);
+        QVERIFY2(outcome->result.error.isEmpty(), qPrintable(outcome->result.error));
+        QVERIFY(am->currentRemoteState().find(QStringLiteral("edit.txt")));
+        Folder *fileProviderFolder = folderMan->folder(account->uuid(), QStringLiteral("space-a"));
+        QVERIFY(fileProviderFolder);
+        QCOMPARE(fileProviderFolder->definition().virtualFilesMode(), Vfs::MacFileProvider);
+        QTRY_VERIFY(fileProviderFolder->isReady());
+        // the other account is untouched
+        QCOMPARE(folderMan->folder(otherState->account()->uuid(), QStringLiteral("space-b")), other);
+        QCOMPARE(other->definition().virtualFilesMode(), Vfs::Off);
     }
 
     void testRealFinalSyncStopsForAChangeTheWatcherStillBatches()

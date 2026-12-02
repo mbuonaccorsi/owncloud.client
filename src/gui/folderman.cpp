@@ -1444,8 +1444,11 @@ struct FolderMan::PendingFileProviderSwitch
 {
     struct FinalSync
     {
+        // Pending: a sync must still run (eg the folder was queued again); Done: its last sync ended the final sync
         enum class State { Pending, Running, Done };
         State state = State::Pending;
+        // a sync of the folder started since the switch was requested is running
+        bool syncing = false;
         int runs = 0;
         // a follow-up for a file too young to upload is scheduled
         bool followUpScheduled = false;
@@ -1468,10 +1471,6 @@ struct FolderMan::PendingFileProviderSwitch
     {
         return std::all_of(finalSyncs.cbegin(), finalSyncs.cend(), [state](const FinalSync &s) { return s.state == state; });
     }
-    bool any(FinalSync::State state) const
-    {
-        return std::any_of(finalSyncs.cbegin(), finalSyncs.cend(), [state](const FinalSync &s) { return s.state == state; });
-    }
 
     // the quiet period runs while every final sync is done, the stall timeout while one is waiting to start and none runs
     void updateTimers()
@@ -1485,7 +1484,7 @@ struct FolderMan::PendingFileProviderSwitch
             return;
         }
         quietTimer->stop();
-        if (any(FinalSync::State::Running)) {
+        if (std::any_of(finalSyncs.cbegin(), finalSyncs.cend(), [](const FinalSync &s) { return s.syncing; })) {
             stallTimer->stop();
         } else {
             stallTimer->start();
@@ -1539,6 +1538,25 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
         if (!p) {
             return;
         }
+        // a folder still queued (eg for a change the watcher reported during its last sync, put behind other syncs) has a sync
+        // to run first: that one ends its final sync, ahead of everything else
+        bool queued = false;
+        const auto folders = p->finalSyncs.keys();
+        for (Folder *f : folders) {
+            if (_folders.value(accountId).values().contains(f) && _scheduler->isQueued(f)) {
+                qCInfo(lcFolderMan) << "Folder" << f->displayName() << "is queued again, waiting for its sync before switching";
+                queued = true;
+                // marks it pending, see folderEnqueued
+                _scheduler->enqueueFolder(f, SyncScheduler::Priority::High);
+                if (!_pendingFileProviderSwitches.contains(accountId)) {
+                    return;
+                }
+            }
+        }
+        if (queued) {
+            p->updateTimers();
+            return;
+        }
         // the folder watchers batch their changes for a while: what they hold now must not be left behind either
         for (auto it = p->finalSyncs.keyBegin(); it != p->finalSyncs.keyEnd(); ++it) {
             Folder *f = *it;
@@ -1567,6 +1585,17 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
             finishSwitchToFileProvider(accountId, tr("The account is no longer connected."));
         }
     });
+    // whatever queues one of the folders (the watcher, a follow-up, the etag watcher, this switch): its next sync must run
+    // before the switch, and look at every local file
+    connect(_scheduler, &SyncScheduler::folderEnqueued, context, [this, accountId](Folder *f) {
+        auto p = _pendingFileProviderSwitches.value(accountId);
+        if (!p || !p->finalSyncs.contains(f)) {
+            return;
+        }
+        f->nextSyncForceFullLocalDiscovery();
+        p->finalSyncs[f].state = FinalSync::State::Pending;
+        p->updateTimers();
+    });
     _pendingFileProviderSwitches.insert(accountId, pending);
 
     const auto accountFolders = foldersForAccount(accountId);
@@ -1588,6 +1617,7 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
                 return;
             }
             s.state = FinalSync::State::Running;
+            s.syncing = true;
             s.runFailed = false;
             p->updateTimers();
         });
@@ -1597,7 +1627,7 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
                 return;
             }
             auto &s = p->finalSyncs[f];
-            if (s.state != FinalSync::State::Running) {
+            if (!s.syncing) {
                 return;
             }
             if (item->_status == SyncFileItem::FileIgnored || item->_status == SyncFileItem::Conflict) {
@@ -1612,7 +1642,7 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
                 return;
             }
             auto &s = p->finalSyncs[f];
-            if (s.state != FinalSync::State::Running) {
+            if (!s.syncing) {
                 // a sync that started before the switch was requested
                 return;
             }
@@ -1622,6 +1652,7 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
             if (current == SyncResult::Undefined || current == SyncResult::SyncPrepare || current == SyncResult::SyncRunning) {
                 return;
             }
+            s.syncing = false;
             if (result.status() != SyncResult::Success && result.status() != SyncResult::Problem) {
                 finishSwitchToFileProvider(accountId, tr("The folder %1 could not be synchronized completely.").arg(name));
                 return;
@@ -1651,6 +1682,12 @@ void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountS
                 // are reported
                 finishSwitchToFileProvider(accountId, tr("The folder %1 could not be synchronized completely.").arg(name));
                 return;
+            } else if (s.state == FinalSync::State::Pending || _scheduler->isQueued(f)) {
+                // queued again meanwhile (eg for a change the watcher reported during this sync): that sync ends the final sync
+                s.state = FinalSync::State::Pending;
+                if (!_scheduler->isQueued(f)) {
+                    _scheduler->enqueueFolder(f, SyncScheduler::Priority::High);
+                }
             } else if (f->syncEngine()->lastLocalDiscoveryStyle() != LocalDiscoveryStyle::FilesystemOnly) {
                 // a sync that read the database for part of the folder proves nothing about the rest (a file whose upload
                 // was put off can be missing from its list): only one that looked at every local file ends the final sync
