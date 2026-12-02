@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <memory>
 #include <optional>
 
@@ -508,6 +509,106 @@ struct HeldLocalCheck
     {
         QMutexLocker lock(&state->mutex);
         return state->onMainThread;
+    }
+
+    std::shared_ptr<State> state;
+};
+
+/// A FakeHost that also writes the barriers and removals it is asked for to a log shared with the test: the host goes with its
+/// controller, the log stays.
+class LoggingHost : public FakeHost
+{
+public:
+    LoggingHost(const QString &domainId, const Config &config, std::shared_ptr<QStringList> log, QObject *parent)
+        : FakeHost(domainId, config, parent)
+        , _log(std::move(log))
+    {
+    }
+    void waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion) override
+    {
+        _log->append(QStringLiteral("wait:") + id);
+        FakeHost::waitForChangesBelow(id, std::move(completion));
+    }
+    void removeDomain(RemovalMode mode, std::function<void(const QString &error, const QString &preservedPath)> completion) override
+    {
+        _log->append(QStringLiteral("removeDomain"));
+        FakeHost::removeDomain(mode, std::move(completion));
+    }
+
+private:
+    std::shared_ptr<QStringList> _log;
+};
+
+/** Every answer of the local checks of a test (the done hook) and, while installed, a hook that sleeps on the worker thread as the
+ * test's seed says and returns the errno the test says for the folder. Reset when it goes.
+ */
+struct RecordedLocalChecks
+{
+    struct State
+    {
+        QMutex mutex;
+        QRandomGenerator rng;
+        /// folder name ("A") → errno its lstat fails with
+        QHash<QString, int> errnos;
+        int maxDelayMs = 0;
+        int started = 0;
+        int ended = 0;
+        int onMainThread = 0;
+        /// answers by folder name
+        QMultiHash<QString, QString> answers;
+    };
+
+    explicit RecordedLocalChecks(quint32 seed, int maxDelayMs, const QHash<QString, int> &errnos)
+        : state(std::make_shared<State>())
+    {
+        state->rng.seed(seed);
+        state->maxDelayMs = maxDelayMs;
+        state->errnos = errnos;
+        DomainController::setLocalCheckHook([state = state, main = QCoreApplication::instance()->thread()](const QString &root) {
+            int delay = 0;
+            int error = 0;
+            {
+                QMutexLocker lock(&state->mutex);
+                ++state->started;
+                state->onMainThread += QThread::currentThread() == main;
+                delay = state->maxDelayMs > 0 && state->rng.bounded(3) != 0 ? static_cast<int>(state->rng.bounded(state->maxDelayMs + 1)) : 0;
+                error = state->errnos.value(root.section(QLatin1Char('/'), -2, -2));
+            }
+            if (delay) {
+                QThread::msleep(delay);
+            }
+            return error;
+        });
+        DomainController::setLocalCheckDoneHook([state = state](const QString &root, const QString &localOnly) {
+            QMutexLocker lock(&state->mutex);
+            ++state->ended;
+            state->answers.insert(root.section(QLatin1Char('/'), -2, -2), localOnly);
+        });
+    }
+    ~RecordedLocalChecks()
+    {
+        DomainController::setLocalCheckHook({});
+        DomainController::setLocalCheckDoneHook({});
+    }
+    /// every check that started has answered (its worker is done with the test's data)
+    bool allEnded() const
+    {
+        return QTest::qWaitFor(
+            [&] {
+                QMutexLocker lock(&state->mutex);
+                return state->started == state->ended;
+            },
+            5000);
+    }
+    int started() const
+    {
+        QMutexLocker lock(&state->mutex);
+        return state->started;
+    }
+    QStringList answers(const QString &folder) const
+    {
+        QMutexLocker lock(&state->mutex);
+        return state->answers.values(folder);
     }
 
     std::shared_ptr<State> state;
@@ -1553,6 +1654,268 @@ private Q_SLOTS:
         // the next launch finds the removal
         controller = DomainController::forAccount(account);
         QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a")}));
+    }
+
+    void testLocalCheckStress_data()
+    {
+        QTest::addColumn<quint32>("seed");
+        for (quint32 seed = 1; seed <= 30; ++seed) {
+            QTest::newRow(qPrintable(QStringLiteral("seed %1").arg(seed))) << seed;
+        }
+    }
+
+    /** W6-A: the worker lifecycle under load. Four Spaces; removals, detaches, attaches and (in some runs) a quit in random order
+     * while the local checks run on their worker threads, which sleep for random times (a hook) and fail with errnos for some Spaces
+     * (a "can't check"). The drain timeout is short or long, so that some checks outlive it.
+     *
+     * Whatever happens: no check runs on the main thread; every worker is done (its answer is applied once or dropped, never twice);
+     * a Space whose check can't look never reaches the barrier (a drain), as an answer "can't check" is rule (a); a barrier is set
+     * only for as many clean answers as there were; every removal's completion runs exactly once; after a quit nothing starts.
+     */
+    void testLocalCheckStress()
+    {
+        QFETCH(quint32, seed);
+        QRandomGenerator rng(seed);
+        const QString context = QStringLiteral("seed %1").arg(seed);
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto log = std::make_shared<QStringList>();
+        DomainController::setHostFactory([this, log](const QString &domainId, QObject *parent) -> FileProviderHost * {
+            ++_hostsCreated;
+            _host = new LoggingHost(domainId, _hostConfig, log, parent);
+            return _host;
+        });
+        static const QStringList spaces = {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c"), QStringLiteral("space-d")};
+        static const QStringList folders = {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C"), QStringLiteral("D")};
+        static const int errors[] = {EIO, EACCES, ESTALE, EPERM};
+        QHash<QString, int> errnos;
+        for (int i = 0; i < spaces.size(); ++i) {
+            if (rng.bounded(3) == 0) {
+                errnos.insert(folders.at(i), errors[rng.bounded(4)]);
+            } else if (rng.bounded(2) == 0) {
+                // something to walk: only what the backend has
+                QVERIFY(QDir(root.path()).mkpath(folders.at(i) + QStringLiteral("/sub/deeper")));
+                QFile file(root.filePath(folders.at(i) + QStringLiteral("/sub/deeper/report.txt")));
+                QVERIFY(file.open(QIODevice::WriteOnly));
+            }
+        }
+        const std::chrono::milliseconds timeout(std::array<int, 3>{15, 60, 3000}[rng.bounded(3)]);
+        RecordedLocalChecks checks(seed, 40, errnos);
+
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        const auto controllerNow = [&] {
+            DomainController *controller = DomainController::forAccount(account);
+            controller->setDrainTimeout(timeout);
+            return controller;
+        };
+        QList<std::shared_ptr<int>> attaches;
+        const auto attachSpace = [&](const QString &spaceId, const QString &name) {
+            auto calls = std::make_shared<int>(0);
+            attaches.append(calls);
+            controllerNow()->attachSpace(setupParams(account, spaceId, name), [calls](const QString &, const QString &) { ++*calls; });
+        };
+        for (int i = 0; i < spaces.size(); ++i) {
+            attachSpace(spaces.at(i), folders.at(i));
+        }
+        QList<std::shared_ptr<int>> removals;
+        const int steps = 40;
+        const int quitAt = rng.bounded(2) ? 4 + static_cast<int>(rng.bounded(steps - 4)) : -1;
+        bool quit = false;
+        qsizetype loggedAtQuit = 0;
+        int servicesAtQuit = 0;
+        for (int step = 0; step < steps; ++step) {
+            if (step == quitAt) {
+                QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+                quit = true;
+                loggedAtQuit = log->size();
+                servicesAtQuit = _servicesCreated.size();
+                break;
+            }
+            const int dice = rng.bounded(100);
+            const int which = rng.bounded(spaces.size());
+            if (dice < 25) {
+                attachSpace(spaces.at(which), folders.at(which));
+            } else if (dice < 40) {
+                controllerNow()->detachSpace(spaces.at(which));
+            } else if (dice < 70) {
+                auto calls = std::make_shared<int>(0);
+                removals.append(calls);
+                DomainController *controller = controllerNow();
+                controller->detachSpace(spaces.at(which));
+                controller->removeSpace(spaces.at(which), [calls] { ++*calls; });
+            } else if (dice < 90) {
+                QTest::qWait(rng.bounded(12));
+            } else {
+                processDeferredDeletes();
+            }
+            for (const auto &calls : std::as_const(removals)) {
+                QVERIFY2(*calls <= 1, qPrintable(context + QStringLiteral(": a removal completed twice")));
+            }
+        }
+
+        QVERIFY2(checks.allEnded(), qPrintable(context + QStringLiteral(": a worker never ended")));
+        if (quit) {
+            QTest::qWait(100);
+            processDeferredDeletes();
+            QCOMPARE(log->size(), loggedAtQuit);
+            QCOMPARE(_servicesCreated.size(), servicesAtQuit);
+        } else {
+            // timeouts and barriers run out
+            QTest::qWait(static_cast<int>(std::min<qint64>(timeout.count(), 100)) + 50);
+        }
+        QVERIFY2(checks.allEnded(), qPrintable(context + QStringLiteral(": a worker never ended")));
+        {
+            QMutexLocker lock(&checks.state->mutex);
+            QCOMPARE(checks.state->onMainThread, 0);
+        }
+        for (const auto &calls : std::as_const(removals)) {
+            QVERIFY2(QTest::qWaitFor([&] { return *calls == 1; }, 3000), qPrintable(context + QStringLiteral(": a removal never completed")));
+            QCOMPARE(*calls, 1);
+        }
+        for (int i = 0; i < spaces.size(); ++i) {
+            const int waits = log->count(QStringLiteral("wait:") + FakeSpaceService::rootId(spaces.at(i)));
+            const QStringList answers = checks.answers(folders.at(i));
+            const int clean = std::count_if(answers.cbegin(), answers.cend(), [](const QString &answer) { return answer.isEmpty(); });
+            if (errnos.contains(folders.at(i))) {
+                // can't check → rule (a): never a drain
+                QCOMPARE(clean, 0);
+                QCOMPARE(waits, 0);
+            } else {
+                QCOMPARE(clean, answers.size());
+                QVERIFY2(waits <= clean, qPrintable(context + QStringLiteral(": %1 barriers for %2 clean answers of %3").arg(waits).arg(clean).arg(folders.at(i))));
+            }
+        }
+        QVERIFY2(checks.started() > 0 || removals.isEmpty() || quitAt >= 0, qPrintable(context + QStringLiteral(": no check ran")));
+        processDeferredDeletes();
+        if (!quit) {
+            for (const auto &calls : std::as_const(attaches)) {
+                QCOMPARE(*calls <= 1, true);
+            }
+        }
+    }
+
+    void testWalkTerminatesWithTheRightReason_data()
+    {
+        QTest::addColumn<QString>("shape");
+        QTest::addColumn<int>("depth");
+        QTest::addColumn<QString>("reason");
+        for (const int depth : {0, 1, 3, 9, 25}) {
+            QTest::addRow("unreadable folder at depth %d", depth) << QStringLiteral("unreadable") << depth << QStringLiteral("can't be read");
+            QTest::addRow("a link to a parent at depth %d", depth) << QStringLiteral("loop") << depth << QStringLiteral("the symbolic link");
+            QTest::addRow("a link to a sibling pair at depth %d", depth) << QStringLiteral("loop pair") << depth << QStringLiteral("the symbolic link");
+            QTest::addRow("a package at depth %d", depth) << QStringLiteral("package") << depth << QStringLiteral("the package");
+            QTest::addRow("a package and an unreadable folder in a dataless folder at depth %d", depth)
+                << QStringLiteral("dataless package") << depth << QString();
+            QTest::addRow("a deep tree of plain names at depth %d", depth) << QStringLiteral("plain") << depth << QString();
+        }
+        QTest::newRow("odd names") << QStringLiteral("odd names") << 2 << QString();
+        QTest::newRow("an excluded name among odd ones") << QStringLiteral("odd excluded") << 2 << QStringLiteral("the excluded name");
+        QTest::newRow("a name of 100 bytes") << QStringLiteral("long name 100") << 2 << QString();
+        // as it is: the backend's exclusions take a name this long (a name the server would refuse), so it is a reason
+        QTest::newRow("a name of 255 bytes") << QStringLiteral("long name 255") << 2 << QStringLiteral("the excluded name");
+    }
+
+    /** The walk of the local check ends on any tree on disk, whatever is in it, and gives the reason that fits: what can't be read or
+     * is a link or a package is rule (a) with its reason; a dataless folder isn't entered, so what is below it (a package, a folder
+     * that can't be read) doesn't count; plain names, however odd, are nothing local. The answer is the done hook's: the reason
+     * itself, not only the drain.
+     */
+    void testWalkTerminatesWithTheRightReason()
+    {
+        QFETCH(QString, shape);
+        QFETCH(int, depth);
+        QFETCH(QString, reason);
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+
+        QString chain = QStringLiteral("A");
+        QStringList locked;
+        for (int i = 0; i < depth; ++i) {
+            chain += QStringLiteral("/d%1").arg(i);
+        }
+        QVERIFY(QDir(root.path()).mkpath(chain));
+        const auto path = [&](const QString &rel) { return QFile::encodeName(root.filePath(rel)); };
+        const auto touch = [&](const QByteArray &fullPath) {
+            const int fd = ::open(fullPath.constData(), O_WRONLY | O_CREAT, 0600);
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            return fd >= 0;
+        };
+        const auto restore = qScopeGuard([&] {
+            for (const auto &dir : std::as_const(locked)) {
+                ::chmod(QFile::encodeName(dir).constData(), 0700);
+            }
+        });
+        // a plain file at every level, and a sibling folder with a file
+        QString level = QStringLiteral("A");
+        for (int i = 0; i <= depth; ++i) {
+            QVERIFY(touch(path(level + QStringLiteral("/file.txt"))));
+            QVERIFY(QDir(root.path()).mkpath(level + QStringLiteral("/sibling")));
+            QVERIFY(touch(path(level + QStringLiteral("/sibling/other.txt"))));
+            level += QStringLiteral("/d%1").arg(i);
+        }
+        if (shape == QLatin1String("unreadable")) {
+            QVERIFY(QDir(root.path()).mkpath(chain + QStringLiteral("/locked")));
+            locked.append(root.filePath(chain + QStringLiteral("/locked")));
+            QCOMPARE(::chmod(path(chain + QStringLiteral("/locked")).constData(), 0), 0);
+        } else if (shape == QLatin1String("loop")) {
+            QCOMPARE(::symlink("..", path(chain + QStringLiteral("/up")).constData()), 0);
+        } else if (shape == QLatin1String("loop pair")) {
+            QVERIFY(QDir(root.path()).mkpath(chain + QStringLiteral("/p")));
+            QVERIFY(QDir(root.path()).mkpath(chain + QStringLiteral("/q")));
+            QCOMPARE(::symlink("../q", path(chain + QStringLiteral("/p/to-q")).constData()), 0);
+            QCOMPARE(::symlink("../p", path(chain + QStringLiteral("/q/to-p")).constData()), 0);
+        } else if (shape == QLatin1String("package")) {
+            QVERIFY(QDir(root.path()).mkpath(chain + QStringLiteral("/Tool.app/Contents")));
+        } else if (shape == QLatin1String("dataless package")) {
+            // the folder the system never listed: what is below it counts for nothing, and is not looked at
+            const QString dataless = chain + QStringLiteral("/cloud");
+            QVERIFY(QDir(root.path()).mkpath(dataless + QStringLiteral("/Tool.app/Contents")));
+            QVERIFY(QDir(root.path()).mkpath(dataless + QStringLiteral("/locked")));
+            QVERIFY(QDir(root.path()).mkpath(dataless + QStringLiteral("/sub")));
+            QVERIFY(touch(path(dataless + QStringLiteral("/sub/~$x.docx"))));
+            locked.append(root.filePath(dataless + QStringLiteral("/locked")));
+            QCOMPARE(::chmod(path(dataless + QStringLiteral("/locked")).constData(), 0), 0);
+            QCOMPARE(::chflags(path(dataless).constData(), UF_NODUMP), 0);
+            DomainController::setDatalessFlag(UF_NODUMP);
+        } else if (shape == QLatin1String("odd names")) {
+            const QStringList names = {QStringLiteral("  leading and trailing  "), QStringLiteral("line\nbreak"), QStringLiteral("tab\there"),
+                QStringLiteral("quote\"'`"), QStringLiteral("-dash"), QStringLiteral("emoji \U0001F4C1 é é"), QStringLiteral("‮rtl"),
+                QStringLiteral("a\\b"), QStringLiteral("100%"), QStringLiteral("*?[]{}"), QStringLiteral("...")};
+            for (const auto &name : names) {
+                QVERIFY2(touch(path(chain + QLatin1Char('/') + name)), qPrintable(name));
+            }
+        } else if (shape == QLatin1String("odd excluded")) {
+            QVERIFY(touch(path(chain + QStringLiteral("/line\nbreak"))));
+            QVERIFY(touch(path(chain + QStringLiteral("/~$café.docx"))));
+        } else if (shape.startsWith(QLatin1String("long name "))) {
+            QVERIFY(touch(path(chain + QLatin1Char('/') + QString(shape.mid(10).toInt(), QLatin1Char('x')))));
+        }
+
+        RecordedLocalChecks checks(1, 0, {});
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
+        QVERIFY(checks.allEnded());
+        const QStringList answers = checks.answers(QStringLiteral("A"));
+        QCOMPARE(answers.size(), 1);
+        if (reason.isEmpty()) {
+            QCOMPARE(answers.first(), QString());
+        } else {
+            QVERIFY2(answers.first().contains(reason), qPrintable(answers.first()));
+        }
+        const bool drains = answers.first().isEmpty();
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
     }
 
     /** A quit while a Space drains leaves its rows; the removal is persisted, so the next launch leaves it out of the root listing and of
