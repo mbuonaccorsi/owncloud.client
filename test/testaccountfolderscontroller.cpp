@@ -1738,7 +1738,7 @@ private Q_SLOTS:
             QSKIP("the randomised scenarios did not all run as planned");
         }
         const QString counts = QStringLiteral("folders added %1, disabled-by-user notices checked %2, stale availability shown %3, refreshed %4, eviction messages %5, "
-                                              "refusals %6, removed accounts' notices %7, evictions failed at once %8, later %9")
+                                              "refusals %6, removed accounts' notices %7, evictions failed at once %8, later %9, Spaces added again that found their old state %10")
                                    .arg(GuiScenario::foldersAdded)
                                    .arg(GuiScenario::disabledNoticesShown)
                                    .arg(GuiScenario::staleAvailabilityShown)
@@ -1747,7 +1747,8 @@ private Q_SLOTS:
                                    .arg(GuiScenario::refusalMessages)
                                    .arg(GuiScenario::removedAccountNotices)
                                    .arg(GuiScenario::evictionsFailedAtOnce)
-                                   .arg(GuiScenario::evictionsFailedLater);
+                                   .arg(GuiScenario::evictionsFailedLater)
+                                   .arg(GuiScenario::keptByReAdd);
         qInfo().noquote() << "randomised GUI:" << counts;
         QVERIFY2(GuiScenario::foldersAdded > 20, qPrintable(counts));
         QVERIFY2(GuiScenario::disabledNoticesShown > 20, qPrintable(counts));
