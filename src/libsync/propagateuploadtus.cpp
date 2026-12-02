@@ -14,9 +14,7 @@
 
 #include "propagateuploadtus.h"
 #include "account.h"
-#include "capabilities.h"
 #include "common/asserts.h"
-#include "common/checksums.h"
 #include "common/syncjournaldb.h"
 #include "common/syncjournalfilerecord.h"
 #include "common/utility.h"
@@ -25,82 +23,17 @@
 #include "networkjobs.h"
 #include "owncloudpropagator_p.h"
 #include "syncengine.h"
+#include "tusuploadjob.h"
+#include "uploaddevice.h"
 
 #include <QFileInfo>
 
 #include <memory>
 
-namespace {
-
-QByteArray uploadOffset()
-{
-    return QByteArrayLiteral("Upload-Offset");
-}
-
-void setTusVersionHeader(QNetworkRequest &req){
-    req.setRawHeader(QByteArrayLiteral("Tus-Resumable"), QByteArrayLiteral("1.0.0"));
-}
-}
-
 namespace OCC {
 // be very verbose for now
 Q_LOGGING_CATEGORY(lcPropagateUploadTUS, "sync.propagator.upload.tus", QtDebugMsg)
 
-
-UploadDevice *PropagateUploadFileTUS::prepareDevice(const quint64 &chunkSize)
-{
-    const QString localFileName = propagator()->fullLocalPath(_item->_file);
-    // If the file is currently locked, we want to retry the sync
-    // when it becomes available again.
-    if (FileSystem::isFileLocked(localFileName, FileSystem::LockMode::SharedRead)) {
-        Q_EMIT propagator()->seenLockedFile(localFileName, FileSystem::LockMode::SharedRead);
-        abortWithError(SyncFileItem::SoftError, tr("%1 the file is currently in use").arg(localFileName));
-        return nullptr;
-    }
-    auto device = std::make_unique<UploadDevice>(localFileName, _currentOffset, chunkSize);
-    if (!device->open(QIODevice::ReadOnly)) {
-        qCWarning(lcPropagateUploadTUS) << "Could not prepare upload device: " << device->errorString();
-
-        // Soft error because this is likely caused by the user modifying his files while syncing
-        abortWithError(SyncFileItem::SoftError, device->errorString());
-        return nullptr;
-    }
-    return device.release();
-}
-
-
-SimpleNetworkJob *PropagateUploadFileTUS::makeCreationWithUploadJob(QNetworkRequest *request, UploadDevice *device)
-{
-    Q_ASSERT(propagator()->account()->capabilities().tusSupport().extensions.contains(QStringLiteral("creation-with-upload")));
-
-    const auto checksumHeader = ChecksumHeader::parseChecksumHeader(_transmissionChecksumHeader);
-
-    QByteArrayList encodedMetaData;
-    auto addMetaData = [&encodedMetaData](const QByteArray &key, const QByteArray &value) { encodedMetaData << key + ' ' + value.toBase64(); };
-    addMetaData(QByteArrayLiteral("filename"), propagator()->fullRemotePath(_item->_file).toUtf8());
-    // in difference to the old protocol the algorithm and the value are space seperated
-    addMetaData(QByteArrayLiteral("checksum"), Utility::enumToString(checksumHeader.type()).toUtf8() + ' ' + checksumHeader.checksum());
-    addMetaData(QByteArrayLiteral("mtime"), QByteArray::number(static_cast<int64_t>(_item->_modtime)));
-
-    request->setRawHeader(QByteArrayLiteral("Upload-Metadata"), encodedMetaData.join(','));
-    request->setRawHeader(QByteArrayLiteral("Upload-Length"), QByteArray::number(_item->_size));
-    return new SimpleNetworkJob(propagator()->account(), propagator()->webDavUrl(), {}, "POST", device, *request, this);
-}
-
-QNetworkRequest PropagateUploadFileTUS::prepareRequest(const quint64 &chunkSize)
-{
-    QNetworkRequest request;
-    const auto headers = PropagateUploadCommon::headers();
-    for (auto it = headers.cbegin(); it != headers.cend(); ++it) {
-        request.setRawHeader(it.key(), it.value());
-    }
-
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/offset+octet-stream"));
-    request.setHeader(QNetworkRequest::ContentLengthHeader, QByteArray::number(chunkSize));
-    request.setRawHeader(uploadOffset(), QByteArray::number(_currentOffset));
-    setTusVersionHeader(request);
-    return request;
-}
 
 PropagateUploadFileTUS::PropagateUploadFileTUS(OwncloudPropagator *propagator, const SyncFileItemPtr &item)
     : PropagateUploadCommon(propagator, item)
@@ -117,97 +50,57 @@ void PropagateUploadFileTUS::doStartUpload()
     propagator()->_activeJobList.append(this);
 
     const auto info = propagator()->_journal->getUploadInfo(_item->_file);
-    if (info.validate(_item->_size, _item->_modtime, _item->_checksumHeader)) {
-        _location = info._url;
-        Q_ASSERT(_location.isValid());
-        auto job = new SimpleNetworkJob(propagator()->account(), _location, {}, "HEAD", nullptr, {}, this);
-        connect(job, &SimpleNetworkJob::finishedSignal, this, &PropagateUploadFileTUS::slotChunkFinished);
-        job->start();
-    } else {
-        startNextChunk();
-    }
-}
-
-void PropagateUploadFileTUS::startNextChunk()
-{
-    if (propagator()->_abortRequested)
-        return;
-
-    const quint64 chunkSize = [&] {
-        auto chunkSize = _item->_size - _currentOffset;
-        if (propagator()->account()->capabilities().tusSupport().max_chunk_size) {
-            chunkSize = std::min<qint64>(chunkSize, propagator()->account()->capabilities().tusSupport().max_chunk_size);
-        }
-        return chunkSize;
-    }();
-
-    QNetworkRequest req = prepareRequest(chunkSize);
-    UploadDevice *device = prepareDevice(chunkSize);
-    if (!device) {
+    const bool resume = info.validate(_item->_size, _item->_modtime, _item->_checksumHeader);
+    if (!resume && propagator()->_abortRequested) {
         return;
     }
 
-    SimpleNetworkJob *job;
-    if (_currentOffset != 0) {
-        qCDebug(lcPropagateUploadTUS) << "Starting to patch upload:" << propagator()->fullRemotePath(_item->_file);
-        job = new SimpleNetworkJob(propagator()->account(), _location, {}, "PATCH", device, req, this);
-    } else {
-        Q_ASSERT(_location.isEmpty());
-        qCDebug(lcPropagateUploadTUS) << "Starting creation with upload:" << propagator()->fullRemotePath(_item->_file);
-        job = makeCreationWithUploadJob(&req, device);
+    const QString localFileName = propagator()->fullLocalPath(_item->_file);
+    // If the file is currently locked, we want to retry the sync
+    // when it becomes available again.
+    if (FileSystem::isFileLocked(localFileName, FileSystem::LockMode::SharedRead)) {
+        Q_EMIT propagator()->seenLockedFile(localFileName, FileSystem::LockMode::SharedRead);
+        abortWithError(SyncFileItem::SoftError, tr("%1 the file is currently in use").arg(localFileName));
+        return;
+    }
+    auto device = std::make_unique<UploadDevice>(localFileName, 0, _item->_size);
+    if (!device->open(QIODevice::ReadOnly)) {
+        qCWarning(lcPropagateUploadTUS) << "Could not prepare upload device: " << device->errorString();
+
+        // Soft error because this is likely caused by the user modifying his files while syncing
+        abortWithError(SyncFileItem::SoftError, device->errorString());
+        return;
     }
 
-    job->setPriority(QNetworkRequest::LowPriority);
-    qCDebug(lcPropagateUploadTUS) << "Offset:" << _currentOffset << _currentOffset  / (_item->_size + 1) * 100
-                                  << "Chunk:" << chunkSize << chunkSize / (_item->_size + 1) * 100;
-
-    addChildJob(job);
-    connect(job, &SimpleNetworkJob::finishedSignal, this, &PropagateUploadFileTUS::slotChunkFinished);
-    job->addNewReplyHook([this](QNetworkReply *reply) {
-        connect(reply, &QNetworkReply::uploadProgress, this, [this](qint64 bytesSent, qint64) {
-            propagator()->reportProgress(*_item, _currentOffset + bytesSent);
-        });
-    });
-    job->start();
+    _tusJob = new TusUploadJob(propagator()->account(), propagator()->webDavUrl(), propagator()->fullRemotePath(_item->_file), std::move(device), _item->_size,
+        _item->_modtime, _transmissionChecksumHeader, this);
+    _tusJob->setHeaders(PropagateUploadCommon::headers());
+    if (resume) {
+        Q_ASSERT(info._url.isValid());
+        _tusJob->setResumeUrl(info._url);
+    }
+    connect(_tusJob, &TusUploadJob::requestStarted, this, [this](AbstractNetworkJob *job) { addChildJob(job); });
+    connect(_tusJob, &TusUploadJob::progress, this, [this](qint64 bytesSent, qint64) { propagator()->reportProgress(*_item, bytesSent); });
+    connect(_tusJob, &TusUploadJob::offsetConfirmed, this, &PropagateUploadFileTUS::slotOffsetConfirmed);
+    connect(_tusJob, &TusUploadJob::finished, this, &PropagateUploadFileTUS::slotUploadFinished);
+    _tusJob->start();
 }
 
-void PropagateUploadFileTUS::slotChunkFinished()
+void PropagateUploadFileTUS::recordRequest(AbstractNetworkJob *job)
 {
-    SimpleNetworkJob *job = qobject_cast<SimpleNetworkJob *>(sender());
-    Q_ASSERT(job);
     qCDebug(lcPropagateUploadTUS) << propagator()->fullRemotePath(_item->_file) << HttpLogger::requestVerb(*job->reply());
 
     _item->_httpErrorCode = job->reply()->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     _item->_responseTimeStamp = job->responseTimestamp();
     _item->_requestId = job->requestId();
+}
 
-    QNetworkReply::NetworkError err = job->reply()->error();
-    if (err != QNetworkReply::NoError) {
-        // try to get the offset if possible, only try once
-        if (err == QNetworkReply::TimeoutError && !_location.isEmpty() && HttpLogger::requestVerb(*job->reply())  != "HEAD")
-        {
-            qCWarning(lcPropagateUploadTUS) << propagator()->fullRemotePath(_item->_file) << "Encountered a timeout -> get progress for" << _location;
-            QNetworkRequest req;
-            setTusVersionHeader(req);
-            auto updateJob = new SimpleNetworkJob(propagator()->account(), propagator()->webDavUrl(), _location.path(), "HEAD", {}, req, this);
-            addChildJob(updateJob);
-            connect(updateJob, &SimpleNetworkJob::finishedSignal, this, &PropagateUploadFileTUS::slotChunkFinished);
-            updateJob->start();
-            return;
+void PropagateUploadFileTUS::slotOffsetConfirmed(qint64 offset)
+{
+    AbstractNetworkJob *job = _tusJob->lastRequest();
+    recordRequest(job);
 
-        }
-        commonErrorHandling(job);
-        return;
-    }
-
-    const qint64 offset = job->reply()->rawHeader(uploadOffset()).toLongLong();
     propagator()->reportProgress(*_item, offset);
-    _currentOffset = offset;
-    // first response after a POST request
-    if (_location.isEmpty()) {
-        _location = job->reply()->header(QNetworkRequest::LocationHeader).toUrl();
-    }
-
 
     _finished = offset == _item->_size;
 
@@ -215,6 +108,7 @@ void PropagateUploadFileTUS::slotChunkFinished()
     const QString fullFilePath(propagator()->fullLocalPath(_item->_file));
     if (!FileSystem::fileExists(fullFilePath)) {
         if (!_finished) {
+            _tusJob->abort();
             abortWithError(SyncFileItem::SoftError, tr("The local file was removed during sync."));
             return;
         } else {
@@ -226,6 +120,7 @@ void PropagateUploadFileTUS::slotChunkFinished()
     if (FileSystem::fileChanged(QFileInfo{fullFilePath}, _item->_size, _item->_modtime)) {
         propagator()->_anotherSyncNeeded = true;
         if (!_finished) {
+            _tusJob->abort();
             abortWithError(SyncFileItem::Message, fileChangedMessage());
             // FIXME:  the legacy code was retrying for a few seconds.
             //         and also checking that after the last chunk, and removed the file in case of INSTRUCTION_NEW
@@ -237,15 +132,31 @@ void PropagateUploadFileTUS::slotChunkFinished()
         if (HttpLogger::requestVerb(*job->reply()) == QByteArrayLiteral("POST")) {
             // add the new location
             auto info = _item->toUploadInfo();
-            info._url = _location;
+            info._url = _tusJob->uploadUrl();
             propagator()->_journal->setUploadInfo(_item->_file, info);
         }
-        startNextChunk();
+        // the job continues with the next chunk
+        if (propagator()->_abortRequested) {
+            _tusJob->abort();
+        }
+    }
+}
+
+void PropagateUploadFileTUS::slotUploadFinished()
+{
+    AbstractNetworkJob *job = _tusJob->lastRequest();
+    if (_tusJob->error() != QNetworkReply::NoError) {
+        if (!job) {
+            abortWithError(SyncFileItem::SoftError, _tusJob->errorString());
+            return;
+        }
+        recordRequest(job);
+        commonErrorHandling(job);
         return;
     }
 
     // ==== handling when the upload is finished:
-    const QString etag = getEtagFromReply(job->reply());
+    const QString etag = _tusJob->etag();
     const QByteArray remPerms = job->reply()->rawHeader("OC-Perm");
     if (!remPerms.isEmpty()) {
         _item->_remotePerm = RemotePermissions::fromServerString(QString::fromUtf8(remPerms));
@@ -269,7 +180,7 @@ void PropagateUploadFileTUS::slotChunkFinished()
     }
     _item->_remotePerm = RemotePermissions::fromServerString(QString::fromUtf8(job->reply()->rawHeader("Oc-Perm")));
     // the file id should only be empty for new files up- or downloaded
-    finalize(etag, job->reply()->rawHeader("OC-FileID"));
+    finalize(etag, _tusJob->fileId());
 }
 
 void PropagateUploadFileTUS::finalize(const QString &etag, const QByteArray &fileId)

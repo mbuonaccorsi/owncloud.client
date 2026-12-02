@@ -1,0 +1,711 @@
+/*
+ *    This software is in the public domain, furnished "as is", without technical
+ *    support, and with no warranty, express or implied, as to its usefulness for
+ *    any purpose.
+ *
+ */
+
+#include "common/syncjournaldb.h"
+#include "syncengine.h"
+#include "tusuploadjob.h"
+
+#include "testutils/syncenginetestutils.h"
+#include "testutils/testutils.h"
+
+#include <QtTest>
+
+using namespace OCC;
+using namespace std::chrono_literals;
+
+namespace {
+
+QVariantMap tusCapabilities(quint64 maxChunkSize)
+{
+    auto caps = TestUtils::testCapabilities();
+    caps[QStringLiteral("files")] = QVariantMap{{QStringLiteral("tus_support"),
+        QVariantMap{{QStringLiteral("version"), QStringLiteral("1.0.0")}, {QStringLiteral("resumable"), QStringLiteral("1.0.0")},
+            {QStringLiteral("extension"), QStringLiteral("creation,creation-with-upload")}, {QStringLiteral("max_chunk_size"), maxChunkSize}}}};
+    return caps;
+}
+
+QByteArray verbOf(QNetworkAccessManager::Operation op, const QNetworkRequest &request)
+{
+    switch (op) {
+    case QNetworkAccessManager::HeadOperation:
+        return QByteArrayLiteral("HEAD");
+    case QNetworkAccessManager::GetOperation:
+        return QByteArrayLiteral("GET");
+    case QNetworkAccessManager::PutOperation:
+        return QByteArrayLiteral("PUT");
+    case QNetworkAccessManager::PostOperation:
+        return QByteArrayLiteral("POST");
+    case QNetworkAccessManager::DeleteOperation:
+        return QByteArrayLiteral("DELETE");
+    default:
+        return request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+    }
+}
+
+/**
+ * A TUS server (creation-with-upload, PATCH, HEAD) on top of the fake remote tree. Uploads live at
+ * <account url>/tus/<n>; a finished upload becomes a file in the remote tree, as FakePutReply does.
+ * Every request it sees, TUS or not, goes to the log in a canonical form for golden comparisons.
+ */
+class FakeTusServer
+{
+public:
+    struct Upload
+    {
+        QString path;
+        qint64 length = 0;
+        qint64 mtime = 0;
+        QByteArray checksum;
+        QByteArray data;
+    };
+
+    FakeTusServer(FileInfo &remoteRoot, const QUrl &accountUrl, const QUrl &davUrl)
+        : _remoteRoot(remoteRoot)
+        , _accountUrl(accountUrl)
+        , _davUrl(davUrl)
+    {
+    }
+
+    /// Return the reply for a TUS request, or nullptr to let FakeAM handle it.
+    QNetworkReply *handle(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body, QObject *parent)
+    {
+        const QByteArray verb = verbOf(op, request);
+        // read the body here: the request log records its size, and the server keeps it
+        const QByteArray payload = body ? body->readAll() : QByteArray();
+        log.append(canonical(verb, request, payload));
+
+        if (verb == "POST" && request.url() == _davUrl) {
+            return create(op, request, payload, parent);
+        }
+        if (verb != "HEAD" && verb != "PATCH") {
+            return nullptr;
+        }
+        const QString location = request.url().toString();
+        if (!_uploads.contains(location)) {
+            return new FakeErrorReply(op, request, parent, 404);
+        }
+        if (verb == "HEAD") {
+            auto *reply = new FakePayloadReply(op, request, {}, parent);
+            reply->setRawHeader("Upload-Offset", QByteArray::number(_uploads[location].data.size()));
+            reply->setRawHeader("Upload-Length", QByteArray::number(_uploads[location].length));
+            reply->setRawHeader("Tus-Resumable", "1.0.0");
+            return reply;
+        }
+        if (patchOverride) {
+            if (auto *reply = patchOverride(op, request, parent)) {
+                return reply;
+            }
+        }
+        Upload &upload = _uploads[location];
+        if (request.rawHeader("Upload-Offset").toLongLong() != upload.data.size()) {
+            return new FakeErrorReply(op, request, parent, 409);
+        }
+        return accept(op, request, upload, payload, parent, 204);
+    }
+
+    /// The requests seen so far, canonical, with the given values replaced by names.
+    QStringList takeLog(const QMap<QString, QString> &names = {})
+    {
+        QStringList out;
+        for (QString line : std::as_const(log)) {
+            for (auto it = names.cbegin(); it != names.cend(); ++it) {
+                line.replace(it.key(), it.value());
+            }
+            out.append(line);
+        }
+        log.clear();
+        return out;
+    }
+
+    const QMap<QString, Upload> &uploads() const { return _uploads; }
+
+    QStringList log;
+    /// Accept at most this many bytes of each request body (a server reporting a short offset).
+    qint64 acceptLimit = -1;
+    /// Leave the etag out of the reply that completes an upload.
+    bool omitEtagOnCompletion = false;
+    /// Consulted for PATCH requests to a known upload; return a reply to replace the server's.
+    std::function<QNetworkReply *(QNetworkAccessManager::Operation, const QNetworkRequest &, QObject *)> patchOverride;
+
+private:
+    QString canonical(const QByteArray &verb, const QNetworkRequest &request, const QByteArray &payload) const
+    {
+        QString url = request.url().toString();
+        url.replace(_accountUrl.toString(), QStringLiteral("<account>"));
+        QStringList headers;
+        for (const auto &rawName : request.rawHeaderList()) {
+            // Qt reports header names in lower case, or as set, depending on the version
+            const QByteArray name = rawName.toLower();
+            if (name == "x-request-id") {
+                continue;
+            }
+            QString value = QString::fromUtf8(request.rawHeader(name));
+            if (name == "upload-metadata") {
+                QStringList decoded;
+                for (const auto &pair : request.rawHeader(name).split(',')) {
+                    const auto parts = pair.split(' ');
+                    decoded.append(QString::fromUtf8(parts.value(0)) + QLatin1Char(':') + QString::fromUtf8(QByteArray::fromBase64(parts.value(1))));
+                }
+                value = decoded.join(QLatin1Char(','));
+            }
+            headers.append(QString::fromUtf8(name) + QLatin1Char('=') + value);
+        }
+        headers.sort();
+        return QStringLiteral("%1 %2 [%3] body=%4").arg(QString::fromUtf8(verb), url, headers.join(QStringLiteral("; ")), QString::number(payload.size()));
+    }
+
+    QNetworkReply *create(QNetworkAccessManager::Operation op, const QNetworkRequest &request, const QByteArray &payload, QObject *parent)
+    {
+        Upload upload;
+        for (const auto &pair : request.rawHeader("Upload-Metadata").split(',')) {
+            const auto parts = pair.split(' ');
+            const QByteArray value = QByteArray::fromBase64(parts.value(1));
+            if (parts.value(0) == "filename") {
+                upload.path = QString::fromUtf8(value);
+            } else if (parts.value(0) == "mtime") {
+                upload.mtime = value.toLongLong();
+            } else if (parts.value(0) == "checksum") {
+                upload.checksum = value;
+            }
+        }
+        upload.length = request.rawHeader("Upload-Length").toLongLong();
+        const QString location = _accountUrl.toString() + QStringLiteral("/tus/%1").arg(++_lastId);
+        auto &stored = _uploads[location];
+        stored = upload;
+        auto *reply = accept(op, request, stored, payload, parent, 201);
+        reply->setRawHeader("Location", location.toUtf8());
+        return reply;
+    }
+
+    FakePayloadReply *accept(
+        QNetworkAccessManager::Operation op, const QNetworkRequest &request, Upload &upload, const QByteArray &payload, QObject *parent, int status)
+    {
+        upload.data.append(acceptLimit >= 0 ? payload.left(acceptLimit) : payload);
+        auto *reply = new FakePayloadReply(op, request, {}, parent);
+        reply->setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+        // the fake replies report no upload progress of their own; FakePayloadReply answers after 10 ms
+        QTimer::singleShot(0, reply, [reply, sent = payload.size()] { Q_EMIT reply->uploadProgress(sent, sent); });
+        reply->setRawHeader("Tus-Resumable", "1.0.0");
+        reply->setRawHeader("Upload-Offset", QByteArray::number(upload.data.size()));
+        if (upload.data.size() == upload.length) {
+            const QString path = upload.path.mid(upload.path.startsWith(QLatin1Char('/')) ? 1 : 0);
+            FileInfo *file = _remoteRoot.find(path);
+            const char contentChar = upload.data.isEmpty() ? 'W' : upload.data.at(0);
+            if (file) {
+                file->contentSize = upload.length;
+                file->contentChar = contentChar;
+            } else {
+                file = _remoteRoot.create(path, upload.length, contentChar);
+            }
+            file->fileSize = file->contentSize;
+            file->setLastModifiedFromSecondsUTC(upload.mtime);
+            _remoteRoot.find(path, /*invalidateEtags=*/true);
+            if (!omitEtagOnCompletion) {
+                reply->setRawHeader("OC-ETag", '"' + file->etag + '"');
+            }
+            reply->setRawHeader("OC-FileID", file->fileId);
+            reply->setRawHeader("OC-Perm", "RDNVW");
+        }
+        return reply;
+    }
+
+    FileInfo &_remoteRoot;
+    QUrl _accountUrl;
+    QUrl _davUrl;
+    QMap<QString, Upload> _uploads;
+    int _lastId = 0;
+};
+
+const QDateTime fixedMtime = QDateTime::fromSecsSinceEpoch(1700000000, QTimeZone::UTC);
+
+}
+
+class TestTusUploadJob : public QObject
+{
+    Q_OBJECT
+
+    /// A fake folder whose server speaks TUS with the given chunk limit; synced once unless asked not to.
+    std::unique_ptr<FakeFolder> tusFolder(quint64 maxChunkSize, std::unique_ptr<FakeTusServer> &server, bool sync = true)
+    {
+        auto folder = std::make_unique<FakeFolder>(FileInfo::A12_B12_C12_S12());
+        folder->account()->setCapabilities({folder->account()->url(), tusCapabilities(maxChunkSize)});
+        server = std::make_unique<FakeTusServer>(folder->remoteModifier(), folder->account()->url(), folder->account()->davUrl());
+        auto *srv = server.get();
+        folder->setServerOverride([srv, am = folder->account()->accessManager()](QNetworkAccessManager::Operation op, const QNetworkRequest &request,
+                                      QIODevice *body) { return srv->handle(op, request, body, am); });
+        if (sync && !folder->syncOnce()) {
+            return nullptr;
+        }
+        server->log.clear();
+        return folder;
+    }
+
+    /// A job uploading @p content as "A/new" (metadata filename "/A/new").
+    static TusUploadJob *makeJob(FakeFolder &folder, const QByteArray &content, QObject *parent)
+    {
+        auto device = std::make_unique<QBuffer>();
+        device->setData(content);
+        auto *job = new TusUploadJob(
+            folder.account(), folder.account()->davUrl(), QStringLiteral("/A/new"), std::move(device), content.size(), 1700000000, "SHA1:abc", parent);
+        job->setHeaders({{"X-OC-Mtime", "1700000000"}});
+        return job;
+    }
+
+    static QNetworkReply *dropConnection(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent)
+    {
+        auto *reply = new FakeErrorReply(op, request, parent, 0);
+        reply->setError(QNetworkReply::RemoteHostClosedError, QStringLiteral("dropped"));
+        return reply;
+    }
+
+    static QStringList offsets(const QSignalSpy &spy)
+    {
+        QStringList out;
+        for (const auto &args : spy) {
+            out.append(QString::number(args.at(0).toLongLong()));
+        }
+        return out;
+    }
+
+    // the requests of a ten-byte upload as "A/tus" in chunks of four bytes, as PropagateUploadFileTUS sends them
+    const QString goldenDiscovery = QStringLiteral("PROPFIND <account>/remote.php/dav/files/admin/ [depth=1; prefer=return=minimal] body=467");
+    const QString goldenPost = QStringLiteral(
+        "POST <account>/remote.php/dav/files/admin/ [content-length=4; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
+        "upload-length=10; upload-metadata=filename:/A/tus,checksum:DUMMY_FOR_TESTS 0x1,mtime:1700000000; upload-offset=0; x-oc-mtime=1700000000] body=4");
+    const QString goldenPatch4 =
+        QStringLiteral("PATCH <account>/tus/1 [content-length=4; content-type=application/offset+octet-stream; tus-resumable=1.0.0; upload-offset=4; "
+                       "x-oc-mtime=1700000000] body=4");
+    const QString goldenPatch8 =
+        QStringLiteral("PATCH <account>/tus/1 [content-length=2; content-type=application/offset+octet-stream; tus-resumable=1.0.0; upload-offset=8; "
+                       "x-oc-mtime=1700000000] body=2");
+
+    /// The journal holds what the server reported for @p path.
+    static void verifyRecord(FakeFolder &fakeFolder, const QString &path)
+    {
+        SyncJournalFileRecord record;
+        QVERIFY(fakeFolder.syncJournal()->getFileRecord(path, record));
+        const FileInfo *remote = fakeFolder.currentRemoteState().find(path);
+        QVERIFY(remote);
+        QCOMPARE(record._etag, remote->etag);
+        QCOMPARE(record._fileId, remote->fileId);
+        QVERIFY(!record._remotePerm.isNull());
+    }
+
+private Q_SLOTS:
+    /*
+     * Golden requests of PropagateUploadFileTUS. The expected lines were recorded from the
+     * implementation before the TUS sequence moved into TusUploadJob, which must not change a
+     * byte on the wire.
+     */
+    void testPropagatorGoldenNewFileChunked()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        fakeFolder->localModifier().insert(QStringLiteral("A/tus"), 10_B, 'T');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/tus"), fixedMtime);
+        QVERIFY(fakeFolder->applyLocalModificationsAndSync());
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
+        QCOMPARE(server->takeLog(), (QStringList{goldenDiscovery, goldenPost, goldenPatch4, goldenPatch8}));
+        verifyRecord(*fakeFolder, QStringLiteral("A/tus"));
+        QVERIFY(!fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
+    }
+
+    void testPropagatorGoldenModifiedFile()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server);
+        QVERIFY(fakeFolder);
+        const QString etag = QString::fromUtf8(fakeFolder->remoteModifier().find(QStringLiteral("A/a1"))->etag);
+        fakeFolder->localModifier().setContents(QStringLiteral("A/a1"), 5_B, 'M');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/a1"), fixedMtime);
+        QVERIFY(fakeFolder->applyLocalModificationsAndSync());
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
+        QCOMPARE(server->takeLog({{etag, QStringLiteral("<etag a1>")}}),
+            (QStringList{goldenDiscovery,
+                QStringLiteral("POST <account>/remote.php/dav/files/admin/ [content-length=5; content-type=application/offset+octet-stream; "
+                               "if-match=\"<etag a1>\"; tus-resumable=1.0.0; upload-length=5; "
+                               "upload-metadata=filename:/A/a1,checksum:DUMMY_FOR_TESTS 0x1,mtime:1700000000; upload-offset=0; "
+                               "x-oc-mtime=1700000000] body=5")}));
+        verifyRecord(*fakeFolder, QStringLiteral("A/a1"));
+    }
+
+    void testPropagatorGoldenResumeFromJournal()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        fakeFolder->localModifier().insert(QStringLiteral("A/tus"), 10_B, 'T');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/tus"), fixedMtime);
+        // the second PATCH drops the connection
+        int patches = 0;
+        server->patchOverride = [&patches](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            return ++patches == 2 ? dropConnection(op, request, parent) : nullptr;
+        };
+        QVERIFY(!fakeFolder->applyLocalModificationsAndSync());
+        const auto info = fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"));
+        QVERIFY(info._valid);
+        QCOMPARE(info._url.toString(), fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+        QCOMPARE(server->takeLog(), (QStringList{goldenDiscovery, goldenPost, goldenPatch4, goldenPatch8}));
+
+        fakeFolder->syncJournal()->wipeErrorBlacklist();
+        QVERIFY(fakeFolder->syncOnce());
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
+        QVERIFY(!fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
+        QCOMPARE(server->takeLog(), (QStringList{goldenDiscovery, QStringLiteral("HEAD <account>/tus/1 [] body=0"), goldenPatch8}));
+        verifyRecord(*fakeFolder, QStringLiteral("A/tus"));
+    }
+
+    void testPropagatorGoldenNoEtagOnCompletion()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server);
+        QVERIFY(fakeFolder);
+        server->omitEtagOnCompletion = true;
+        fakeFolder->localModifier().insert(QStringLiteral("A/tus"), 10_B, 'T');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/tus"), fixedMtime);
+        QVERIFY(fakeFolder->applyLocalModificationsAndSync());
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
+        QCOMPARE(server->takeLog(),
+            (QStringList{goldenDiscovery,
+                QStringLiteral("POST <account>/remote.php/dav/files/admin/ [content-length=10; content-type=application/offset+octet-stream; "
+                               "tus-resumable=1.0.0; upload-length=10; upload-metadata=filename:/A/tus,checksum:DUMMY_FOR_TESTS 0x1,mtime:1700000000; "
+                               "upload-offset=0; x-oc-mtime=1700000000] body=10"),
+                QStringLiteral("PROPFIND <account>/remote.php/dav/files/admin/A/tus [depth=0; prefer=return=minimal] body=193")}));
+        SyncJournalFileRecord record;
+        QVERIFY(fakeFolder->syncJournal()->getFileRecord(QStringLiteral("A/tus"), record));
+        QCOMPARE(record._etag, fakeFolder->currentRemoteState().find(QStringLiteral("A/tus"))->etag);
+    }
+
+    void testPropagatorGoldenTimeout()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        fakeFolder->localModifier().insert(QStringLiteral("A/tus"), 10_B, 'T');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/tus"), fixedMtime);
+        int patches = 0;
+        server->patchOverride = [&patches](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            if (++patches == 1) {
+                auto *reply = new FakeErrorReply(op, request, parent, 0);
+                reply->setError(QNetworkReply::TimeoutError, QStringLiteral("timed out"));
+                return reply;
+            }
+            return nullptr;
+        };
+        QVERIFY(!fakeFolder->applyLocalModificationsAndSync());
+        // The offset query after a timeout goes to the dav URL plus the upload URL's path, as it
+        // always did; this server doesn't know that URL, so the upload fails.
+        QCOMPARE(server->takeLog(),
+            (QStringList{goldenDiscovery, goldenPost, goldenPatch4,
+                QStringLiteral("HEAD <account>/remote.php/dav/files/admin/owncloud/tus/1 [tus-resumable=1.0.0] body=0")}));
+    }
+
+    void testPropagatorGoldenFileChangedDuringUpload()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        fakeFolder->localModifier().insert(QStringLiteral("A/tus"), 10_B, 'T');
+        fakeFolder->localModifier().setModTime(QStringLiteral("A/tus"), fixedMtime);
+        // the file grows while the first PATCH is on the way: the upload stops after it
+        const QString localFile = fakeFolder->localPath() + QStringLiteral("A/tus");
+        server->patchOverride = [localFile](QNetworkAccessManager::Operation, const QNetworkRequest &, QObject *) -> QNetworkReply * {
+            QFile file(localFile);
+            if (file.size() == 10 && file.open(QIODevice::Append)) {
+                file.write("more");
+            }
+            return nullptr;
+        };
+        // a message, not an error: the next sync picks the file up again
+        QVERIFY(fakeFolder->applyLocalModificationsAndSync());
+        QCOMPARE(server->takeLog(), (QStringList{goldenDiscovery, goldenPost, goldenPatch4}));
+        QTest::qWait(50);
+        QVERIFY(server->log.isEmpty());
+        QCOMPARE(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._url.toString(),
+            fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+    }
+
+    void testCreateAndChunkedUpload()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        const QByteArray content = QByteArrayLiteral("0123456789");
+        auto *job = makeJob(*fakeFolder, content, fakeFolder.get());
+        QSignalSpy started(job, &TusUploadJob::requestStarted);
+        QSignalSpy confirmed(job, &TusUploadJob::offsetConfirmed);
+        QSignalSpy progress(job, &TusUploadJob::progress);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+
+        QCOMPARE(job->error(), QNetworkReply::NoError);
+        QCOMPARE(offsets(confirmed), (QStringList{QStringLiteral("4"), QStringLiteral("8"), QStringLiteral("10")}));
+        QCOMPARE(started.count(), 3);
+        QCOMPARE(job->offset(), qint64(10));
+        QCOMPARE(job->uploadUrl().toString(), fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+        QCOMPARE(job->httpStatusCode(), 204);
+
+        const FileInfo *file = fakeFolder->currentRemoteState().find(QStringLiteral("A/new"));
+        QVERIFY(file);
+        QCOMPARE(server->uploads().first().data, content);
+        QCOMPARE(file->lastModifiedInSecondsUTC(), qint64(1700000000));
+        QCOMPARE(job->etag(), QString::fromUtf8(file->etag));
+        QCOMPARE(job->fileId(), file->fileId);
+
+        // progress per chunk: offset plus the bytes sent, of the total
+        QVERIFY(!progress.isEmpty());
+        QCOMPARE(progress.last().at(0).toLongLong(), qint64(10));
+        QCOMPARE(progress.last().at(1).toLongLong(), qint64(10));
+
+        QCOMPARE(server->takeLog(),
+            (QStringList{QStringLiteral("POST <account>/remote.php/dav/files/admin/ [content-length=4; content-type=application/offset+octet-stream; "
+                                        "tus-resumable=1.0.0; upload-length=10; upload-metadata=filename:/A/new,checksum:SHA1 abc,mtime:1700000000; "
+                                        "upload-offset=0; x-oc-mtime=1700000000] body=4"),
+                QStringLiteral("PATCH <account>/tus/1 [content-length=4; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
+                               "upload-offset=4; x-oc-mtime=1700000000] body=4"),
+                QStringLiteral("PATCH <account>/tus/1 [content-length=2; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
+                               "upload-offset=8; x-oc-mtime=1700000000] body=2")}));
+    }
+
+    void testSingleRequestWithoutChunkLimit()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server, false);
+        QVERIFY(fakeFolder);
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(job->error(), QNetworkReply::NoError);
+        QCOMPARE(job->httpStatusCode(), 201);
+        const auto log = server->takeLog();
+        QCOMPARE(log.size(), 1);
+        QVERIFY(log.first().startsWith(QLatin1String("POST ")));
+        QVERIFY(log.first().endsWith(QLatin1String("body=10")));
+    }
+
+    void testEmptyFile()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        auto *job = makeJob(*fakeFolder, QByteArray(), fakeFolder.get());
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(job->error(), QNetworkReply::NoError);
+        QCOMPARE(job->offset(), qint64(0));
+        const auto log = server->takeLog();
+        QCOMPARE(log.size(), 1);
+        QVERIFY(log.first().startsWith(QLatin1String("POST ")));
+        QVERIFY(log.first().contains(QLatin1String("upload-length=0")));
+        QVERIFY(log.first().endsWith(QLatin1String("body=0")));
+        QVERIFY(fakeFolder->currentRemoteState().find(QStringLiteral("A/new")));
+    }
+
+    void testResumeAfterDroppedPatch()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        const QByteArray content = QByteArrayLiteral("0123456789");
+        int patches = 0;
+        server->patchOverride = [&patches](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            return ++patches == 1 ? dropConnection(op, request, parent) : nullptr;
+        };
+
+        auto *first = makeJob(*fakeFolder, content, fakeFolder.get());
+        QSignalSpy firstFinished(first, &TusUploadJob::finished);
+        first->start();
+        QVERIFY(firstFinished.wait());
+        QCOMPARE(firstFinished.count(), 1);
+        QCOMPARE(first->error(), QNetworkReply::RemoteHostClosedError);
+        QVERIFY(first->lastRequest());
+        QCOMPARE(first->offset(), qint64(4));
+        const QUrl uploadUrl = first->uploadUrl();
+        QCOMPARE(uploadUrl.toString(), fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+        server->takeLog();
+
+        // a new job, as after a restart: the stored URL, the offset from the server
+        auto *second = makeJob(*fakeFolder, content, fakeFolder.get());
+        second->setResumeUrl(uploadUrl);
+        QSignalSpy confirmed(second, &TusUploadJob::offsetConfirmed);
+        QSignalSpy secondFinished(second, &TusUploadJob::finished);
+        second->start();
+        QVERIFY(secondFinished.wait());
+        QCOMPARE(second->error(), QNetworkReply::NoError);
+        QCOMPARE(offsets(confirmed), (QStringList{QStringLiteral("4"), QStringLiteral("8"), QStringLiteral("10")}));
+        QCOMPARE(second->uploadUrl(), uploadUrl);
+        QCOMPARE(server->uploads().size(), 1);
+        QCOMPARE(server->uploads().first().data, content);
+        QVERIFY(fakeFolder->currentRemoteState().find(QStringLiteral("A/new")));
+        QCOMPARE(server->takeLog(),
+            (QStringList{QStringLiteral("HEAD <account>/tus/1 [] body=0"),
+                QStringLiteral("PATCH <account>/tus/1 [content-length=4; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
+                               "upload-offset=4; x-oc-mtime=1700000000] body=4"),
+                QStringLiteral("PATCH <account>/tus/1 [content-length=2; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
+                               "upload-offset=8; x-oc-mtime=1700000000] body=2")}));
+    }
+
+    void testResumeOfAnUploadTheServerHoldsNothingOf()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server, false);
+        QVERIFY(fakeFolder);
+        const QByteArray content = QByteArrayLiteral("0123456789");
+        // the creation POST carried no bytes the server kept
+        server->acceptLimit = 0;
+        auto *first = makeJob(*fakeFolder, content, fakeFolder.get());
+        connect(first, &TusUploadJob::offsetConfirmed, first, &TusUploadJob::abort);
+        first->start();
+        QTRY_COMPARE(server->log.size(), 1);
+        QTRY_VERIFY(!first->uploadUrl().isEmpty());
+        QCOMPARE(first->offset(), qint64(0));
+        server->acceptLimit = -1;
+        server->takeLog();
+
+        auto *second = makeJob(*fakeFolder, content, fakeFolder.get());
+        second->setResumeUrl(first->uploadUrl());
+        QSignalSpy finished(second, &TusUploadJob::finished);
+        second->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(second->error(), QNetworkReply::NoError);
+        QCOMPARE(server->uploads().first().data, content);
+        const auto log = server->takeLog();
+        QCOMPARE(log.size(), 2);
+        QVERIFY(log.at(1).startsWith(QLatin1String("PATCH <account>/tus/1 ")));
+        QVERIFY(log.at(1).contains(QLatin1String("upload-offset=0")));
+    }
+
+    void testServerReportsShorterOffset()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server, false);
+        QVERIFY(fakeFolder);
+        const QByteArray content = QByteArrayLiteral("0123456789");
+        server->acceptLimit = 3;
+        auto *job = makeJob(*fakeFolder, content, fakeFolder.get());
+        QSignalSpy confirmed(job, &TusUploadJob::offsetConfirmed);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(job->error(), QNetworkReply::NoError);
+        // each request continues from what the server holds, not from what was sent
+        QCOMPARE(offsets(confirmed), (QStringList{QStringLiteral("3"), QStringLiteral("6"), QStringLiteral("9"), QStringLiteral("10")}));
+        QCOMPARE(server->uploads().first().data, content);
+        const auto log = server->takeLog();
+        QCOMPARE(log.size(), 4);
+        QVERIFY(log.at(1).contains(QLatin1String("upload-offset=3")) && log.at(1).endsWith(QLatin1String("body=7")));
+        QVERIFY(log.at(3).contains(QLatin1String("upload-offset=9")) && log.at(3).endsWith(QLatin1String("body=1")));
+    }
+
+    void testOffsetConflict()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        server->patchOverride = [](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            return new FakeErrorReply(op, request, parent, 409);
+        };
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(finished.count(), 1);
+        QVERIFY(job->error() != QNetworkReply::NoError);
+        QCOMPARE(job->httpStatusCode(), 409);
+        QVERIFY(!job->errorString().isEmpty());
+        // the last offset the server confirmed, to resume from
+        QCOMPARE(job->offset(), qint64(4));
+        QVERIFY(job->etag().isEmpty());
+    }
+
+    void testAbort()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        QPointer<QNetworkReply> hanging;
+        server->patchOverride = [&hanging](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            hanging = new FakeHangingReply(op, request, parent);
+            return hanging;
+        };
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QTRY_VERIFY(hanging);
+        job->abort();
+        QVERIFY(hanging->isFinished());
+        QCOMPARE(hanging->error(), QNetworkReply::OperationCanceledError);
+        QTest::qWait(50);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(server->log.size(), 2);
+    }
+
+    void testAbortBetweenChunks()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        connect(job, &TusUploadJob::offsetConfirmed, job, &TusUploadJob::abort);
+        QSignalSpy confirmed(job, &TusUploadJob::offsetConfirmed);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QTRY_COMPARE(confirmed.count(), 1);
+        QTest::qWait(50);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(server->log.size(), 1);
+        QCOMPARE(job->offset(), qint64(4));
+    }
+
+    void testRequestCancelledFromOutside()
+    {
+        // what PropagateUploadCommon::abortNetworkJobs does with the requests it tracks
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        bool patchSeen = false;
+        server->patchOverride = [&patchSeen](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            patchSeen = true;
+            return new FakeHangingReply(op, request, parent);
+        };
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        QPointer<AbstractNetworkJob> request;
+        connect(job, &TusUploadJob::requestStarted, this, [&request](AbstractNetworkJob *started) { request = started; });
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QTRY_VERIFY(patchSeen);
+        QVERIFY(request);
+        request->abort();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(job->error(), QNetworkReply::OperationCanceledError);
+    }
+
+    void testDeletingARunningJob()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        QPointer<QNetworkReply> hanging;
+        server->patchOverride = [&hanging](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            hanging = new FakeHangingReply(op, request, parent);
+            return hanging;
+        };
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get());
+        job->start();
+        QTRY_VERIFY(hanging);
+        delete job;
+        QVERIFY(!hanging || hanging->isFinished());
+        QTest::qWait(20);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestTusUploadJob)
+#include "testtusuploadjob.moc"
