@@ -3,18 +3,24 @@
 
 #include "transfermanager.h"
 
+#include "itemstore.h"
 #include "remotelisting.h"
 
 #include "abstractnetworkjob.h"
 #include "account.h"
+#include "capabilities.h"
 #include "common/checksums.h"
 #include "common/utility.h"
 #include "creds/abstractcredentials.h"
+#include "httplogger.h"
+#include "networkjobs.h"
 #include "propagatedownload.h"
 #include "propagatorjobs.h"
 #include "putfilejob.h"
+#include "tusuploadjob.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QFile>
 #include <QFutureWatcher>
 #include <QLoggingCategory>
@@ -231,6 +237,13 @@ private:
     std::function<void()> _newReplyHook;
 };
 
+/// The ReplyTracker of one request of a TusUploadJob, fed from the request's reply hook.
+class RequestTracker : public ReplyTracker
+{
+public:
+    void track(QNetworkReply *reply) { replyCreated(reply); }
+};
+
 template <typename Job>
 class TrackedJob : public Job, public ReplyTracker
 {
@@ -266,6 +279,65 @@ protected:
 
 private:
     qint64 _limit = std::numeric_limits<qint64>::max();
+};
+
+/** size bytes from start of the file behind a descriptor, read with pread(): one chunk of a TUS upload.
+ *
+ * Owns its descriptor, a duplicate of the upload's, and closes it in close(). Open it unbuffered,
+ * so that pos() inside readData() is the offset in the chunk.
+ */
+class ChunkDevice : public QIODevice
+{
+public:
+    ChunkDevice(int fd, qint64 start, qint64 size)
+        : _fd(fd)
+        , _start(start)
+        , _size(size)
+    {
+    }
+    ~ChunkDevice() override { closeDescriptor(); }
+
+    bool isSequential() const override { return false; }
+    qint64 size() const override { return _size; }
+    void close() override
+    {
+        QIODevice::close();
+        closeDescriptor();
+    }
+
+protected:
+    qint64 readData(char *data, qint64 maxlen) override
+    {
+        const qint64 wanted = std::min(maxlen, _size - pos());
+        if (wanted <= 0) {
+            return 0;
+        }
+        while (true) {
+            const ssize_t n = ::pread(_fd, data, static_cast<size_t>(wanted), _start + pos());
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                // shorter than when the chunk was cut: the file shrank
+                setErrorString(n < 0 ? QString::fromLocal8Bit(strerror(errno)) : QStringLiteral("unexpected end of file"));
+                return -1;
+            }
+            return n;
+        }
+    }
+    qint64 writeData(const char *, qint64) override { return -1; }
+
+private:
+    void closeDescriptor()
+    {
+        if (_fd >= 0) {
+            ::close(std::exchange(_fd, -1));
+        }
+    }
+
+    int _fd;
+    qint64 _start;
+    qint64 _size;
 };
 
 /// What tells a changed source file: its size and modification time (nanoseconds).
@@ -335,6 +407,11 @@ std::chrono::seconds uploadTimeout(std::chrono::seconds timeout, qint64 size)
     return std::max(timeout, std::min<std::chrono::seconds>(forSize, 30min));
 }
 
+qint64 nowSecs()
+{
+    return QDateTime::currentSecsSinceEpoch();
+}
+
 }
 
 struct TransferManager::Result
@@ -386,6 +463,24 @@ struct TransferManager::Transfer
     QPointer<QFutureWatcher<QByteArray>> hashWatcher;
     /// the descriptor once the PUTFileJob owns it (its child; outlives the job's own destructor)
     QPointer<QFile> device;
+
+    // TUS uploads; source keeps the descriptor, each chunk reads a duplicate
+    /// the target's parent item, for the upload row; empty: not resumable
+    QString parentId;
+    /// the upload row is read from and written to the store
+    bool resumable = false;
+    /// the fingerprint and the state of the upload on the server; offset is the highest one confirmed
+    std::optional<UploadRow> tusRow;
+    /// not parented: deleted later, as complete() may run inside its signals
+    QPointer<TusUploadJob> tus;
+    /// the current TusUploadJob was started with the row's upload URL
+    bool tusResumed = false;
+    /// the chunk the current request sends (that request's child)
+    QPointer<QIODevice> chunk;
+    /// the current request's reply; replyTracker points here
+    std::unique_ptr<RequestTracker> tusTracker;
+    /// the device factory found the source changed
+    bool sourceChanged = false;
 
     /// the running DownloadJob or UploadJob
     QPointer<AbstractNetworkJob> job;
@@ -454,6 +549,12 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
 void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
     bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion)
 {
+    upload(account, davUrl, relPath, QString(), fd, mtime, std::move(ifMatchEtag), ifNoneMatchAny, transferId, std::move(completion));
+}
+
+void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, const QString &parentId, int fd, qint64 mtime,
+    std::optional<QString> ifMatchEtag, bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion)
+{
     Q_ASSERT(completion);
     if (ifNoneMatchAny && ifMatchEtag && !ifMatchEtag->isEmpty()) {
         qCWarning(lcFpTransfers) << "Upload" << transferId << relPath << "asked for both If-Match and If-None-Match";
@@ -502,6 +603,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
         upload->ifMatchEtag = ifMatchEtag;
     }
     upload->ifNoneMatchAny = ifNoneMatchAny;
+    upload->parentId = parentId;
     upload->uploadCompletion = std::move(completion);
     upload->source = std::move(file);
     enqueue(std::move(upload));
@@ -546,6 +648,19 @@ void TransferManager::abortAll(const Error &error)
         if (auto transfer = find(serial)) {
             complete(transfer, error);
         }
+    }
+}
+
+void TransferManager::setResumeStore(ItemStore *store, const QString &spaceId)
+{
+    _store = store;
+    _spaceId = spaceId;
+    if (!_store) {
+        return;
+    }
+    const int pruned = _store->pruneUploads(nowSecs() - std::chrono::duration_cast<std::chrono::seconds>(UploadRowLifetime).count());
+    if (pruned > 0) {
+        qCInfo(lcFpTransfers) << "Dropped" << pruned << "upload rows older than" << UploadRowLifetime.count() << "hours";
     }
 }
 
@@ -708,7 +823,25 @@ void TransferManager::onHashed(Transfer *upload)
         return;
     }
     upload->checksumHeader = ChecksumHeader(upload->checksumType, checksum).makeChecksumHeader();
-    startPut(upload);
+    if (usesTus(upload)) {
+        startTus(upload);
+    } else {
+        startPut(upload);
+    }
+}
+
+bool TransferManager::usesTus(const Transfer *upload) const
+{
+    // If-Match stays on PUT: see upload()
+    if (!upload->account || upload->ifMatchEtag || upload->checksumHeader.isEmpty() || upload->mtime <= 0) {
+        return false;
+    }
+    const auto &tus = upload->account->capabilities().tusSupport();
+    if (!tus.isValid() || !tus.extensions.contains(QStringLiteral("creation-with-upload"))) {
+        return false;
+    }
+    const qint64 chunkSize = tus.max_chunk_size > 0 ? static_cast<qint64>(tus.max_chunk_size) : DefaultTusChunkSize;
+    return upload->size > chunkSize;
 }
 
 void TransferManager::startPut(Transfer *upload)
@@ -784,6 +917,363 @@ void TransferManager::startPut(Transfer *upload)
     job->start();
 }
 
+void TransferManager::startTus(Transfer *upload)
+{
+    if (!upload->account) {
+        complete(upload, {ErrorCode::ServerUnreachable, tr("The account was deleted before the transfer could start"), {}});
+        return;
+    }
+    if (!sourceUnchanged(upload, upload->source->handle())) {
+        return;
+    }
+
+    UploadRow row;
+    row.spaceId = _spaceId;
+    row.parentId = upload->parentId;
+    row.name = upload->relPath.section(QLatin1Char('/'), -1);
+    row.size = upload->size;
+    row.mtime = upload->mtime;
+    row.checksum = upload->checksumHeader;
+
+    // another upload to the same target owns its row: this one is not resumable
+    const bool inUse = std::any_of(_running.cbegin(), _running.cend(), [&](const auto &other) {
+        return other.get() != upload && other->resumable && other->tusRow && other->tusRow->spaceId == row.spaceId && other->tusRow->parentId == row.parentId
+            && other->tusRow->name == row.name;
+    });
+    upload->resumable = _store && !upload->parentId.isEmpty() && !inUse;
+
+    bool resume = false;
+    if (upload->resumable) {
+        if (auto stored = _store->upload(row.spaceId, row.parentId, row.name)) {
+            const bool sameContent = stored->size == row.size && stored->mtime == row.mtime && stored->checksum == row.checksum;
+            const bool expired = stored->created < nowSecs() - std::chrono::duration_cast<std::chrono::seconds>(UploadRowLifetime).count();
+            if (sameContent && !expired && stored->uploadUrl.isValid()) {
+                qCInfo(lcFpTransfers) << "Resuming the upload of" << upload->transferId << upload->relPath << "from" << stored->offset << "bytes";
+                row = *stored;
+                resume = true;
+            } else {
+                qCInfo(lcFpTransfers) << "Dropping the upload row of" << upload->relPath << (expired ? "(expired)" : "(other content)");
+                if (!_store->removeUpload(row.spaceId, row.parentId, row.name)) {
+                    qCWarning(lcFpTransfers) << "Could not remove the upload row of" << upload->relPath;
+                }
+            }
+        }
+    }
+    upload->tusRow = row;
+    startTusJob(upload, resume);
+}
+
+void TransferManager::startTusJob(Transfer *upload, bool resume)
+{
+    const QPointer<TransferManager> self(this);
+    const quint64 serial = upload->serial;
+    // called by the job right before each POST and PATCH; never completes the transfer itself (the job is on the stack)
+    auto chunkFactory = [self, serial](qint64 offset, qint64 size, QString *error) -> std::unique_ptr<QIODevice> {
+        Transfer *upload = self ? self->find(serial) : nullptr;
+        if (!upload || !upload->source || !upload->source->isOpen()) {
+            *error = TransferManager::tr("The transfer was cancelled");
+            return nullptr;
+        }
+        const auto state = sourceStateOf(upload->source->handle());
+        if (!state || !(*state == upload->sourceState)) {
+            qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "changed since its checksum was taken";
+            upload->sourceChanged = true;
+            *error = TransferManager::tr("The file changed while it was being uploaded");
+            return nullptr;
+        }
+        const int fd = ::dup(upload->source->handle());
+        if (fd < 0) {
+            *error = TransferManager::tr("Could not read the file to upload: %1").arg(QString::fromLocal8Bit(strerror(errno)));
+            return nullptr;
+        }
+        auto chunk = std::make_unique<ChunkDevice>(fd, offset, size);
+        if (!chunk->open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
+            *error = TransferManager::tr("Could not read the file to upload: %1").arg(chunk->errorString());
+            return nullptr;
+        }
+        upload->chunk = chunk.get();
+        return chunk;
+    };
+
+    // not parented to us: a completion may destroy us while the job is inside its own signal
+    auto tus = new TusUploadJob(upload->account, upload->davUrl, upload->relPath, chunkFactory, upload->size, upload->mtime, upload->checksumHeader);
+    QMap<QByteArray, QByteArray> headers;
+    // as PropagateUploadCommon::headers(); TusUploadJob also sends it as metadata
+    headers[QByteArrayLiteral("X-OC-Mtime")] = QByteArray::number(upload->mtime);
+    if (upload->ifNoneMatchAny) {
+        // only if nothing has the name: checked when the upload is created
+        headers[QByteArrayLiteral("If-None-Match")] = QByteArrayLiteral("*");
+    }
+    tus->setHeaders(headers);
+    if (resume) {
+        tus->setResumeUrl(upload->tusRow->uploadUrl);
+    }
+    upload->tus = tus;
+    upload->tusResumed = resume;
+
+    // upload stays valid while connected: complete() disconnects before destroying it
+    connect(tus, &TusUploadJob::requestStarted, this, [this, upload, tus](AbstractNetworkJob *request) {
+        const JobCallbackScope scope(this, tus);
+        onTusRequestStarted(upload, request);
+    });
+    connect(tus, &TusUploadJob::offsetConfirmed, this, [this, upload, tus](qint64 offset) {
+        const JobCallbackScope scope(this, tus);
+        onTusOffsetConfirmed(upload, offset);
+    });
+    connect(tus, &TusUploadJob::progress, this, [this, upload, tus](qint64 done, qint64 total) {
+        const JobCallbackScope scope(this, tus);
+        if (upload->watchdog) {
+            upload->watchdog->start();
+        }
+        Q_EMIT progress(upload->transferId, done, total);
+    });
+    connect(tus, &TusUploadJob::finished, this, [this, upload, tus] {
+        const JobCallbackScope scope(this, tus);
+        onTusFinished(upload);
+    });
+    if (!upload->watchdog) {
+        watchTransfer(upload, uploadTimeout(_timeout, upload->size));
+    }
+
+    qCInfo(lcFpTransfers) << (resume ? "Resuming" : "Uploading") << upload->transferId << upload->relPath << upload->size << "bytes with TUS"
+                          << upload->checksumHeader;
+    // may complete the transfer and destroy us
+    tus->start();
+}
+
+void TransferManager::onTusRequestStarted(Transfer *upload, AbstractNetworkJob *request)
+{
+    const auto timeout = uploadTimeout(_timeout, upload->size);
+    request->setTimeout(timeout);
+    upload->job = request;
+    upload->tusTracker = std::make_unique<RequestTracker>();
+    upload->replyTracker = upload->tusTracker.get();
+    if (upload->watchdog) {
+        upload->watchdog->start();
+    }
+
+    auto simpleJob = qobject_cast<SimpleNetworkJob *>(request);
+    Q_ASSERT(simpleJob);
+    if (!simpleJob) {
+        return;
+    }
+    const QPointer<TransferManager> self(this);
+    const quint64 serial = upload->serial;
+    const QPointer<TusUploadJob> tus = upload->tus;
+    // a hook can't be removed: it finds the transfer anew, and ignores a request that isn't its current one
+    simpleJob->addNewReplyHook([self, serial, request, tus](QNetworkReply *reply) {
+        Transfer *upload = self ? self->find(serial) : nullptr;
+        if (!upload || upload->job != request || !upload->tusTracker) {
+            return;
+        }
+        const JobCallbackScope scope(self, tus);
+        upload->tusTracker->track(reply);
+        // a request parked for a credential refresh is resent later: by then the file may have changed
+        self->sourceUnchanged(upload, upload->source->handle());
+    });
+}
+
+void TransferManager::onTusOffsetConfirmed(Transfer *upload, qint64 offset)
+{
+    TusUploadJob *tus = upload->tus;
+    Q_ASSERT(tus);
+    SimpleNetworkJob *request = tus->lastRequest();
+    QNetworkReply *reply = request ? request->reply() : nullptr;
+    const int httpStatus = reply ? reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
+    if (httpStatus / 100 != 2) {
+        // NoError is not success: the AccessManager doesn't follow redirects
+        const Error error = errorForFailedRequest(QNetworkReply::NoError, httpStatus, false,
+            tr("Unexpected reply %1 from the server (Location: %2)")
+                .arg(QString::number(httpStatus), reply ? QString::fromUtf8(reply->rawHeader("Location")) : QString()));
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "failed:" << error.message;
+        Result result;
+        result.httpStatus = httpStatus;
+        complete(upload, error, result);
+        return;
+    }
+    if (!tus->uploadUrl().isValid()) {
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "got no upload URL";
+        Result result;
+        result.httpStatus = httpStatus;
+        complete(upload, {ErrorCode::CannotSynchronize, tr("The server did not say where to send the rest of the upload"), {}}, result);
+        return;
+    }
+    if (upload->watchdog) {
+        upload->watchdog->start();
+    }
+
+    UploadRow &row = *upload->tusRow;
+    if (HttpLogger::requestVerb(*reply) == "POST") {
+        row.uploadUrl = tus->uploadUrl();
+        row.created = nowSecs();
+        row.offset = offset;
+        row.resumes = 0;
+        saveUploadRow(upload);
+        return;
+    }
+    if (offset > row.offset) {
+        row.offset = offset;
+        row.resumes = 0;
+        saveUploadRow(upload);
+        return;
+    }
+
+    // a HEAD (a resume) or a PATCH the server took nothing of
+    ++row.resumes;
+    qCInfo(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "made no progress beyond" << row.offset << "bytes (server:" << offset
+                          << "), resume" << row.resumes;
+    if (row.resumes <= MaxResumesWithoutProgress) {
+        saveUploadRow(upload);
+        return;
+    }
+    removeUploadRow(upload);
+    if (!row.restarted) {
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "starts over after" << MaxResumesWithoutProgress
+                                 << "resumes without progress";
+        row.restarted = true;
+        startTusOver(upload);
+        return;
+    }
+    qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "gives up: no progress after starting over";
+    Result result;
+    result.httpStatus = httpStatus;
+    complete(upload, {ErrorCode::CannotSynchronize, tr("The server does not accept the rest of the upload"), {}}, result);
+}
+
+void TransferManager::onTusFinished(Transfer *upload)
+{
+    TusUploadJob *tus = upload->tus;
+    Q_ASSERT(tus);
+    Result result;
+    result.httpStatus = tus->httpStatusCode();
+
+    if (tus->error() == QNetworkReply::NoError) {
+        qCInfo(lcFpTransfers) << "Uploaded" << upload->transferId << upload->relPath << upload->size << "bytes with TUS";
+        removeUploadRow(upload);
+        result.etag = Utility::normalizeEtag(tus->etag());
+        result.fileId = QString::fromUtf8(tus->fileId());
+        complete(upload, {}, result);
+        return;
+    }
+
+    SimpleNetworkJob *request = tus->lastRequest();
+    if (!request) {
+        // nothing to classify: no chunk could be had, the request was dropped, or the offset was bad
+        Error error;
+        switch (tus->error()) {
+        case QNetworkReply::ProtocolFailure:
+            // the upload URL is not worth resuming
+            removeUploadRow(upload);
+            error = {ErrorCode::CannotSynchronize, tus->errorString(), {}};
+            break;
+        case QNetworkReply::OperationCanceledError:
+            if (credentialsPending(upload->account)) {
+                error = {ErrorCode::NotAuthenticated, tr("The transfer is waiting for credentials"), {}};
+            } else {
+                error = {ErrorCode::ServerUnreachable, tr("The transfer was interrupted"), {}};
+            }
+            break;
+        default:
+            if (upload->sourceChanged) {
+                // retryable: the system issues the write again with the new content
+                removeUploadRow(upload);
+                error = {ErrorCode::CannotSynchronize, tr("The file changed while it was being uploaded"), {}};
+            } else {
+                error = {ErrorCode::CannotSynchronize, tus->errorString(), {}};
+            }
+            break;
+        }
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "failed:" << error.message;
+        complete(upload, error, result);
+        return;
+    }
+
+    QNetworkReply *reply = request->reply();
+    const int httpStatus = result.httpStatus;
+    const QString message = httpStatus >= 400 ? request->errorStringParsingBody() : request->errorString();
+    Error error;
+    if (HttpLogger::requestVerb(*reply) == "POST") {
+        // the creation answers as a PUT would
+        error = httpStatus == 409 ? Error{ErrorCode::NoSuchItem, message, {}} : errorForFailedRequest(reply->error(), httpStatus, request->timedOut(), message);
+    } else if (httpStatus == 404 || httpStatus == 410) {
+        qCWarning(lcFpTransfers) << "The server no longer has the upload of" << upload->transferId << upload->relPath << "at" << tus->uploadUrl();
+        removeUploadRow(upload);
+        if (upload->tusResumed) {
+            startTusOver(upload);
+            return;
+        }
+        error = {ErrorCode::CannotSynchronize, message, {}};
+    } else if (httpStatus == 409) {
+        // the offset we sent isn't the server's: the next resume asks it
+        error = {ErrorCode::CannotSynchronize, message, {}};
+    } else {
+        error = errorForFailedRequest(reply->error(), httpStatus, request->timedOut(), message);
+    }
+    qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "failed:" << httpStatus << error.message;
+    complete(upload, error, result);
+}
+
+void TransferManager::startTusOver(Transfer *upload)
+{
+    discardTus(upload);
+    UploadRow &row = *upload->tusRow;
+    row.uploadUrl.clear();
+    row.offset = 0;
+    row.resumes = 0;
+    row.created = 0;
+    startTusJob(upload, false);
+}
+
+void TransferManager::discardTus(Transfer *upload)
+{
+    QPointer<TusUploadJob> tus = upload->tus;
+    upload->tus.clear();
+    upload->job.clear();
+    upload->replyTracker = nullptr;
+    upload->tusTracker.reset();
+    if (tus) {
+        tus->disconnect(this);
+        // cancels the request in flight, which still owns its chunk
+        tus->abort();
+    }
+    if (upload->chunk) {
+        upload->chunk->close();
+        upload->chunk.clear();
+    }
+    if (!tus) {
+        return;
+    }
+    const bool emitting = std::find(_emittingJobs.cbegin(), _emittingJobs.cend(), tus.data()) != _emittingJobs.cend()
+        || std::find(_emittingJobs.cbegin(), _emittingJobs.cend(), nullptr) != _emittingJobs.cend();
+    if (emitting) {
+        // inside its own signal, or one of its requests' (or one of unknown origin)
+        tus->deleteLater();
+    } else {
+        // at once, so that a parked request is gone from the JobQueue before it can be retried
+        delete tus.data();
+    }
+}
+
+void TransferManager::saveUploadRow(Transfer *upload)
+{
+    if (!_store || !upload->resumable || !upload->tusRow || upload->tusRow->uploadUrl.isEmpty()) {
+        return;
+    }
+    if (!_store->saveUpload(*upload->tusRow)) {
+        qCWarning(lcFpTransfers) << "Could not save the upload row of" << upload->relPath;
+    }
+}
+
+void TransferManager::removeUploadRow(Transfer *upload)
+{
+    if (!_store || !upload->resumable || !upload->tusRow) {
+        return;
+    }
+    if (!_store->removeUpload(upload->tusRow->spaceId, upload->tusRow->parentId, upload->tusRow->name)) {
+        qCWarning(lcFpTransfers) << "Could not remove the upload row of" << upload->relPath;
+    }
+}
+
 bool TransferManager::sourceUnchanged(Transfer *upload, int fd)
 {
     const auto state = sourceStateOf(fd);
@@ -813,7 +1303,11 @@ void TransferManager::watchJob(Transfer *transfer, std::chrono::seconds timeout)
             complete(transfer, {ErrorCode::ServerUnreachable, tr("The transfer was interrupted"), {}});
         }
     });
+    watchTransfer(transfer, timeout);
+}
 
+void TransferManager::watchTransfer(Transfer *transfer, std::chrono::seconds timeout)
+{
     // A job parked in the JobQueue for a credential refresh emits nothing until the refresh ends,
     // and nothing at all when JobQueue::clear() drops it: never rely on the job finishing.
     if (auto credentials = transfer->account->credentials()) {
@@ -1015,6 +1509,10 @@ void TransferManager::complete(Transfer *transfer, const Error &error, const Res
         owned->hashWatcher->deleteLater();
     }
 
+    if (owned->tus) {
+        // also clears job: the TusUploadJob owns its requests
+        discardTus(owned.get());
+    }
     QPointer<AbstractNetworkJob> job = owned->job;
     if (job) {
         if (owned->replyTracker) {

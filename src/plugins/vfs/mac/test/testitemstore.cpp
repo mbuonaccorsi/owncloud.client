@@ -54,6 +54,21 @@ QList<StoredItem> tree()
     };
 }
 
+UploadRow makeUpload(const QString &spaceId, const QString &parentId, const QString &name)
+{
+    UploadRow row;
+    row.spaceId = spaceId;
+    row.parentId = parentId;
+    row.name = name;
+    row.size = 50 * 1000 * 1000;
+    row.mtime = 1700000000;
+    row.checksum = QByteArrayLiteral("SHA1:abc");
+    row.uploadUrl = QUrl(QStringLiteral("https://cloud.example/data/") + name);
+    row.offset = 1024;
+    row.created = QDateTime::currentSecsSinceEpoch();
+    return row;
+}
+
 QStringList idsOf(const QList<StoredItem> &items)
 {
     QStringList ids;
@@ -529,7 +544,85 @@ private Q_SLOTS:
         QVERIFY(_store->storeUuid() != oldUuid);
         QCOMPARE(_store->currentSeq(), 0);
         QVERIFY(!_store->item(QStringLiteral("a")));
+        QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("2"));
+    }
+
+    // the v2 schema as written by a later version (v3) is not migrated back: the store starts over, uploads included
+    void testV3StoreOpenedByThisBuildStartsFresh()
+    {
+        addTree();
+        QVERIFY(_store->saveUpload(makeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"))));
+        const QString oldUuid = _store->storeUuid();
+        _store->close();
+        QCOMPARE(rawQuery(dbPath(), "UPDATE meta SET schema_version = 3"), QString());
+        // a later version may have added columns and tables
+        QCOMPARE(rawQuery(dbPath(), "ALTER TABLE uploads ADD COLUMN later TEXT"), QString());
+        QCOMPARE(rawQuery(dbPath(), "CREATE TABLE later_table (x TEXT)"), QString());
+
+        const auto opened = _store->open(dbPath());
+        QVERIFY2(opened, opened ? "" : qPrintable(opened.error()));
+        QVERIFY(_store->isFresh());
+        QVERIFY(_store->storeUuid() != oldUuid);
+        QVERIFY(!_store->item(QStringLiteral("a")));
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("2"));
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM sqlite_master WHERE name = 'later_table'"), QStringLiteral("0"));
+        QVERIFY(_store->saveUpload(makeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"))));
+    }
+
+    // v1 → v2 in place: the uploads table is added; uuid, sequence numbers, items and Spaces stay
+    void testMigratesV1InPlace()
+    {
+        addTree();
+        QVERIFY(_store->upsertSpace(SpaceRow{spaceA, QStringLiteral("root"), QUrl(QStringLiteral("https://cloud.example/dav/spaces/a")),
+            QStringLiteral("Personal"), QStringLiteral("e1")}));
+        QVERIFY(_store->setPin(QStringLiteral("a"), PinState::AlwaysLocal) > 0);
+        const QString uuid = _store->storeUuid();
+        const QByteArray anchor = _store->currentAnchor();
+        const auto before = _store->workingSet(QString(), -1);
+        _store->close();
+        // exactly the v1 schema: v2 only added the uploads table
+        QCOMPARE(rawQuery(dbPath(), "DROP TABLE uploads"), QString());
+        QCOMPARE(rawQuery(dbPath(), "UPDATE meta SET schema_version = 1"), QString());
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM sqlite_master WHERE name = 'uploads'"), QStringLiteral("0"));
+
+        const auto opened = _store->open(dbPath());
+        QVERIFY2(opened, opened ? "" : qPrintable(opened.error()));
+        QVERIFY(!_store->isFresh());
+        QCOMPARE(_store->storeUuid(), uuid);
+        QCOMPARE(_store->currentAnchor(), anchor);
+        QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("2"));
+        const auto after = _store->workingSet(QString(), -1);
+        QCOMPARE(idsOf(after), idsOf(before));
+        QCOMPARE(_store->item(QStringLiteral("a"))->pin, PinState::AlwaysLocal);
+        QCOMPARE(_store->space(spaceA)->lastRootEtag, QStringLiteral("e1"));
+        QVERIFY(!_store->changesSince(anchor, 10).expired);
+
+        // the new table works, and survives the next open unchanged
+        const auto upload = makeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"));
+        QVERIFY(_store->saveUpload(upload));
+        _store->close();
+        QVERIFY(_store->open(dbPath()));
+        QVERIFY(!_store->isFresh());
+        QCOMPARE(_store->storeUuid(), uuid);
+        QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+    }
+
+    // a migration that fails is an error that deletes nothing and leaves the version alone
+    void testFailedMigrationDeletesNothing()
+    {
+        addTree();
+        _store->close();
+        QCOMPARE(rawQuery(dbPath(), "DROP TABLE uploads"), QString());
+        // the migration's CREATE TABLE fails on this
+        QCOMPARE(rawQuery(dbPath(), "CREATE TABLE uploads (x TEXT)"), QString());
+        QCOMPARE(rawQuery(dbPath(), "UPDATE meta SET schema_version = 1"), QString());
+
+        const auto opened = _store->open(dbPath());
+        QVERIFY(!opened);
+        QVERIFY(opened.error().contains(QLatin1String("migrate")));
         QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("1"));
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM items"), QString::number(tree().size()));
     }
 
     void testUnreadableMetaStartsFresh_data()
@@ -1652,6 +1745,91 @@ private Q_SLOTS:
         QCOMPARE(seqOf(_store->currentAnchor()), seqOf(anchor) + 2);
 
         QVERIFY(_store->removeSpace(QStringLiteral("unknown")));
+    }
+
+    void testUploads()
+    {
+        addTree();
+        const qint64 seq = _store->currentSeq();
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+
+        auto row = makeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"));
+        row.uploadUrl = QUrl(QStringLiteral("https://cloud.example/data/a%20b?x=1"));
+        row.resumes = 2;
+        row.restarted = true;
+        QVERIFY(_store->saveUpload(row));
+        auto stored = _store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"));
+        QVERIFY(stored);
+        QCOMPARE(stored->spaceId, spaceA);
+        QCOMPARE(stored->parentId, QStringLiteral("docs"));
+        QCOMPARE(stored->name, QStringLiteral("big.bin"));
+        QCOMPARE(stored->size, row.size);
+        QCOMPARE(stored->mtime, row.mtime);
+        QCOMPARE(stored->checksum, row.checksum);
+        QCOMPARE(stored->uploadUrl, row.uploadUrl);
+        QCOMPARE(stored->offset, row.offset);
+        QCOMPARE(stored->created, row.created);
+        QCOMPARE(stored->resumes, 2);
+        QVERIFY(stored->restarted);
+        // not wire-visible
+        QCOMPARE(_store->currentSeq(), seq);
+
+        // one row per target: saving replaces
+        row.offset = 4096;
+        row.checksum.clear();
+        row.resumes = 0;
+        row.restarted = false;
+        QVERIFY(_store->saveUpload(row));
+        stored = _store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"));
+        QCOMPARE(stored->offset, 4096);
+        QVERIFY(stored->checksum.isEmpty());
+        QCOMPARE(stored->resumes, 0);
+        QVERIFY(!stored->restarted);
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM uploads"), QStringLiteral("1"));
+
+        // the key is Space, parent and name
+        QVERIFY(!_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("root"), QStringLiteral("big.bin")));
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("BIG.bin")));
+        QVERIFY(_store->saveUpload(makeUpload(spaceB, QStringLiteral("docs"), QStringLiteral("big.bin"))));
+        QVERIFY(_store->saveUpload(makeUpload(spaceA, QStringLiteral("root"), QStringLiteral("big.bin"))));
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM uploads"), QStringLiteral("3"));
+
+        QVERIFY(_store->removeUpload(spaceA, QStringLiteral("root"), QStringLiteral("big.bin")));
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("root"), QStringLiteral("big.bin")));
+        QVERIFY(_store->removeUpload(spaceA, QStringLiteral("root"), QStringLiteral("big.bin")));
+        QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QCOMPARE(_store->currentSeq(), seq);
+
+        // pruning by age, every Space's
+        auto old = makeUpload(spaceB, QStringLiteral("docs"), QStringLiteral("old.bin"));
+        old.created = 1000;
+        QVERIFY(_store->saveUpload(old));
+        QCOMPARE(_store->pruneUploads(1000), 0);
+        QCOMPARE(_store->pruneUploads(1001), 1);
+        QVERIFY(!_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("old.bin")));
+        QVERIFY(_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("big.bin")));
+
+        // removing a Space removes its uploads
+        QVERIFY(_store->removeSpace(spaceB));
+        QVERIFY(!_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+
+        // in a Transaction: rolled back with it
+        {
+            ItemStore::Transaction transaction(*_store);
+            QVERIFY(_store->removeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        }
+        QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+
+        // persisted
+        _store->close();
+        QVERIFY(!_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QVERIFY(!_store->saveUpload(row));
+        QVERIFY(!_store->removeUpload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QCOMPARE(_store->pruneUploads(1), -1);
+        QVERIFY(_store->open(dbPath()));
+        QCOMPARE(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin"))->offset, 4096);
     }
 
     // The change feed from a held anchor, read in small pages between random writes, must

@@ -18,10 +18,14 @@
 #include <vector>
 
 namespace OCC {
+class AbstractNetworkJob;
 class Account;
+class TusUploadJob;
 }
 
 namespace OCC::FileProvider {
+
+class ItemStore;
 
 /** Runs the content transfers of one Space: GETs into and PUTs from descriptors handed over by the extension.
  *
@@ -41,6 +45,11 @@ namespace OCC::FileProvider {
  * included) ends with NotAuthenticated while the account waits for credentials, else ServerUnreachable.
  * Owners should still call abortAll({ErrorCode::NotAuthenticated}) when the account is signed out,
  * so that transfers end at once.
+ *
+ * Resumable uploads (TUS, see upload()): with a store set by setResumeStore() and a parent id given
+ * to upload(), an interrupted TUS upload leaves a row in the store's uploads table, and a later
+ * upload() of the same content to the same target, also after a restart, continues it where the
+ * server stopped. Downloads are never resumed: the extension hands a fresh file per fetch.
  */
 class TransferManager : public QObject
 {
@@ -63,10 +72,18 @@ public:
      * fileId: OC-FileId, empty when the server sent none; httpStatus: the PUT's status, also on
      * failure (0 when no reply arrived: cancelled, unreachable, never sent). etag and fileId are
      * empty on failure. The owner re-lists the item afterwards (ruling 13).
+     * A TUS upload: httpStatus is the last request's; etag may be empty on success too (oCIS sends
+     * none when a TUS upload completes), and fileId is empty for a new file.
      */
     using UploadCompletion = std::function<void(const Error &error, const QString &etag, const QString &fileId, int httpStatus)>;
 
     static constexpr int DefaultMaxConcurrent = 4;
+    /// Resumes that confirm no progress before the upload starts over (once) or fails.
+    static constexpr int MaxResumesWithoutProgress = 3;
+    /// Upload rows older than this are dropped, not resumed.
+    static constexpr std::chrono::hours UploadRowLifetime{7 * 24};
+    /// Without a max_chunk_size from the server, files larger than this go with TUS (in one request; as the classic client's initial chunk).
+    static constexpr qint64 DefaultTusChunkSize = 10 * 1000 * 1000;
 
     explicit TransferManager(QObject *parent = nullptr);
     /// Completes every pending transfer with Cancelled. Owners that can't take a callback here call abortAll() first.
@@ -88,6 +105,13 @@ public:
      */
     void download(Account *account, const QUrl &davUrl, const QString &relPath, int fd, const QString &expectedEtag, const QString &transferId,
         DownloadCompletion completion);
+
+    /** Upload rows go to store, under spaceId; nullptr: TUS uploads aren't resumable across upload() calls.
+     *
+     * The store must outlive the manager or be replaced first. Deletes the rows older than
+     * UploadRowLifetime, of every Space.
+     */
+    void setResumeStore(ItemStore *store, const QString &spaceId);
 
     /** PUT the content of fd to davUrl + relPath.
      *
@@ -112,6 +136,20 @@ public:
      * ServerUnreachable). Errors: 412 → VersionConflict, 404 and 409 (parent gone) → NoSuchItem,
      * 507 → InsufficientQuota, 401 → NotAuthenticated, 403 → NotPermitted, the rest as
      * errorForFailedRequest() (remotelisting.h). cancel() → Cancelled.
+     *
+     * TUS instead of the PUT (TusUploadJob: creation-with-upload POST to davUrl, then PATCH per
+     * chunk) when all hold: the account's capabilities offer TUS with creation-with-upload; the file
+     * is larger than one chunk (tus_support max_chunk_size, else DefaultTusChunkSize); a checksum is
+     * sent (it is part of the creation and of the resume fingerprint); mtime is positive (TUS always
+     * sends one); and no If-Match is asked for. If-Match uploads stay on PUT: oCIS checks If-Match on
+     * a TUS POST only against an existing file and only at creation, not when the upload completes
+     * and not on a file deleted since, unlike a PUT. If-None-Match: * goes with the POST (and the
+     * PATCHes, which TUS servers ignore it on); a 412 there is VersionConflict, as for the PUT.
+     * Errors as for the PUT, the POST's status deciding; after the POST: 404 or 410 (the upload URL
+     * is gone) drops the upload row and starts the upload over once if it was a resumed one, else
+     * CannotSynchronize; 409 (offset conflict) → CannotSynchronize; a bad offset (ProtocolFailure)
+     * drops the row → CannotSynchronize. The source is checked for changes before every chunk.
+     * The request timeout and watchdog are those of a PUT of the whole file.
      */
     void upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
         const QString &transferId, UploadCompletion completion);
@@ -123,6 +161,27 @@ public:
      */
     void upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag, bool ifNoneMatchAny,
         const QString &transferId, UploadCompletion completion);
+
+    /** upload(), resumable: parentId (the target's parent item) and the last segment of relPath, with
+     * the store's Space, identify the target; with size, mtime and checksum they are the fingerprint
+     * of the row a TUS upload keeps in the store set by setResumeStore() (none set, or an empty
+     * parentId: not resumable).
+     *
+     * A row with the same fingerprint is resumed: HEAD of its upload URL, then PATCH from the
+     * server's offset. A row of the target with another fingerprint, or older than
+     * UploadRowLifetime, is dropped and the upload starts anew. The row is dropped when the upload
+     * succeeds, on a bad offset, on 404 or 410 for its upload URL, and when the source changed.
+     * It is kept on every other failure, cancel() and abortAll() included.
+     * No-progress guard, against a server that never advances the offset and against every PATCH
+     * timing out: each offset confirmed after the creation (the HEAD of a resume, also the one
+     * TusUploadJob sends after a timed-out request, and each PATCH) that is no larger than the
+     * highest one confirmed so far counts as a resume without progress; a larger one resets the
+     * count. The one that makes the count exceed MaxResumesWithoutProgress starts the upload over
+     * once (a new POST; the row remembers it), the next one fails it with CannotSynchronize and
+     * drops the row. The count is kept in the row, so it holds across upload() calls.
+     */
+    void upload(Account *account, const QUrl &davUrl, const QString &relPath, const QString &parentId, int fd, qint64 mtime,
+        std::optional<QString> ifMatchEtag, bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion);
 
     /// Cancels every queued or running transfer with this id (completion: Cancelled). Unknown ids are a no-op.
     void cancel(const QString &transferId);
@@ -174,17 +233,37 @@ private:
     void startDownload(Transfer *transfer);
     void startUpload(Transfer *transfer);
     void onHashed(Transfer *transfer);
+    /// Whether the upload goes with TUS (see upload()).
+    bool usesTus(const Transfer *upload) const;
     void startPut(Transfer *transfer);
+    /// Looks up the upload row, then starts a TusUploadJob.
+    void startTus(Transfer *transfer);
+    /// Starts a TusUploadJob: resuming the upload's row when resume is set, else creating a new upload.
+    void startTusJob(Transfer *transfer, bool resume);
+    void onTusRequestStarted(Transfer *transfer, AbstractNetworkJob *request);
+    void onTusOffsetConfirmed(Transfer *transfer, qint64 offset);
+    void onTusFinished(Transfer *transfer);
+    /// Discards the TusUploadJob and starts a new upload (a new POST); the row keeps its fingerprint and restarted.
+    void startTusOver(Transfer *transfer);
+    /// Aborts and deletes the transfer's TusUploadJob (later when inside its signal), closing the chunk it sends.
+    void discardTus(Transfer *transfer);
+    /// Writes the upload row; does nothing without a store or parent id.
+    void saveUploadRow(Transfer *transfer);
+    void removeUploadRow(Transfer *transfer);
     /// Whether the upload's source still has the size and mtime its checksum was taken at; else completes it with CannotSynchronize.
     bool sourceUnchanged(Transfer *upload, int fd);
-    /// The handlers every running request needs: its destruction, a failed credential refresh, the watchdog.
+    /// The handlers every running request needs: its destruction, then those of watchTransfer().
     void watchJob(Transfer *transfer, std::chrono::seconds timeout);
+    /// A failed credential refresh while transfer->job is parked, and the watchdog.
+    void watchTransfer(Transfer *transfer, std::chrono::seconds timeout);
     void onDownloadFinished(Transfer *transfer);
     void onUploadFinished(Transfer *transfer);
     /// Removes the transfer from the queues, aborts its job, closes its descriptor and calls its completion. No-op when already completed.
     void complete(Transfer *transfer, const Error &error, const Result &result);
     void complete(Transfer *transfer, const Error &error);
 
+    ItemStore *_store = nullptr;
+    QString _spaceId;
     std::vector<std::unique_ptr<Transfer>> _queued;
     std::vector<std::unique_ptr<Transfer>> _running;
     int _maxConcurrent = DefaultMaxConcurrent;

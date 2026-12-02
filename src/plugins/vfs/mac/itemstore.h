@@ -78,6 +78,32 @@ struct SpaceRow
     QString lastRootEtag;
 };
 
+/** One row of the uploads table: a resumable (TUS) upload the server holds part of.
+ *
+ * (spaceId, parentId, name) is the key: one upload per target. With size, mtime and checksum it is
+ * the upload's fingerprint, which tells whether a later upload sends the same content to the same place.
+ */
+struct UploadRow
+{
+    QString spaceId;
+    QString parentId;
+    QString name;
+    qint64 size = 0;
+    /// seconds since the epoch, as sent with the upload
+    qint64 mtime = 0;
+    /// the transmission checksum header ("SHA1:..."), empty if none
+    QByteArray checksum;
+    QUrl uploadUrl;
+    /// the highest offset the server confirmed
+    qint64 offset = 0;
+    /// seconds since the epoch when the server created the upload
+    qint64 created = 0;
+    /// resumes since the offset last advanced
+    int resumes = 0;
+    /// the upload was started over once after too many resumes without progress
+    bool restarted = false;
+};
+
 /// The answer to changesSince().
 struct ChangeBatch
 {
@@ -158,7 +184,8 @@ public:
      * - the file fails the integrity check (SqlDatabase deletes it);
      * - its schema version is newer than this build supports, or its meta row
      *   is unreadable: the file and its -wal and -shm are deleted.
-     * An older schema version is migrated in place. Any other failure (cannot
+     * An older schema version is migrated in place (v1 → v2 adds the uploads
+     * table), keeping the store uuid and every row. Any other failure (cannot
      * create the directory, I/O error, locked database) returns the error and
      * deletes nothing.
      */
@@ -234,9 +261,21 @@ public:
     // Spaces
 
     bool upsertSpace(const SpaceRow &row);
+    /// Removes the Space's row and its upload rows, and tombstones its items (see itemstore.cpp).
     bool removeSpace(const QString &spaceId);
     std::optional<SpaceRow> space(const QString &spaceId);
     QList<SpaceRow> spaces();
+
+    // Uploads: not wire-visible, no change_seq
+
+    /// The row of this target; nullopt when there is none or on a database error.
+    std::optional<UploadRow> upload(const QString &spaceId, const QString &parentId, const QString &name);
+    /// Inserts the row, or replaces the one of the same target.
+    bool saveUpload(const UploadRow &row);
+    /// Removes the row of this target; true also when there was none.
+    bool removeUpload(const QString &spaceId, const QString &parentId, const QString &name);
+    /// Deletes the rows created before createdBefore (seconds since the epoch), every Space's. Returns the count, -1 on error.
+    int pruneUploads(qint64 createdBefore);
 
     // Maintenance
 
@@ -268,6 +307,8 @@ private:
     Result<void, QString> recreate(const QString &path);
     bool setPragmas();
     bool createSchema();
+    /// Migrates the schema from version in place, in one transaction.
+    bool migrate(qint64 version);
     MetaState loadMeta(qint64 *schemaVersion);
 
     /// The next change_seq, taken; -1 on error. Call inside a transaction.
