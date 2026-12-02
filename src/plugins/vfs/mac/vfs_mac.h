@@ -61,6 +61,8 @@ public:
     void openProviderSettings() override;
     /// The newest OCC::FileProviderPreservedData entry of the account of the last start(); empty before the first.
     QString lastPreservedUserDataLocation() const override;
+    /// DomainController::resumeOrphanedRemovals()
+    void resumeInterruptedRemovals(Account *account) override;
 
     /// Explains the last backendStateChanged(): why the Space is Offline, in Error or DisabledByUser; empty otherwise.
     QString backendStateMessage() const;

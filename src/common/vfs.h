@@ -238,6 +238,13 @@ public:
      */
     virtual QString lastPreservedUserDataLocation() const { return {}; }
 
+    /** Finishes removals of the plugin's provider data that a quit interrupted, for an account none of whose folders uses this
+     * plugin any more (nothing else would run them). Call at startup on an instance made for the purpose
+     * (VfsPluginManager::createVfsFromPlugin()), once per such account; the instance may be deleted right after: the work
+     * goes on without it. The default implementation does nothing.
+     */
+    virtual void resumeInterruptedRemovals(Account *account) { Q_UNUSED(account); }
+
 
     /** Whether the socket api should show pin state options
      *

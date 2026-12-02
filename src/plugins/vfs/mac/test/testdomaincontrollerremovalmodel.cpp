@@ -753,7 +753,8 @@ private:
     void opAttach()
     {
         const auto candidates = namesWhere([this](const QString &, const SpaceModel &sp) {
-            return (!sp.live || (sp.attachFailed && !sp.attachPending)) && !(sp.removing && hasOp(ModelHost::Op::Remove));
+            // also while a domain removal for it is outstanding (W5-A review 3): whatever that ends with, the Space stays
+            return !sp.live || (sp.attachFailed && !sp.attachPending);
         });
         const QString space = pick(candidates);
         if (space.isEmpty()) {
@@ -1323,9 +1324,36 @@ private:
         const bool anyLive = !namesWhere([](const QString &, const SpaceModel &sp) { return sp.live; }).isEmpty();
         const auto stuck = namesWhere([](const QString &, const SpaceModel &sp) { return sp.removing; });
         if (!stuck.isEmpty() && !anyLive) {
-            // no folder is left to attach after the relaunch: nothing runs the removal
-            knownLimit(QStringLiteral("orphaned removal"),
-                QStringLiteral("%1 was being removed when the app quit, and no folder of the account is left to attach after the relaunch: its removal waits for the next attach").arg(stuck.join(QLatin1Char(','))));
+            // no folder is left to attach after the relaunch: the startup entry point finishes the removals (FolderMan calls it)
+            trace(QStringLiteral("no folder left for %1: resumeOrphanedRemovals").arg(stuck.join(QLatin1Char(','))));
+            _controllerRunning = true;
+            _storeOpened = true;
+            controller();
+            if (!DomainController::resumeOrphanedRemovals(_account)) {
+                fail(QStringLiteral("resumeOrphanedRemovals did nothing for %1: ").arg(stuck.join(QLatin1Char(','))) + state());
+                return;
+            }
+            if (!QTest::qWaitFor([&] {
+                    settle();
+                    releaseEverything(10);
+                    check(QStringLiteral("finishing the orphaned removals"));
+                    return !_failure.isEmpty() || namesWhere([](const QString &, const SpaceModel &sp) { return sp.removing; }).isEmpty();
+                }, 20s)) {
+                fail(QStringLiteral("the orphaned removals never ended: ") + state());
+            }
+            if (!_failure.isEmpty()) {
+                return;
+            }
+            processDeferredDeletes();
+            if (_configured) {
+                fail(QStringLiteral("the controller of the orphaned removals did not retire: ") + state());
+                return;
+            }
+            _controllerRunning = false;
+            _storeOpened = false;
+            _host.clear();
+            endOfLife({});
+            return;
         } else if (!stuck.isEmpty()) {
             // the Spaces that stay run the resumed removals; give them time
             if (!QTest::qWaitFor([&] {

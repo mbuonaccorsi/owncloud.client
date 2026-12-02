@@ -123,10 +123,13 @@ class FileProviderHost;
  * A Space without a root row has nothing in the domain: its rows simply go. A draining Space is still served, attaching it
  * again ends the drain, and when the last staying Space goes the drains in flight are covered by (a). Removals arriving
  * while the domain goes are covered by that removal; a removal waits for an attach in flight, and a failed one keeps the
- * rows (the system keeps showing the Space) and is tried again every startRetryInterval(). A drain whose barrier passes when
- * no other Space stays any more goes on as (a). Every removal is persisted until it is done (spacesBeingRemoved()). If the
- * domain can't be set up again for the Spaces that stay, each of them reports Error and the setup is tried again every
- * startRetryInterval().
+ * rows (the system keeps showing the Space) and is tried again every startRetryInterval(). A Space attached again while the
+ * domain is removed for it stays: a failed removal is not retried for it, and after a successful one it is set up in the new
+ * domain. A drain whose barrier passes when no other Space stays any more goes on as (a). Every removal is persisted until
+ * it is done (spacesBeingRemoved()); a quit interrupting it leaves it to the next domain setup, or, when no folder of the
+ * account uses the domain any more, to resumeOrphanedRemovals(). An ExcludedFromSync reply counts until a domain removal
+ * preserved what was kept local. If the domain can't be set up again for the Spaces that stay, or for removals a quit
+ * interrupted, each attached Space reports Error and the setup is tried again every startRetryInterval().
  *
  * createItem() with DeletionConflicted (the system re-creates an item it could not delete because of a local change):
  * under a Space that is gone (the parent unknown or tombstoned, or the domain root) → CannotSynchronize, so the item
@@ -236,6 +239,14 @@ public:
      * again its removal runs again (removeSpace()). Cleared for a Space when its rows go or it is attached again.
      */
     QSet<QString> spacesBeingRemoved() const;
+
+    /** For an account whose removals a quit interrupted (spacesBeingRemoved() not empty) and none of whose folders is a File
+     * Provider folder any more, so that nothing would set the domain up again: removes the domain (PreserveDirtyUserData) with
+     * those Spaces, as when every Space goes, and retires the controller when no Space is left. Call it once at startup for each
+     * such account (VfsMac::resumeInterruptedRemovals()). Does nothing (false) when there is nothing to finish or a folder of
+     * the account runs the domain (it finishes them itself); true when a removal started.
+     */
+    static bool resumeOrphanedRemovals(Account *account);
 
     /// Entries a removal of a Space's local folder may hold before it counts as too big to check (see "Removing a Space").
     void setLocalCheckLimit(int entries);
@@ -402,6 +413,8 @@ private:
     void markBeingRemoved(const QString &spaceId, bool removing);
     /// After the domain was set up: the removals a quit interrupted run again.
     void resumeRemovals();
+    /// resumeOrphanedRemovals() for this controller's account.
+    bool finishOrphanedRemovals();
     /** Why the Space's local folder holds something the backend never had, or can't be checked cheaply; empty when nothing
      * (see "Removing a Space" (b)).
      */

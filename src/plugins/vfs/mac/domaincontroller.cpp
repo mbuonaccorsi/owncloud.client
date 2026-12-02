@@ -206,6 +206,61 @@ void DomainController::setDrainTimeout(std::chrono::milliseconds timeout)
     _drainTimeout = std::max(timeout, std::chrono::milliseconds(1));
 }
 
+bool DomainController::resumeOrphanedRemovals(Account *account)
+{
+    if (!account) {
+        return false;
+    }
+    const QStringList marked = ConfigFile::makeQSettings()
+                                   .value(QStringLiteral("FileProvider/%1/removingSpaces").arg(account->uuid().toString(QUuid::WithoutBraces)))
+                                   .toStringList();
+    if (marked.isEmpty()) {
+        return false;
+    }
+    DomainController *controller = forAccount(account);
+    return controller->finishOrphanedRemovals();
+}
+
+bool DomainController::finishOrphanedRemovals()
+{
+    if (_shutDown || !_attached.isEmpty() || _current || !_queue.isEmpty() || _removingDomain) {
+        // a folder runs this domain: it resumes the removals itself once the domain is set up
+        return false;
+    }
+    if (!_storeOpen && QFileInfo::exists(accountDataDir(_accountUuid) + QStringLiteral("items.db"))) {
+        if (const QString error = openStore(); !error.isEmpty()) {
+            qCWarning(lcFpDomain) << "Could not finish the interrupted removals of domain" << _domainId << ":" << error;
+            return false;
+        }
+    }
+    QStringList stored;
+    for (const auto &spaceId : spacesBeingRemoved()) {
+        if (_storeOpen && _store.space(spaceId)) {
+            stored << spaceId;
+        } else {
+            // its rows went, the mark stayed
+            markBeingRemoved(spaceId, false);
+        }
+    }
+    if (stored.isEmpty()) {
+        // nothing left to do: an unused controller goes again
+        if (noSpaceLeft()) {
+            if (_storeOpen) {
+                closeStoreAndDeleteFiles();
+            }
+            retire();
+        }
+        return false;
+    }
+    // no folder serves the domain: (a), the whole domain with what it kept; the controller retires when no Space is left
+    qCInfo(lcFpDomain) << "Finishing the removal of" << stored << "that a quit interrupted: removing domain" << _domainId;
+    for (const auto &spaceId : std::as_const(stored)) {
+        _spacesToRemove.insert(spaceId);
+    }
+    removeDomainForSpaces([] { });
+    return true;
+}
+
 void DomainController::setLocalCheckLimit(int entries)
 {
     _localCheckLimit = std::max(entries, 0);
@@ -344,9 +399,11 @@ void DomainController::attachSpace(const VfsSetupParams &params, AttachCompletio
         completion(tr("The folder has no Space"), {});
         return;
     }
-    // attached again before its removal ran: it stays (a removal in flight has taken it, and the attach waits for that)
-    if (!_removingDomain) {
-        _spacesToRemove.remove(params.spaceId);
+    // attached again before its removal is done: it stays. A domain removal in flight goes on for the others; whatever it
+    // ends with, this Space's rows stay (a retried removal never takes it), and the attach, queued behind the removal, sets
+    // it up in the domain that is there then
+    if (_spacesToRemove.remove(params.spaceId)) {
+        qCInfo(lcFpDomain) << "Space" << params.spaceId << "attached again before the domain removal for it was done: it stays";
     }
     // its removal is over: it stays
     markBeingRemoved(params.spaceId, false);
@@ -423,8 +480,12 @@ void DomainController::failAll(const QString &error)
     if (!guard) {
         return;
     }
-    if (!_domainReady && !_shutDown
-        && std::any_of(_attached.cbegin(), _attached.cend(), [](const AttachedSpace &space) { return !space.draining; })) {
+    const bool stranded = std::any_of(_attached.cbegin(), _attached.cend(), [](const AttachedSpace &space) { return !space.draining; });
+    // removals a quit interrupted run once the domain is set up: also when no folder could attach now
+    const auto beingRemoved = spacesBeingRemoved();
+    const bool removalsWait =
+        _storeOpen && std::any_of(beingRemoved.cbegin(), beingRemoved.cend(), [this](const QString &spaceId) { return _store.space(spaceId).has_value(); });
+    if (!_domainReady && !_shutDown && (stranded || removalsWait)) {
         // set up again for the Spaces that stayed (a Space was removed with the domain), and that failed: they have no domain
         setupFailedForAttached(error);
     }
@@ -1157,14 +1218,20 @@ void DomainController::onDomainRemoved(const QString &error)
     if (_shutDown) {
         return;
     }
-    const bool failed = !error.isEmpty() && !_spacesToRemove.isEmpty();
-    if (failed) {
-        // the system still has their items: they stay, and so do their rows, until a removal succeeds
-        qCWarning(lcFpDomain) << "The Spaces" << _spacesToRemove.values() << "stay in domain" << _domainId << "until it can be removed; trying again in"
-                              << _startRetryTimer->interval() << "ms";
-        _startRetryTimer->start();
+    if (!error.isEmpty()) {
+        if (!_spacesToRemove.isEmpty()) {
+            // the system still has their items: they stay, and so do their rows, until a removal succeeds
+            qCWarning(lcFpDomain) << "The Spaces" << _spacesToRemove.values() << "stay in domain" << _domainId << "until it can be removed; trying again in"
+                                  << _startRetryTimer->interval() << "ms";
+            _startRetryTimer->start();
+        } else {
+            // the Spaces it was for were attached again meanwhile: nothing waits for it, the domain is set up as it is
+            qCInfo(lcFpDomain) << "The removal of domain" << _domainId << "failed; no Space waits for it any more";
+        }
     } else {
         _domainRemoved = true;
+        // what only this computer had was preserved with the domain: a later removal of any Space may drain
+        _keptLocal.clear();
         // the system has nothing of the domain now: the rows can go without a word to it
         for (const auto &spaceId : std::as_const(_spacesToRemove)) {
             if (_storeOpen && !_store.removeSpace(spaceId)) {

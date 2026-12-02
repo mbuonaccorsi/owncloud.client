@@ -1171,6 +1171,34 @@ private Q_SLOTS:
         QVERIFY(controller->store()->space(QStringLiteral("space-b")));
     }
 
+    /// After a relaunch where no folder could attach (the domain setup failed), the setup is tried again for the removals a quit interrupted.
+    void testInterruptedRemovalRetriesAFailedSetup()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        _host->config.deferred = true;
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+
+        _hostConfig.addDomainError = QStringLiteral("refused");
+        controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        const auto failed = attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"));
+        QCOMPARE(failed->calls, 1);
+        QVERIFY(!failed->error.isEmpty());
+        QVERIFY(controller->store()->space(QStringLiteral("space-a")));
+        // the setup is tried again, and once it works the interrupted removal runs
+        _host->config.addDomainError.clear();
+        QTRY_VERIFY(!controller->store()->space(QStringLiteral("space-a")));
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+    }
+
     /// A Space whose removal a quit interrupted doesn't keep the domain alive: removing the last folder after the relaunch removes the domain.
     void testInterruptedRemovalDoesNotBlockTheLastRemoval()
     {
@@ -1232,6 +1260,146 @@ private Q_SLOTS:
         auto settings = ConfigFile::makeQSettings();
         QCOMPARE(FileProviderPreservedData::list(settings, account->uuid()).size(), 1);
         QVERIFY(controller->spacesBeingRemoved().isEmpty());
+    }
+
+    void testAttachAgainDuringTheDomainRemoval_data()
+    {
+        QTest::addColumn<bool>("removalSucceeds");
+        QTest::newRow("the removal fails") << false;
+        QTest::newRow("the removal succeeds") << true;
+    }
+
+    /** A Space attached again while the domain is being removed for it (rule (a)) stays: a failed removal is not retried for it (it would drop
+     * the live Space's rows), and after a successful one it is set up in the new domain, rows kept.
+     */
+    void testAttachAgainDuringTheDomainRemoval()
+    {
+        QFETCH(bool, removalSucceeds);
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), rootA, QStringLiteral("f"))) > 0);
+        _host->config.deferred = true;
+        // the server can't be reached: rule (a) for A
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Offline);
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(_host->calls.filter(QStringLiteral("removeDomain(")).size(), 1);
+        QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a")}));
+
+        // the folder is added again before the system answers
+        auto again = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
+        QVERIFY(!again->done());
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+        if (!removalSucceeds) {
+            _host->config.removeError = QStringLiteral("busy");
+        }
+        _host->releaseAll();
+        QVERIFY(again->ok());
+        _host->config.removeError.clear();
+        _host->config.deferred = false;
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        // nothing is retried for it, its rows stay
+        QTest::qWait(50);
+        QCOMPARE(_host->calls.filter(QStringLiteral("removeDomain(")).size(), 1);
+        QVERIFY(controller->store()->space(QStringLiteral("space-a")));
+        QVERIFY(controller->store()->item(QStringLiteral("a-file")));
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+        // set up in the domain that is there (a new one after a successful removal) and served
+        QCOMPARE(_host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 2);
+        Error error;
+        QByteArray next;
+        QCOMPARE(listContainer(controller, rootContainerId(), {}, &error, &next).size(), 2);
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+    }
+
+    /// An ExcludedFromSync reply makes a removal take rule (a); once a domain removal preserved that, a later removal of the Space drains.
+    void testKeptLocalEndsWithTheDomainRemoval()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        for (const auto &id : {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")}) {
+            QVERIFY(attach(controller, account, id, id)->ok());
+        }
+        service(QStringLiteral("space-a"))->config.createError = {ErrorCode::ExcludedFromSync, QStringLiteral("kept local"), {}};
+        Item item;
+        item.parentId = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        item.name = QStringLiteral("x.tmp");
+        controller->createItem(item, ItemField::Filename, -1, 0, QStringLiteral("t"), [](const Error &, const Item &, quint64, bool) { });
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QCOMPARE(_host->calls.filter(QStringLiteral("waitForChangesBelow(")).size(), 0);
+
+        // attached again, then removed again: it drains now
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("space-a"))->ok());
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QCOMPARE(_host->calls.filter(QStringLiteral("waitForChangesBelow(")).size(), 1);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
+        QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
+    }
+
+    void testResumeOrphanedRemovals()
+    {
+        _hostConfig.deferred = true;
+        _hostConfig.preservedPath = QStringLiteral("/preserved/orphan");
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        // nothing to finish
+        QVERIFY(!DomainController::resumeOrphanedRemovals(account));
+        processDeferredDeletes();
+
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        for (const auto &id : {QStringLiteral("space-a"), QStringLiteral("space-b")}) {
+            const auto attached = attach(controller, account, id, id);
+            _host->releaseAll();
+            QVERIFY(attached->ok());
+        }
+        // the account switches to classic, and the app quits before the system answers: A drains, B removes the domain
+        for (const auto &id : {QStringLiteral("space-a"), QStringLiteral("space-b")}) {
+            controller->detachSpace(id);
+            controller->removeSpace(id, {});
+        }
+        QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a"), QStringLiteral("space-b")}));
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        QVERIFY(QFileInfo::exists(itemsDbPath(account)));
+
+        // the next launch has no File Provider folder for the account: FolderMan calls the entry point
+        _hostConfig.deferred = false;
+        QVERIFY(DomainController::resumeOrphanedRemovals(account));
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)"), QStringLiteral("connectBackend(nullptr)")}));
+        QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        auto settings = ConfigFile::makeQSettings();
+        QCOMPARE(FileProviderPreservedData::list(settings, account->uuid()).size(), 1);
+        processDeferredDeletes();
+        // retired, nothing left to finish
+        QVERIFY(!DomainController::resumeOrphanedRemovals(account));
+        QVERIFY(DomainController::forAccount(account)->spacesBeingRemoved().isEmpty());
+    }
+
+    /// While a folder of the account runs the domain, the entry point leaves the interrupted removals to it.
+    void testResumeOrphanedRemovalsLeavesThemToAFolder()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        _host->config.deferred = true;
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(!DomainController::resumeOrphanedRemovals(account));
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
     }
 
     /// The setup retry after a failed re-setup ends with any successful setup, also one an attach ran: the Spaces that stayed report Idle.

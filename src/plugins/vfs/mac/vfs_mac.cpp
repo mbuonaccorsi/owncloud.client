@@ -68,6 +68,11 @@ QString VfsMac::lastPreservedUserDataLocation() const
     return entries.isEmpty() ? QString() : entries.constLast().path;
 }
 
+void VfsMac::resumeInterruptedRemovals(Account *account)
+{
+    DomainController::resumeOrphanedRemovals(account);
+}
+
 QString VfsMac::backendStateMessage() const
 {
     return _backendStateMessage;
