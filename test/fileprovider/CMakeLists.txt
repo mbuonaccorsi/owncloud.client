@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ownCloud GmbH
 
 # owncloud-fpprobe, the File Provider probe for the scripted live gates (live_gate_l0.sh,
-# live_gate_l1.sh). It runs from the app bundle's Contents/MacOS: admin/osx/sign_dev.sh
+# live_gate_l1.sh, live_gate_l2.sh). It runs from the app bundle's Contents/MacOS: admin/osx/sign_dev.sh
 # (mac_sign_dev) signs it with the app's bundle identifier and entitlements, so the system takes
 # it for the app. It uses the mac VFS plugin's classes directly and doesn't load the plugin module.
 # --fake-server serves the test utilities' fake server (FakeAM), hence syncenginetestutils (which
@@ -61,3 +61,6 @@ target_compile_definitions(FakeServerProbeTest PRIVATE FPPROBE_BINARY="$<TARGET_
 # a shell script: no app, no probe, no File Provider
 add_test(NAME LiveGateL1LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l1_logic.sh")
 set_tests_properties(LiveGateL1LogicTest PROPERTIES TIMEOUT 300)
+# the same for live_gate_l2.sh, which also checks the action ids and the probe's L2 marker against their sources
+add_test(NAME LiveGateL2LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l2_logic.sh")
+set_tests_properties(LiveGateL2LogicTest PROPERTIES TIMEOUT 300)

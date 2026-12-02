@@ -7,6 +7,7 @@
 
 #include <QElapsedTimer>
 #include <QLoggingCategory>
+#include <QTimer>
 
 #include <unistd.h>
 
@@ -49,9 +50,45 @@ RecordingBackend::RecordingBackend(const QString &extensionDomainId, const QStri
 {
 }
 
+RecordingBackend::~RecordingBackend()
+{
+    // the timers go first, then every held call completes
+    _timers.reset();
+    const auto held = std::exchange(_held, {});
+    for (const auto &abort : held) {
+        abort();
+    }
+}
+
 void RecordingBackend::setTarget(BackendService *target)
 {
     _target = target;
+}
+
+void RecordingBackend::setHold(const QString &call, std::chrono::milliseconds delay)
+{
+    if (delay.count() > 0) {
+        _holds.insert(call, delay);
+    } else {
+        _holds.remove(call);
+    }
+}
+
+void RecordingBackend::forwardOrHold(const QString &call, const QString &what, std::function<void()> forward, std::function<void()> abort)
+{
+    const auto delay = _holds.value(call, std::chrono::milliseconds(0));
+    if (delay.count() <= 0) {
+        forward();
+        return;
+    }
+    _report(QStringLiteral("HELD call=%1 id=%2 ms=%3").arg(call, what).arg(delay.count()));
+    const quint64 number = ++_nextHeld;
+    _held.insert(number, std::move(abort));
+    QTimer::singleShot(delay, _timers.get(), [this, number, forward = std::move(forward)] {
+        if (_held.remove(number) > 0) {
+            forward();
+        }
+    });
 }
 
 BackendService *RecordingBackend::target() const
@@ -170,12 +207,20 @@ void RecordingBackend::createItem(const Item &itemTemplate, quint64 fields, int 
                     .arg(itemTemplate.parentId, itemTemplate.name, QString::number(fields, 16), errorName(error)));
         completion(error, item, remainingFields, shouldFetchContent);
     };
-    if (!_target) {
-        closeFd(fd);
-        done(unreachable(), {}, 0, false);
-        return;
-    }
-    _target->createItem(itemTemplate, fields, fd, options, transferId, done);
+    forwardOrHold(
+        QStringLiteral("create"), itemTemplate.parentId + QLatin1Char('/') + itemTemplate.name,
+        [this, itemTemplate, fields, fd, options, transferId, done] {
+            if (!_target) {
+                closeFd(fd);
+                done(unreachable(), {}, 0, false);
+                return;
+            }
+            _target->createItem(itemTemplate, fields, fd, options, transferId, done);
+        },
+        [fd, done] {
+            closeFd(fd);
+            done(unreachable(), {}, 0, false);
+        });
 }
 
 void RecordingBackend::modifyItem(
@@ -185,12 +230,20 @@ void RecordingBackend::modifyItem(
         report(QStringLiteral("MODIFY id=%1 fields=%2 error=%3").arg(id, QString::number(changedFields, 16), errorName(error)));
         completion(error, result, remainingFields, shouldFetchContent);
     };
-    if (!_target) {
-        closeFd(fd);
-        done(unreachable(), {}, 0, false);
-        return;
-    }
-    _target->modifyItem(item, baseVersion, changedFields, fd, options, transferId, done);
+    forwardOrHold(
+        QStringLiteral("modify"), item.id,
+        [this, item, baseVersion, changedFields, fd, options, transferId, done] {
+            if (!_target) {
+                closeFd(fd);
+                done(unreachable(), {}, 0, false);
+                return;
+            }
+            _target->modifyItem(item, baseVersion, changedFields, fd, options, transferId, done);
+        },
+        [fd, done] {
+            closeFd(fd);
+            done(unreachable(), {}, 0, false);
+        });
 }
 
 void RecordingBackend::deleteItem(const QString &id, const ItemVersion &baseVersion, quint64 options, ErrorCompletion completion)
@@ -199,11 +252,16 @@ void RecordingBackend::deleteItem(const QString &id, const ItemVersion &baseVers
         report(QStringLiteral("DELETE id=%1 error=%2").arg(id, errorName(error)));
         completion(error);
     };
-    if (!_target) {
-        done(unreachable());
-        return;
-    }
-    _target->deleteItem(id, baseVersion, options, done);
+    forwardOrHold(
+        QStringLiteral("delete"), id,
+        [this, id, baseVersion, options, done] {
+            if (!_target) {
+                done(unreachable());
+                return;
+            }
+            _target->deleteItem(id, baseVersion, options, done);
+        },
+        [done] { done(unreachable()); });
 }
 
 void RecordingBackend::cancelTransfer(const QString &transferId)

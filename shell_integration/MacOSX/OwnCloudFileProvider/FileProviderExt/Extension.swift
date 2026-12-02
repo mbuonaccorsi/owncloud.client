@@ -45,11 +45,13 @@ struct ExtensionConfiguration {
 /// connection the app dials in on (ServiceSource, BackendConnection), and the
 /// app decides. The one local answer: a modification of only the fields the
 /// backend discards anyway succeeds with the item as the app has it.
+/// The Finder actions are in CustomActions.swift.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     let backend: BackendConnection
     let transfers: Transfers
     let serviceSource: ServiceSource
+    let materializedItems: MaterializedItems
 
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "extension")
 
@@ -67,15 +69,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                       }
                       return try manager.temporaryDirectoryURL()
                   },
-                  terminate: terminate)
+                  terminate: terminate,
+                  materializedEnumerator: {
+                      guard let manager = NSFileProviderManager(for: domain) else {
+                          throw NSFileProviderError(.providerDomainNotFound)
+                      }
+                      return manager.enumeratorForMaterializedItems()
+                  })
     }
 
-    /// temporaryDirectory: where downloads go; terminate: what the app's terminateWithReason: does after logging.
+    /// temporaryDirectory: where downloads go; terminate: what the app's terminateWithReason: does after logging;
+    /// materializedEnumerator: the system's enumerator of the materialised items (MaterializedItems).
     init(domain: NSFileProviderDomain, configuration: ExtensionConfiguration, backend: BackendConnection,
-         temporaryDirectory: @escaping () throws -> URL, terminate: @escaping (String) -> Void) {
+         temporaryDirectory: @escaping () throws -> URL, terminate: @escaping (String) -> Void,
+         materializedEnumerator: @escaping () throws -> NSFileProviderEnumerator = { throw NSFileProviderError(.providerDomainNotFound) }) {
         self.domain = domain
         self.backend = backend
         transfers = Transfers(backend: backend, temporaryDirectory: temporaryDirectory)
+        materializedItems = MaterializedItems(backend: backend, enumerator: materializedEnumerator)
+        // a change while the app was away, or a set the app dropped with a lost connection: every new
+        // connection gets the whole set
+        backend.onConnected { [weak materializedItems] in
+            materializedItems?.update {}
+        }
         serviceSource = ServiceSource(configuration: configuration, backend: backend, transfers: transfers, terminate: terminate)
         super.init()
         if configuration.teamIdentifier.isEmpty {
@@ -139,8 +155,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         return Enumerator(container: containerItemIdentifier, backend: backend)
     }
 
+    /// The set of downloaded items changed (a download, an eviction): the app gets the whole set.
     func materializedItemsDidChange(completionHandler: @escaping () -> Void) {
-        completionHandler()
+        materializedItems.update(completionHandler: completionHandler)
     }
 
     // MARK: Writing

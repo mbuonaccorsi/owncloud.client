@@ -24,7 +24,7 @@
  *   owncloud-fpprobe --fake-server --remove
  *                               as --remove, for the domain "fpprobe-fake"
  *
- * stdout carries one line per event, flushed at once (live_gate_l0.sh and live_gate_l1.sh wait for them):
+ * stdout carries one line per event, flushed at once (the live_gate_l*.sh scripts wait for them):
  *   DOMAIN_ADDED, ROOT_PATH=<path>, CONNECTED, DISCONNECTED, HELLO version=<n>,
  *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>,
  *   DOMAIN_USER_ENABLED, DOMAIN_USER_DISABLED: whether the user switched the provider on in
@@ -219,6 +219,10 @@ private:
 int usage()
 {
     std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] | --fake-server --remove\n", stderr);
+    // live_gate_l2.sh looks for this line in the binary: a probe without it lacks the L2 commands
+    std::fputs("--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online signout pause info list withheld stall "
+               "fail hold evict download pin unpin materialized quit\n",
+        stderr);
     return 2;
 }
 

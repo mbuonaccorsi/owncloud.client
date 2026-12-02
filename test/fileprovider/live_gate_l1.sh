@@ -25,7 +25,7 @@
 # "big" with 5,000 files and a folder "clash" with two pairs of names that clash by case and by
 # Unicode normalisation; every item is read-only. The gate changes it through the probe's control
 # channel (a FIFO on its stdin: add, edit, rename, move, delete, scan, offline, online, info,
-# withheld, stall, quit) and reads the probe's events on its stdout.
+# withheld, stall, evict, quit) and reads the probe's events on its stdout.
 #
 # Steps (each PASS/FAIL/SKIP, INFO for a measured answer, OBSERVE for a manual observation that was
 # not asked; every wait has a timeout):
@@ -43,7 +43,8 @@
 #    8  (Q9) touch, rm, mkdir, append, mv in the read-only domain: all refused, nothing changed or
 #       retried after 15 s; Finder's pending state is a manual observation
 #    9  (Q8) an xattr and a Finder tag on a downloaded file: kept? a retry loop (item lookups of the file)?
-#   10  (Q7) evict a downloaded file (fileproviderctl evict, else by hand), then cat: fetched again
+#   10  (Q7) evict a downloaded file (the probe's evict command, else fileproviderctl evict, else by
+#       hand in Finder), then cat: fetched again
 #   11  offline Alpha: an unlisted folder fails fast; online: it lists (reconnect, error resolved)
 #   12  (Q5) quit the probe: the disconnect reason, listed and downloaded content without the
 #       probe, relaunch on the same state: reconnects, and converges without action on the restarted
@@ -57,8 +58,8 @@
 # Duration: a passing run takes about 10 minutes plus the time to answer the prompts. Every wait
 # running into its timeout adds up to about an hour.
 #
-# The script runs only the probe, ls/cat/stat/touch/rm/mkdir/mv/xattr/plutil/xxd and fileproviderctl
-# evict: it never starts the app and never runs pluginkit or lsregister itself (the probe's host
+# The script runs only the probe, ls/cat/stat/touch/rm/mkdir/mv/xattr/plutil/xxd and, for a probe
+# without an evict command, fileproviderctl evict: it never starts the app and never runs pluginkit or lsregister itself (the probe's host
 # registers the extension the way the app does). Run it from a normal Terminal session: it needs
 # ~/Library/CloudStorage, the File Provider daemon and the unified log. A permission dialog may
 # appear at the first access (step 2 waits up to 180 s for it): click Allow.
@@ -980,33 +981,47 @@ dataless() { ls -lO "$target" 2>/dev/null | grep -q dataless; }
 note "before: $(ls -lO "$target" 2>&1)"
 check "docs/report.txt is downloaded (not dataless) before" "$(dataless; [ $? != 0 ]; echo $?)"
 fetches_before="$(grep -cE '^FETCH id=' "$probe_out" | tr -d ' ')"
-fpctl="$(command -v fileproviderctl || echo /usr/bin/fileproviderctl)"
-evicted_by="fileproviderctl evict"
+# the probe's evict (NSFileProviderManager evictItemWithIdentifier), as the app evicts; fileproviderctl
+# has no evict command on every macOS (27: exit 64), and an older probe has no evict command
+# evict_way: the way that was available (probe: it answered, whatever it answered; fileproviderctl: it
+# evicted), none when neither was: only then is an eviction that didn't happen no finding
+evicted_by="the probe's evict (NSFileProviderManager)"
 evict_rc=127
-if [ -x "$fpctl" ]; then
-    run_timed "$T_EVICT" q7-evict "$fpctl" evict "$target"
-    evict_rc="$RC"
-    note "fileproviderctl evict: exit $evict_rc $(head -2 "$out/q7-evict.txt" | tr '\n' ' ')"
+evict_way=none
+if cmd_reply "evict alpha docs/report.txt" '^(EVICT space=alpha |ERROR command evict)' "$T_EVICT" && [ "${LINE#EVICT }" != "$LINE" ]; then
+    note "probe: $LINE"
+    evict_way=probe
+    case "$LINE" in *" error=None "*) evict_rc=0 ;; *) evict_rc=1 ;; esac
 else
-    note "no fileproviderctl"
+    note "the probe did not evict: ${LINE:-no reply within ${T_EVICT}s}"
+    fpctl="$(command -v fileproviderctl || echo /usr/bin/fileproviderctl)"
+    evicted_by="fileproviderctl evict"
+    if [ -x "$fpctl" ]; then
+        run_timed "$T_EVICT" q7-evict "$fpctl" evict "$target"
+        evict_rc="$RC"
+        [ "$evict_rc" != 0 ] || evict_way=fileproviderctl
+        note "fileproviderctl evict: exit $evict_rc $(head -2 "$out/q7-evict.txt" | tr '\n' ' ')"
+    else
+        note "no fileproviderctl"
+    fi
 fi
 deadline=$((SECONDS + 10))
 while ! dataless && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
 if ! dataless && [ "$interactive" = 1 ]; then
+    say ">>> $evicted_by did not evict it. In Finder, right-click \"$target\" > Remove Download, then press Enter."
     evicted_by="Finder (Remove Download)"
-    say ">>> fileproviderctl did not evict it. In Finder, right-click \"$target\" > Remove Download, then press Enter."
     read -r -t "$T_PROMPT" _ < /dev/tty
     deadline=$((SECONDS + 10))
     while ! dataless && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
 fi
 note "after: $(ls -lO "$target" 2>&1)"
-if ! dataless && [ "$evict_rc" != 0 ] && [ "$interactive" = 0 ]; then
-    # neither way of evicting was available: not a finding about the backend
-    answer Q7 "OBSERVE: not evicted (fileproviderctl evict exit $evict_rc, see q7-evict.txt); evict by hand in Finder (Remove Download), then cat it"
-    result OBSERVE "fileproviderctl could not evict and nobody was asked to"
+if ! dataless && [ "$evict_way" = none ] && [ "$interactive" = 0 ]; then
+    # no way of evicting was available: not a finding about the backend (a probe that answered with an error is one)
+    answer Q7 "OBSERVE: not evicted ($evicted_by: exit $evict_rc, see the notes of step 10); evict by hand in Finder (Remove Download), then cat it"
+    result OBSERVE "$evicted_by could not evict and nobody was asked to"
 elif ! dataless; then
     check "the file is dataless after eviction" 1
-    answer Q7 "NOT evicted (fileproviderctl evict exit $evict_rc$([ "$interactive" = 1 ] && echo ', and not by Finder Remove Download either'))"
+    answer Q7 "NOT evicted ($evicted_by: exit $evict_rc$([ "$interactive" = 1 ] && echo ', and not by Finder Remove Download either'))"
     result FAIL "not evicted"
 else
     check "the file is dataless after eviction ($evicted_by)" 0
