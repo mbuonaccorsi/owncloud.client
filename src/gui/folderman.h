@@ -23,6 +23,11 @@
 #include <QList>
 #include <QObject>
 
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <optional>
+
 namespace OCC {
 
 class FolderMan;
@@ -228,6 +233,97 @@ public:
     /// Persists the account's choice, see accountUsesFileProvider(). Without it the account is a classic one.
     void setAccountUsesFileProvider(AccountState *accountState, bool uses);
 
+    /// The account's "virtual files" switch, see switchAccountToFileProviderAfterFinalSync() and switchAccountToClassic()
+    enum class VirtualFilesSwitch {
+        /// not offered: the account is a classic one and the macOS File Provider is not available
+        None,
+        /// "Use virtual files for this account": a classic account, and the File Provider is available
+        ToFileProvider,
+        /// "Stop using virtual files": the account uses the File Provider, offered even when this build can't load it
+        /// (switchToClassicBlocker() says why it can't be done then)
+        ToClassic
+    };
+    VirtualFilesSwitch virtualFilesSwitch(const QUuid &accountId) const;
+
+    /**
+     * Why the account can't start switching to the File Provider now, empty if it can: the account must be ready to sync and
+     * every folder able to sync (not paused, available, started), since the switch first synchronizes each of them.
+     */
+    QString switchToFileProviderBlocker(const QUuid &accountId) const;
+
+    /**
+     * Why the account can't switch back to classic folders, empty if it can: this build must load the File Provider and every
+     * File Provider folder of the account must be loaded, or their domain, store and stubs would be left behind.
+     */
+    QString switchToClassicBlocker(const QUuid &accountId) const;
+
+    struct VirtualFilesSwitchResult
+    {
+        /// set when the switch was refused or stopped: then nothing changed
+        QString error;
+        /// classic -> File Provider: the local folders of the removed classic folders, whose files stay where they are, unsynced
+        QStringList unsyncedLocalPaths;
+        /// display names of the spaces that should have got a folder in the new mode but didn't: they are offered as unsynced spaces
+        QStringList failedSpaces;
+        /// classic -> File Provider: the ignored files and conflict copies the final syncs reported, which were never uploaded and
+        /// exist only in the unsynced copies (the first maxListedLocalOnlyFiles of them, native separators) and their number.
+        /// Silently excluded files, such as hidden ones, are not reported by a sync.
+        QStringList localOnlyFiles;
+        qsizetype localOnlyFileCount = 0;
+    };
+    static constexpr qsizetype maxListedLocalOnlyFiles = 20;
+
+    /**
+     * Switches a classic account to the File Provider, without losing local changes.
+     *
+     * Refused for switchToFileProviderBlocker(). Otherwise every folder of the account gets a final sync with a full local
+     * discovery. A sync of the folder that starts again right after it (eg for changes seen when it started, or a follow-up the
+     * engine asked for) is part of it. Each folder's last sync must end without errors (ignored files and conflict copies are
+     * allowed and reported), need no follow-up and have looked at every local file (else one more is run). Then, when no folder reported a changed file or started syncing again for fileProviderSwitchQuietPeriod, the
+     * changes the folder watchers still batch are flushed: none may be real. Only then is the account switched; otherwise, or when a
+     * folder can't sync any more, syncs more than maxFinalSyncRuns times, or none of its final syncs gets going for
+     * fileProviderSwitchStallTimeout, the switch is stopped and nothing changes.
+     *
+     * The switch removes each classic folder, keeping its files on disk, marks the account as a File Provider account and adds a
+     * File Provider folder for each of its spaces through the initial-folder path.
+     *
+     * done is called exactly once, from the event loop (never from within a sync signal), unless FolderMan shuts down first.
+     */
+    void switchAccountToFileProviderAfterFinalSync(AccountState *accountState, std::function<void(const VirtualFilesSwitchResult &)> done);
+
+    /// Whether switchAccountToFileProviderAfterFinalSync() is waiting for the account's final syncs
+    bool isSwitchingToFileProvider(const QUuid &accountId) const;
+
+    /// Stops a switch that is waiting for the final syncs: its done callback gets an error, nothing changes
+    void cancelSwitchToFileProvider(const QUuid &accountId);
+
+    /// How long the folders must stay quiet after their final syncs before the switch to the File Provider is done
+    static std::chrono::milliseconds fileProviderSwitchQuietPeriod;
+    /// How long the switch to the File Provider waits for a final sync to start while none is running
+    static std::chrono::milliseconds fileProviderSwitchStallTimeout;
+    /// How often a folder may sync during the switch to the File Provider before it counts as changing all the time
+    static constexpr int maxFinalSyncRuns = 20;
+
+    /**
+     * Switches a File Provider account back to classic folders. Refused for switchToClassicBlocker().
+     *
+     * Removes every File Provider folder (the plugin removes the domain with the last one, the system preserves unsynced edits),
+     * unmarks the account and adds a classic folder for each space that had a File Provider folder, under the account's default
+     * sync root, through the initial-folder path. An account without a sync root gets the suggested one. Spaces the user didn't
+     * sync stay unsynced.
+     */
+    VirtualFilesSwitchResult switchAccountToClassic(AccountState *accountState);
+
+    /**
+     * Whether the folder's vfs last reported Vfs::BackendState::DisabledByUser: the user switched the provider off in the system
+     * settings, see Vfs::openProviderSettings(). Tracked from Vfs::backendStateChanged for folders whose vfs doesn't use the sync
+     * engine; backendDisabledByUserChanged() announces changes.
+     */
+    bool isBackendDisabledByUser(Folder *folder) const;
+
+    /// Test seam: replaces AccountState::readyForSync() in switchToFileProviderBlocker(), null restores it
+    void setAccountReadyForSyncCheckForTesting(std::function<bool(AccountState *)> check);
+
 
     /**
      * Returns the folder which the file or directory stored in path is in
@@ -338,6 +434,9 @@ Q_SIGNALS:
     // void unsyncedSpacesChanged(QUuid accountId, QSet<GraphApi::Space *> unsyncedSpaces, int totalSpaceCount);
     void unsyncedSpaceCountChanged(QUuid accountId, int unsyncedCount, int totalSpaces);
 
+    /// isBackendDisabledByUser() changed for the folder
+    void backendDisabledByUserChanged(OCC::Folder *folder);
+
 public Q_SLOTS:
 
     /**
@@ -394,8 +493,10 @@ private:
      *  the spaces. this function loads all the spaces into folders in the FolderMan and saves them in an efficient manner
      *
      *  emits folderListChanged
+     *
+     *  onlySpaceIds limits the folders to those spaces
      */
-    void loadSpacesAndCreateFolders(AccountState *accountState, bool useVfs);
+    void loadSpacesAndCreateFolders(AccountState *accountState, bool useVfs, const std::optional<QSet<QString>> &onlySpaceIds = {});
 
     /**
      *  similar to loadSpacesAndCreateFolders but it skips the folder creation and basically just calls onSpacesAdded to ensure the
@@ -480,6 +581,21 @@ private:
     /// Such a space must not get another folder, nor be offered as unsynced.
     bool hasKeptFileProviderDefinition(const QUuid &accountId, const QString &spaceId) const;
 
+    /// The switch itself, once the final syncs of switchAccountToFileProviderAfterFinalSync() are done
+    VirtualFilesSwitchResult switchAccountToFileProvider(AccountState *accountState);
+
+    /// Ends a pending switch to the File Provider: switches when abortReason is empty, else reports it. Calls its done callback.
+    void finishSwitchToFileProvider(const QUuid &accountId, const QString &abortReason);
+
+    bool isAccountReadyForSync(AccountState *accountState) const;
+
+    /// Why the folder can't run a final sync before a switch to the File Provider, empty if it can
+    QString finalSyncBlocker(Folder *folder) const;
+
+    /// After a virtual files switch added the account's folders: spaces with a folder are no longer unsynced, those without one
+    /// are. Returns the display names of those that should have got one (expectedSpaceIds).
+    QStringList settleUnsyncedSpacesAfterSwitch(AccountState *accountState, const QSet<QString> &expectedSpaceIds);
+
     // finds all folder configuration files
     // and create the folders
     QString getBackupName(QString fullPathName) const;
@@ -535,6 +651,15 @@ private:
     // File Provider folder definitions kept in the settings although addFolder failed (eg the plugin is missing):
     // account id -> space ids. Cleared with the account's folders and on shutdown.
     QHash<QUuid, QSet<QString>> _keptFileProviderSpaces;
+
+    // folders whose vfs last reported Vfs::BackendState::DisabledByUser, see isBackendDisabledByUser()
+    QSet<Folder *> _backendDisabledByUserFolders;
+
+    // switches to the File Provider waiting for their final syncs, by account id
+    struct PendingFileProviderSwitch;
+    QHash<QUuid, std::shared_ptr<PendingFileProviderSwitch>> _pendingFileProviderSwitches;
+
+    std::function<bool(AccountState *)> _accountReadyForSyncCheck;
 
     // as far as I can tell these are paused folders, not to be confused with folders whose space is disabled. We add and remove folders to this
     // set when they are paused/resumed but aside from that we don't really do anything with it.

@@ -83,6 +83,7 @@ public:
     }
 
     auto empty() { return _queue.empty(); }
+    bool contains(Folder *folder) const { return _scheduledFolders.count(folder) != 0; }
     auto size() { return _queue.size(); }
 
     std::pair<Folder *, SyncScheduler::Priority> pop()
@@ -165,9 +166,15 @@ void SyncScheduler::enqueueFolder(Folder *folder, Priority priority)
 
     qCInfo(lcSyncScheduler) << "Enqueue" << folder->path() << priority << "QueueSize:" << _queue->size();
     _queue->enqueueFolder(folder, priority);
+    Q_EMIT folderEnqueued(folder);
     if (!_currentSync) {
         startNext();
     }
+}
+
+bool SyncScheduler::isQueued(Folder *folder) const
+{
+    return _queue->contains(folder);
 }
 
 void SyncScheduler::startNext()

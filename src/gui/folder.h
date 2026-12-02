@@ -310,6 +310,13 @@ public:
     bool isSyncRunning() const;
 
     /**
+     * Hands the changes the folder watcher is still batching to slotWatchedPathsChanged() now.
+     *
+     * Returns whether any of them is a real local change, one that the next sync has to upload.
+     */
+    bool flushPendingLocalChanges();
+
+    /**
      * return the last sync result with error message and status
      */
     SyncResult syncResult() const { return _syncResult; }
