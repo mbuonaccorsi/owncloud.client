@@ -366,3 +366,62 @@ Exit (worktree): BUILD and OFF green; `live_gate_l0.sh --dry-run`; `test_dev_pac
 
 ### Live Gate L0 (orchestrator, after W2-C and W2-P merge)
 `admin/osx/setup_dev_branding.sh cloud.buonaccorsi.owncloud`; confirm `OEM.cmake` sets `WITHOUT_AUTO_UPDATER`; `$D/oc-build.sh <root> <root>/build-dev -DBUILD_FILE_PROVIDER=ON -DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=CXRPKP22Y7. -DOC_CODESIGN_IDENTITY="Apple Development: Michael Buonaccorsi (9P88XTR362)"`; `OC_BUILD_TARGET=mac_sign_dev` same args; `admin/osx/install_dev.sh`; `test/fileprovider/live_gate_l0.sh /Applications/owncloud-dev.app`. Bring output + log capture to the architect (transport ruling, anchor-ordering question, Wave 3 briefs). A run with identity `-` is informational only (separate build dir).
+
+## Live Gate L0 result and Wave 3 final briefs (architect, after L0)
+
+### L0 result (2026-12-01, macOS 27.2.1, team CXRPKP22Y7): PASS 9/9
+- Transport works: `getServiceWithName:itemIdentifier:` connected every time; ping, hello both ways, enumerate, fetch with fd passing, reconnect after restart, bell after killing the extension, domain removal. Peer code-signing requirement satisfied both ways.
+- An app copied with ditto has an unregistered appex (FP -2001/-2014) until `lsregister -f -R` + `pluginkit -a`.
+- Third-party providers start user-disabled (`_enabledByDefault=false`): addDomain/XPC/hello succeed but every sync job fails -2011 "Sync is not enabled" and ls/cat → ETIMEDOUT. The user enables the provider once in System Settings → General → Login Items & Extensions → File Providers (entry visible only while a domain exists; persists). No API to read userEnabled before addDomain; `NSFileProviderDomain.userEnabled` + `NSFileProviderDomainDidChange` after; `[FIFinderSyncController showExtensionManagementInterface]` opens the pane (Apple forums 812279). Provider name in Settings = .app file name.
+- Plan risk 4 (secondary executable) is NOT real — closed.
+- Anchor ordering: `currentSyncAnchor` arrived before `enumerateItems` for root and `probe` every time; L1 confirms with a moving anchor.
+
+### Rulings
+- Transport: keep the service route; drop the Unix-socket fallback from the plan; delete the URL fallback route (W3-H).
+- `isRestricted = true` (W3-C); L1 confirms the dial still connects, else revert to false.
+- Hello `ok=false`: the extension exits itself (W3-C); DomainController's requestExtensionTermination stays best-effort.
+- L0 findings: registration at start, `domainUserEnabled` + change signal, probe/gate output, `install_dev.sh --register`, bundle names → W3-H. `Vfs::BackendState::DisabledByUser` and `Vfs::openProviderSettings()` declared by W3-H. DomainController reaction + GUI message with button → W4-B.
+- Start now: W3-C, W3-E, W3-H. After W2-A merges: W3-A. After W2-A and W3-H merge: W3-P.
+
+### W3-H Host hardening from L0
+Owns `MAC/fileproviderhost.h`, `MAC/fileproviderhost_mac.{h,mm}`, `MAC/fileproviderhost_loopback.{h,cpp}`, `MAC/fileproviderhost_factory.cpp`, `src/common/vfs.{h,cpp}`, `src/gui/MacOSXBundleInfo.plist`, `admin/osx/install_dev.sh`, `admin/osx/test_dev_packaging.sh`, `test/fileprovider/**` (static mode and L0 script only), `MAC/test/testxpcadapter.mm` (host tests). Input: the debugger's unbuilt diff `/private/tmp/claude-501/-Users-mbuonaccorsi-Repos-owncloud-client/b9eccbcf-5d3b-4289-a1e2-584e61cc399c/scratchpad/fp/debug/patch/proposed.diff` (treat as unreviewed) and the L0 report.
+- Registration: once per process before the first addDomain, `pluginkit -a <main bundle>/Contents/PlugIns/FileProviderExt.appex`; if addDomain still fails with -2001/-2014: `lsregister -f -R <app bundle>`, `pluginkit -a` again, retry addDomain once. Never block the main thread (async QProcess or the host's queue). Log each step. Don't touch `Utility::startShellIntegration`.
+- `fileproviderhost.h`: `virtual void domainUserEnabled(std::function<void(const QString &error, bool enabled)>) = 0;` `Q_SIGNAL void domainUserEnabledChanged(bool enabled);` (via NSFileProviderDomainDidChange, main thread, only on change); `virtual void openProviderSettings() = 0;` (`[FIFinderSyncController showExtensionManagementInterface]`; link FinderSync.framework in a file you own or report the CMake line for W3-A). Loopback reports enabled with a test hook to flip it.
+- `vfs.h`: `BackendState::DisabledByUser`, `virtual void openProviderSettings() {}`; no behaviour change elsewhere.
+- Remove the URL fallback route. Guard the `onMainThread` teardown race (block arriving during/after ~QCoreApplication dropped safely).
+- `MacOSXBundleInfo.plist`: CFBundleName + CFBundleDisplayName = application name.
+- `install_dev.sh --register` (lsregister + pluginkit -a). Probe prints `DOMAIN_USER_DISABLED`/`DOMAIN_USER_ENABLED`. `live_gate_l0.sh` fails fast with a clear instruction when the domain is disabled.
+Exit: BUILD, TEST, OFF; `TEST -R XpcAdapter`; `test_dev_packaging.sh`; `live_gate_l0.sh --dry-run`. After merge the orchestrator re-runs L0 from a fresh ditto copy without manual registration (must pass 9/9). Test-engineer: domainUserEnabled + change signal on loopback; registration command construction via the host seam; teardown-race guard.
+
+### W3-C Extension write path
+Owns `EXT/FileProviderExt/**`, `EXT/FileProviderExtTests/**`, `EXT/Shared/OCFileProviderInterfaces.h`. Read plan §4.5, §4.7; backendservice.h rules on fields/options/remainingFields.
+- createItem/modifyItem/deleteItem forward the template/item dict, raw fields and options, base version, optional read FileHandle on the contents URL (regular files only); each call a new transfer id with a Progress. Reply mapping: item, remainingFields (always 0), shouldFetchContent. Template serialisation Item → dict with the same keys. Info.plist `NSExtensionFileProviderSupportsFailingUploadOnConflict = true`. Hello ok=false → log, exit(0). `isRestricted = true`. Keep the metadata-only modifyItem local success. Leave materializedItemsDidChange, custom actions, decorations for W4-D. Use the VersionConflict hook (`modifyFailsOnConflict = options.contains(.failOnConflict)` on modifyItem).
+Exit: XCT; BUILD; `test_dev_packaging.sh`. Test-engineer: exact fields/options/base version forwarded; handle only for regular files with .contents; cancel → cancelTransfer; template round trip; hello-false exit path (exit injected).
+
+### W3-E Upload primitives
+Owns `MAC/transfermanager.{h,cpp}`, `MAC/conflictpolicy.{h,cpp}`, `MAC/test/testtransfermanager.cpp`, `MAC/test/testconflictpolicy.cpp`. Read plan §4.5, §4.7; ruling 12/13 (checksum); existing download lifecycle (abortAll, watchdog, authenticationFailed).
+Publish `void upload(Account*, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag, const QString &transferId, std::function<void(const Error &, const QString &etag, const QString &fileId, int httpStatus)>);` — PUTFileJob with a QFile on the fd (callee owns/closes); headers X-OC-Mtime, OC-Checksum (account's preferred type, computed from the fd), If-Match only when given; same cap/watchdog/cancel/abortAll as downloads; 412 → VersionConflict, 404/409 → NoSuchItem, 507 → InsufficientQuota, 401 → NotAuthenticated, 403 → NotPermitted. `conflictpolicy`: `conflictFileName()` (Utility::makeConflictFileName), `isExcludedName()` (.DS_Store, Office lock files, exclude list), pure decision functions for every row of plan §4.7.
+Exit: `TEST -R "TransferManager|ConflictPolicy"`, full TEST. Test-engineer (FakeAM setHonourIfMatch(true)): header presence/absence, each status mapping, fd closed on every path, cancel/abort, decision table.
+
+### W3-A Wiring + in-process e2e (after W2-A merges)
+Owns `MAC/domaincontroller.*`, `MAC/vfs_mac.*`, `MAC/spacebackend.*`, `MAC/remotechangescanner.*`, `MAC/offlinespaceservice.*`, `MAC/xpcbackendadapter_mac.*`, `MAC/CMakeLists.txt`, `MAC/test/CMakeLists.txt`, `MAC/test/testfpintegration.cpp`, fix-ups to those classes' tests.
+- Default factory creates SpaceBackend.
+- Attach must not depend on the network: attachSpace completes once the domain is set up and the SpaceRow written; start() runs in the background; on ServerUnreachable/NotAuthenticated the Space reports Offline and start() is retried on setHostState(Online), spaceChanged and a 30 s timer; routed calls meanwhile reply ServerUnreachable (keeps offline launch from a permanent SetupError and FolderManFileProviderTest green). Decide whether OfflineSpaceService is still needed; delete if not.
+- Adapter uses OCFPBackendInterface()/OCFPExtensionInterface() from EXT/Shared/OCFileProviderInterfaces.h; `static_assert(DomainController::protocolVersion == OCFP_PROTOCOL_VERSION)`.
+- Transfer progress → host->reportTransferProgress. CMake: add the link line W3-H reports (FinderSync.framework).
+Exit: `TEST -R "FpIntegration|DomainController|SpaceBackend|FolderManFileProvider"`, full TEST, OFF. Test-engineer (FpIntegration: FolderMan + plugin code + loopback host + FakeAM via BackendService): add FP folder → root list → Space list → paged folder list → fetchContents bytes → remote change → requestScan → enumerateChanges; two Spaces; attach with server unreachable then recovery; remove folder → domain + db removed; app-quit sequence.
+
+### W3-P Probe full mode + L1 gate (after W2-A and W3-H merge)
+Owns `test/fileprovider/**`. `owncloud-fpprobe --fake-server`: real DomainController + real SpaceBackend + real host against a FakeAM account; domain id `fpprobe-fake`; two Spaces; seeded tree incl. a 5,000-entry folder and case/normalisation clashes (report before working around test-util linking problems). Control channel (stdin or FIFO) mutating the fake server and triggering requestScan: add, edit, rename, move, delete, scan, offline, online, quit. `live_gate_l1.sh` with the same guards/timeouts as L0. Exit (worktree): BUILD; `live_gate_l1.sh --dry-run`.
+
+### What L1 must answer (run from /Applications after W3-A, W3-C, W3-H, W3-P merge)
+1. Full read chain: both Spaces top-level; listing/paging of the 5,000-entry folder with wall time and main-thread stall; cat with checksum validation.
+2. Remote add/edit/rename/move/delete appear after `scan`; capture currentSyncAnchor vs working-set enumeration order with a moving anchor (closes ruling 14).
+3. fileproviderd behaviour when a folder container's enumerateChanges replies SyncAnchorExpired: one re-enumeration or a loop?
+4. Does the dial still connect with isRestricted = true?
+5. Clean quit: disconnect reason shown/logged? downloaded files readable? relaunch recovers without action?
+6. Fresh ditto install works with no manual registration; Settings entry name after the plist change.
+7. Eviction (fileproviderctl or remove download) then re-fetch.
+8. Finder tags/xattrs survive? retry loop from unstored fields?
+9. Read-only caps: write attempts (touch, rm) refused cleanly, nothing left pending.
+10. Clashing names: second withheld without errors.
