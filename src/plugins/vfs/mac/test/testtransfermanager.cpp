@@ -251,6 +251,24 @@ private:
     QByteArray _body;
 };
 
+/// A reply that never answers and outlives Qt's transfer timeout (its first abort), like a
+/// connection stalled where the timeout doesn't reach; a later abort ends it.
+class StuckReply : public GatedReply
+{
+public:
+    using GatedReply::GatedReply;
+
+    void abort() override
+    {
+        if (_abortsIgnored++ > 0) {
+            GatedReply::abort();
+        }
+    }
+
+private:
+    int _abortsIgnored = 0;
+};
+
 QByteArray checksumOf(const QByteArray &data, CheckSums::Algorithm algorithm)
 {
     QBuffer buffer;
@@ -1036,22 +1054,32 @@ private Q_SLOTS:
 
     void testWatchdog_data()
     {
+        QTest::addColumn<bool>("parkFor401");
         QTest::addColumn<bool>("clearQueue");
+        QTest::addColumn<bool>("byWatchdog");
         QTest::addColumn<ErrorCode>("expected");
         // the refresh never ends: still waiting for credentials
-        QTest::newRow("refresh hangs") << false << ErrorCode::NotAuthenticated;
-        // the parked job was dropped without anyone telling us
-        QTest::newRow("job dropped") << true << ErrorCode::ServerUnreachable;
+        QTest::newRow("refresh hangs") << true << false << true << ErrorCode::NotAuthenticated;
+        // the parked job is dropped: AbstractNetworkJob::abort() deletes a job held for a retry,
+        // and the destroyed() handler reports it at once, long before the watchdog would
+        QTest::newRow("job dropped") << true << true << false << ErrorCode::ServerUnreachable;
+        // sent, and the reply never answers nor ends at the transfer timeout
+        QTest::newRow("reply never ends") << false << false << true << ErrorCode::ServerUnreachable;
     }
 
     void testWatchdog()
     {
+        QFETCH(bool, parkFor401);
         QFETCH(bool, clearQueue);
+        QFETCH(bool, byWatchdog);
         QFETCH(ErrorCode, expected);
         auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
         auto account = accountState->account();
         JobQueueGuard guard(account->jobQueue());
         fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!parkFor401) {
+                return new StuckReply(op, request, fakeAm(account));
+            }
             guard.block();
             return new FakeErrorReply(op, request, fakeAm(account), 401);
         });
@@ -1064,15 +1092,24 @@ private Q_SLOTS:
         QElapsedTimer timer;
         timer.start();
         manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(outcome, fd));
-        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        if (parkFor401) {
+            QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        }
         if (clearQueue) {
             guard.clear();
         }
         QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
-        QVERIFY(timer.elapsed() >= 1900);
+        if (byWatchdog) {
+            QVERIFY(timer.elapsed() >= 1900);
+        } else {
+            QVERIFY2(timer.elapsed() < 1000, qPrintable(QString::number(timer.elapsed())));
+        }
         QCOMPARE(outcome.error.code, expected);
         QVERIFY(outcome.fdClosedAtCompletion);
         QCOMPARE(manager.runningCount(), 0);
+        // and nothing more arrives
+        QTest::qWait(100);
+        QCOMPARE(outcome.calls, 1);
     }
 
     // review round 1, defect 2: NoError is not success
