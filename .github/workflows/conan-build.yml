@@ -3,7 +3,9 @@ name: Conan build
 # Builds the client against the locked Conan dependencies, which the GitLab dependency
 # builder publishes to ghcr.io (see .github/actions/conan-deps), and runs its tests. Runs on
 # every code change, next to the Craft build in main.yml, which it replaces later; Linux,
-# macOS arm64, macOS x86_64 and Windows x86_64 so far.
+# macOS arm64, macOS x86_64 and Windows x86_64 so far. The macOS jobs build with the File
+# Provider virtual files (BUILD_FILE_PROVIDER=ON, experimental, off by default); Craft's macOS
+# job in main.yml builds and tests the default, without it.
 
 on:
   push:
@@ -218,8 +220,28 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    name: Build and test macos-armv8
+    name: Build and test macos-armv8${{ matrix.variant }}
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The File Provider plugin, its extension and the live gates' probe with the ad hoc
+          # settings (the build itself signs nothing): no peer team, so the app and the extension
+          # don't check each other's code signature. The whole test suite, the extension's XCTests
+          # and the packaging scripts' checks.
+          - variant: ''
+            team-prefix: ''
+            codesign-identity: ''
+          # A team build: a team prefix and a code signing identity other than "-" give the app and
+          # the extension a peer team (OC_FP_TEAM_ID, OCFPTeamIdentifier), so the host's code-signing
+          # requirement is compiled in, and the unit tests must get past it through their seam
+          # (MacFileProviderHostSeam::skipPeerRequirement; XpcAdapterTest fails without it). A
+          # made-up team: nothing is signed (mac_sign_dev is not part of the build) and no secret
+          # is used; the extension is built with CODE_SIGN_IDENTITY=- whatever the identity.
+          - variant: '-fp-team'
+            team-prefix: 'ABCDE12345.'
+            codesign-identity: 'Apple Development: CI (ABCDE12345)'
     steps:
       # GitHub's merge commit, as for Linux above.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -257,24 +279,60 @@ jobs:
           generators-folder: build
           cmake-generator: Ninja
       - name: Build
+        env:
+          TEAM_PREFIX: ${{ matrix.team-prefix }}
+          CODESIGN_IDENTITY: ${{ matrix.codesign-identity }}
         run: |
           # conanbuild.sh puts the locked cmake on PATH; the compiler is the Xcode selected above.
           # WITH_AUTO_UPDATER: builds the Sparkle updater (src/gui/updater), so the client is
           # compiled and linked against the Conan Sparkle framework. Craft's macOS job leaves it off.
           source build/conanbuild.sh
-          cmake --preset conan-release -DBUILD_TESTING=ON -DFORCE_ASSERTS=ON -DWITH_AUTO_UPDATER=ON
+          fp_args=(-DBUILD_FILE_PROVIDER=ON)
+          if [ -n "$TEAM_PREFIX" ]; then
+            fp_args+=("-DSOCKETAPI_TEAM_IDENTIFIER_PREFIX=$TEAM_PREFIX" "-DOC_CODESIGN_IDENTITY=$CODESIGN_IDENTITY")
+          fi
+          cmake --preset conan-release -DBUILD_TESTING=ON -DFORCE_ASSERTS=ON -DWITH_AUTO_UPDATER=ON "${fp_args[@]}"
           cmake --build --preset conan-release
+      - name: Check the extension's peer team
+        env:
+          TEAM_PREFIX: ${{ matrix.team-prefix }}
+        run: |
+          # The team build is only worth its runner when the peer team really is set: the extension's
+          # Info.plist carries it (OCFPTeamIdentifier, from the same OC_FP_PEER_TEAM as OC_FP_TEAM_ID).
+          plist="$(find build -path '*/owncloud.app/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist' | head -n 1)"
+          [ -n "$plist" ] || { echo "::error::no File Provider extension in the built app"; exit 1; }
+          team="$(/usr/libexec/PlistBuddy -c 'Print :OCFPTeamIdentifier' "$plist")"
+          echo "OCFPTeamIdentifier: '$team'"
+          if [ "$team" != "${TEAM_PREFIX%.}" ]; then
+            echo "::error::the extension's peer team is '$team', expected '${TEAM_PREFIX%.}'"
+            exit 1
+          fi
       - name: Test
         run: |
           # conanrun.sh: the shared Qt and the Sparkle framework from the Conan cache.
           source build/conanbuild.sh
           source build/conanrun.sh
           ctest --preset conan-release --output-on-failure
+      - name: Extension tests (XCTest)
+        # The test target compiles the extension's sources itself, with made-up bundles: the
+        # team and identity of the variant don't reach it, so once is enough.
+        if: ${{ !cancelled() && matrix.variant == '' }}
+        run: |
+          xcodebuild test \
+            -project shell_integration/MacOSX/OwnCloudFileProvider/OwnCloudFileProvider.xcodeproj \
+            -scheme FileProviderExtTests -destination 'platform=macOS' \
+            CODE_SIGN_IDENTITY=- SYMROOT="$PWD/build/fp-xctest"
+      - name: Packaging checks
+        # admin/osx/test_dev_packaging.sh's scripts stage: the dev signing, install and branding
+        # scripts and the live gates' guards against made-up bundles, signed ad hoc; needs nothing
+        # built. Never launches an app, never runs pluginkit, never installs outside its scratch dir.
+        if: ${{ !cancelled() && matrix.variant == '' }}
+        run: admin/osx/test_dev_packaging.sh scripts
       - name: Upload the test log
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conan-build-macos-armv8-test-log
+          name: conan-build-macos-armv8${{ matrix.variant }}-test-log
           path: build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
       # The system writes the crash reports asynchronously: wait until they stop changing, at most a minute.
@@ -295,7 +353,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conan-build-macos-armv8-crash-reports
+          name: conan-build-macos-armv8${{ matrix.variant }}-crash-reports
           path: |
             ~/Library/Logs/DiagnosticReports/*Test-*.ips
             ~/Library/Logs/DiagnosticReports/test_helper-*.ips
@@ -433,8 +491,10 @@ jobs:
           # conanbuild.sh puts the locked cmake on PATH; the compiler is the Xcode selected above.
           # WITH_AUTO_UPDATER: builds the Sparkle updater (src/gui/updater), so the client is
           # compiled and linked against the Conan Sparkle framework. Craft's macOS job leaves it off.
+          # BUILD_FILE_PROVIDER: the File Provider plugin and its x86_64 extension (ARCHS from the
+          # toolchain), ad hoc, as the arm64 job's first variant; its XCTests run there only.
           source build/conanbuild.sh
-          cmake --preset conan-release -DBUILD_TESTING=ON -DFORCE_ASSERTS=ON -DWITH_AUTO_UPDATER=ON
+          cmake --preset conan-release -DBUILD_TESTING=ON -DFORCE_ASSERTS=ON -DWITH_AUTO_UPDATER=ON -DBUILD_FILE_PROVIDER=ON
           cmake --build --preset conan-release
       - name: Test
         run: |
