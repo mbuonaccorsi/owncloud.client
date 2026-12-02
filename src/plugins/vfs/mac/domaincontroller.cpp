@@ -457,6 +457,8 @@ void DomainController::attachCurrent()
     if (_userDisabled) {
         reportUserDisabled(spaceId);
     }
+    // a Space attached again after the last signed-out one was detached: its state, if not Online, was pushed before
+    endSignOutIfOver();
 
     // in the background: the attach needs no network
     QPointer<DomainController> guard(this);
@@ -548,6 +550,15 @@ void DomainController::retryStarts()
 
 void DomainController::detachSpace(const QString &spaceId)
 {
+    dropSpace(spaceId);
+    // the detached Space may have been the last signed-out one (none left: nothing to serve, the next push decides)
+    if (!_attached.isEmpty()) {
+        endSignOutIfOver();
+    }
+}
+
+void DomainController::dropSpace(const QString &spaceId)
+{
     QList<PendingAttach> dropped;
     for (auto it = _queue.begin(); it != _queue.end();) {
         if (it->spaceId == spaceId) {
@@ -591,7 +602,8 @@ void DomainController::removeSpace(const QString &spaceId, std::function<void()>
         }
     };
 
-    detachSpace(spaceId);
+    // not detachSpace(): this may remove the domain (Vfs::stop() detached the Space before)
+    dropSpace(spaceId);
     if (_shutDown) {
         done();
         return;
@@ -666,6 +678,7 @@ void DomainController::removeDomain(std::function<void()> done)
     _unreachableResolvePending = false;
     _reconnectedWhileUnreachable = false;
     _scanWhenReachable = false;
+    _serverUnreachable = false;
     if (!ensureHost()) {
         closeStoreAndDeleteFiles();
         _removingDomain = false;
@@ -776,30 +789,22 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
         attached->service->setHostState(state);
     }
 
-    if (state == previous) {
-        return;
-    }
+    const bool changed = state != previous;
     if (state == Vfs::HostState::SignedOut) {
-        disconnectForSignOut();
+        if (changed) {
+            disconnectForSignOut();
+        }
         return;
     }
 
-    // each once per change of the domain's condition, not once per Space
-    bool reconnected = false;
-    if (previous == Vfs::HostState::SignedOut && _signedOutDisconnected && !anySpaceSignedOut()) {
-        // the last signed-out Space left that state, whatever it is now (paused, offline): the domain comes back
-        _signedOutDisconnected = false;
-        _scanWhenReachable = true;
-        qCInfo(lcFpDomain) << "No Space is signed out any more: reconnecting domain" << _domainId;
-        reconnected = resolveError(ErrorCode::NotAuthenticated, true);
-        // the server's return (later, when signing in passes Offline) doesn't reconnect again
-        _reconnectedWhileUnreachable = reconnected;
-    }
+    // each once per change of the domain's condition, not once per Space; checked on every push, also of an unchanged state
+    // (a Space attached again pushes the state it had before)
+    const bool reconnected = endSignOutIfOver();
     bool scan = false;
     if (state == Vfs::HostState::Online && _serverUnreachable && isServerReachable()) {
-        // the account is back online: only a Space going Online says so (a paused one knows nothing of the server)
+        // the account is back online: only a Space being Online says so (a paused one knows nothing of the server)
         _serverUnreachable = false;
-        const bool reconnect = !reconnected && !std::exchange(_reconnectedWhileUnreachable, false);
+        const bool reconnect = !std::exchange(_reconnectedWhileUnreachable, false) && !reconnected;
         resolveError(ErrorCode::ServerUnreachable, reconnect);
         // after a sign-in: what changed meanwhile
         scan = std::exchange(_scanWhenReachable, false);
@@ -812,9 +817,24 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
     if (scan) {
         scanAllSpaces();
     }
-    if (guard && state == Vfs::HostState::Online) {
+    if (guard && changed && state == Vfs::HostState::Online) {
         startSpace(spaceId);
     }
+}
+
+bool DomainController::endSignOutIfOver()
+{
+    if (!_signedOutDisconnected || _shutDown || anySpaceSignedOut()) {
+        return false;
+    }
+    // the last signed-out Space left that state, whatever it is now (paused, offline), or was detached: the domain comes back
+    _signedOutDisconnected = false;
+    _scanWhenReachable = true;
+    qCInfo(lcFpDomain) << "No Space is signed out any more: reconnecting domain" << _domainId;
+    const bool reconnected = resolveError(ErrorCode::NotAuthenticated, true);
+    // the server's return (later, when signing in passes Offline) doesn't reconnect again
+    _reconnectedWhileUnreachable = reconnected && _serverUnreachable;
+    return reconnected;
 }
 
 bool DomainController::resolveError(ErrorCode code, bool reconnect)
@@ -833,6 +853,8 @@ bool DomainController::resolveError(ErrorCode code, bool reconnect)
     }
     if (reconnect) {
         _host->reconnectDomain();
+        // whatever disconnected it is over
+        _signedOutDisconnected = false;
     }
     _host->signalErrorResolved(code);
     return reconnect;

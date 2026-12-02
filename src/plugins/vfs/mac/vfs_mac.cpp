@@ -41,7 +41,8 @@ QString VfsMac::filesystemRoot() const
 void VfsMac::setHostState(HostState state)
 {
     _hostState = state;
-    if (_controller && !_spaceId.isEmpty()) {
+    // after stop() the Space is not the folder's any more: the next start() passes the state on
+    if (_controller && !_spaceId.isEmpty() && !_stopped) {
         _controller->setHostState(_spaceId, state);
     }
 }
@@ -68,6 +69,7 @@ Vfs::HostState VfsMac::hostState() const
 void VfsMac::stop()
 {
     ++_startGeneration;
+    _stopped = true;
     if (_controller) {
         disconnect(_controller, nullptr, this, nullptr);
         _controller->detachSpace(_spaceId);
@@ -148,6 +150,7 @@ void VfsMac::startImpl(const VfsSetupParams &params)
     _controller = controller;
     _account = params.account;
     _spaceId = params.spaceId;
+    _stopped = false;
 
     connect(controller, &DomainController::spaceStateChanged, this, [this](const QString &spaceId, Vfs::BackendState state, const QString &message) {
         if (spaceId != _spaceId) {

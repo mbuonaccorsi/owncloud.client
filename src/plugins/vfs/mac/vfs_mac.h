@@ -92,6 +92,8 @@ private:
     QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;
+    /// stop() ran since the last start(): setHostState() only records the state
+    bool _stopped = false;
     QString _backendStateMessage;
     /// Identifies the current start(); stop() moves it on, so an overtaken attach completes silently.
     quint64 _startGeneration = 0;

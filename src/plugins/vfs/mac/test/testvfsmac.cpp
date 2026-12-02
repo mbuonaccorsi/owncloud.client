@@ -581,6 +581,34 @@ private Q_SLOTS:
         QVERIFY(vfs.backendStateMessage().isEmpty());
     }
 
+    /// After stop() the Space is detached: a host state pushed then doesn't reach the domain; the next start() passes it on.
+    void testHostStateAfterStop()
+    {
+        QPointer<RecordingHost> host;
+        QPointer<RecordingSpaceService> service;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([&service](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            service = new RecordingSpaceService(row, parent);
+            return service.data();
+        });
+        auto accountState = createDummyAccount();
+
+        VfsMac vfs;
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        vfs.stop();
+        host->calls.clear();
+        vfs.setHostState(Vfs::HostState::SignedOut);
+        QCOMPARE(vfs.hostState(), Vfs::HostState::SignedOut);
+        QVERIFY(!host->calls.contains(QStringLiteral("disconnectDomain")));
+
+        vfs.start(setupParams(accountState->account(), QStringLiteral("Personal")));
+        QCOMPARE(service->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
+        QCOMPARE(host->calls.count(QStringLiteral("disconnectDomain")), 1);
+    }
+
     void testHostStateProperty()
     {
         VfsMac vfs;

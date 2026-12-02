@@ -2877,8 +2877,8 @@ private Q_SLOTS:
         }
     }
 
-    /// A Space detached while it was the only one signed out: the domain stays "Signed out" until the account is heard from again,
-    /// then the next Space going Online reconnects it (the server's return, as the sign-out left the server unreachable).
+    /// A Space detached while it was the only one signed out, another staying attached: the sign-out disconnection ends with the
+    /// detach (reconnect, NotAuthenticated); the next Space going Online resolves ServerUnreachable without a second reconnect.
     void testDetachingTheSignedOutSpace()
     {
         auto accountState = createDummyAccount();
@@ -2893,17 +2893,14 @@ private Q_SLOTS:
 
         // the signed-out folder goes (Vfs::stop()); the account signs in; the other folder is resumed
         controller->detachSpace(QStringLiteral("space-a"));
-        QCOMPARE(_host->calls.size(), 1);
-        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
         QCOMPARE(_host->calls.mid(1),
-            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))}));
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(3), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
     }
 
-    /** The sign-out disconnection ends with the domain's reconnection by the server's return, however it came about (here after the
-     * signed-out Space was detached): the next sign-out disconnects the domain again.
-     *
-     * DEFECT, pinned as an expected failure: _signedOutDisconnected is only cleared when a Space leaves SignedOut, so after the repair
-     * above it stays set and disconnectForSignOut() does nothing: the domain stays connected, serving a signed-out account.
+    /** The sign-out disconnection ends however the domain was reconnected (here by detaching the signed-out Space): the next
+     * sign-out disconnects the domain again.
      */
     void testSignOutAfterTheDetachedSignedOutSpace()
     {
@@ -2917,20 +2914,15 @@ private Q_SLOTS:
         controller->detachSpace(QStringLiteral("space-a"));
         controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
         QCOMPARE(_host->calls.last(), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable)));
-        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2); // the setup's and the repair
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2); // the setup's and the detach's
 
         _host->calls.clear();
         controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::SignedOut);
-        QEXPECT_FAIL("", "DEFECT: no disconnection for the second sign-out", Continue);
         QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
     }
 
-    /** The domain stays disconnected "Signed out of <host>" when the only signed-out Space is detached and attached again (a folder's
-     * vfs restarting) and then reports Online, the state it had before the sign-out: no Space is signed out and the account is
-     * connected, but only a transition reconnects.
-     *
-     * DEFECT, pinned as an expected failure (same cause as testSignOutAfterTheDetachedSignedOutSpace: detachSpace() forgets the
-     * Space's state without looking at the domain).
+    /** The only signed-out Space is detached (no Space left: nothing changes yet) and attached again (a folder's vfs restarting)
+     * with the state it had before the sign-out: the sign-out is over and the domain is reconnected.
      */
     void testSignedOutSpaceDetachedAndAttachedAgain()
     {
@@ -2950,7 +2942,6 @@ private Q_SLOTS:
                 connection.append(call);
             }
         }
-        QEXPECT_FAIL("", "DEFECT: the domain stays disconnected for a sign-out that is over", Continue);
         QCOMPARE(connection.last(), QStringLiteral("reconnectDomain()"));
     }
 
@@ -3531,13 +3522,11 @@ private:
         bool heldAuth = false; // resolutions that came due while switched off
         bool heldUnreach = false;
         bool connected = true; // what the host's log says of the domain's connection
-        const bool strict = qEnvironmentVariableIntValue("OCFP_MODEL_STRICT") == 1;
-        int staleSignOuts = 0;
 
         const auto anySignedOut = [&] { return std::any_of(hs.cbegin(), hs.cend(), [](HS state) { return state == HS::SignedOut; }); };
         const auto reachable = [&] { return std::none_of(hs.cbegin(), hs.cend(), [](HS state) { return state == HS::Offline || state == HS::SignedOut; }); };
         // the controller is gone or its domain was removed: what the next domain starts with
-        const auto domainGone = [&](bool keepsUnreach) {
+        const auto domainGone = [&] {
             hs.clear();
             attached.clear();
             reported.clear();
@@ -3548,9 +3537,24 @@ private:
             scanOwed = false;
             heldAuth = false;
             heldUnreach = false;
-            if (!keepsUnreach) {
-                unreach = false;
+            unreach = false;
+        };
+        // no Space is signed out any more: the sign-out disconnection ends (returns whether the host heard a reconnect)
+        const auto endSignOut = [&](QStringList *expected) {
+            if (!signOutOpen || anySignedOut()) {
+                return false;
             }
+            signOutOpen = false;
+            scanOwed = true;
+            bool reconnected = false;
+            if (up && off) {
+                heldAuth = true;
+            } else if (up) {
+                *expected << R << A;
+                reconnected = true;
+            }
+            reconWhileUnreach = reconnected && unreach;
+            return reconnected;
         };
         // the host state of a Space: what the host hears (appended to expected), and whether every Space scans
         const auto pushed = [&](const QString &spaceId, HS state, QStringList *expected) {
@@ -3559,33 +3563,18 @@ private:
             if (state == HS::Offline || state == HS::SignedOut) {
                 unreach = true;
             }
-            if (state == previous) {
-                return false;
-            }
             if (state == HS::SignedOut) {
-                if (up && !signOutOpen) {
+                if (state != previous && up && !signOutOpen) {
                     signOutOpen = true;
                     *expected << D;
                 }
                 return false;
             }
-            bool reconnected = false;
-            if (previous == HS::SignedOut && signOutOpen && !anySignedOut()) {
-                // the last signed-out Space left that state, whatever it is now
-                signOutOpen = false;
-                scanOwed = true;
-                if (up && off) {
-                    heldAuth = true;
-                } else if (up) {
-                    *expected << R << A;
-                    reconnected = true;
-                }
-                reconWhileUnreach = reconnected;
-            }
+            // on every push, also of an unchanged state
+            const bool reconnected = endSignOut(expected);
             if (state == HS::Online && unreach && reachable()) {
                 unreach = false;
-                // (as implemented: the flag is only consumed when the sign-in did not reconnect in this very step)
-                const bool reconnect = !reconnected && !std::exchange(reconWhileUnreach, false);
+                const bool reconnect = !std::exchange(reconWhileUnreach, false) && !reconnected;
                 if (up && off) {
                     heldUnreach = true;
                 } else if (up) {
@@ -3742,6 +3731,7 @@ private:
                     if (off) {
                         expectedEmitted.append({spaceId, BS::DisabledByUser});
                     }
+                    endSignOut(&expected);
                 }
                 const auto result = attach(controller, account, spaceId, spaceId);
                 if (!result->ok()) {
@@ -3752,6 +3742,9 @@ private:
                 hs.remove(spaceId);
                 attached.remove(spaceId);
                 reported.remove(spaceId);
+                if (!attached.isEmpty()) {
+                    endSignOut(&expected);
+                }
                 controller->detachSpace(spaceId);
             } else if (dice >= 72 && dice < 82) {
                 // a service reports its state
@@ -3774,7 +3767,7 @@ private:
                     for (const auto &id : spaces) {
                         controller->removeSpace(id, {});
                     }
-                    domainGone(true);
+                    domainGone();
                     for (int i = rng.bounded(3); i > 0; --i) {
                         const QString id = spaces.at(rng.bounded(spaces.size()));
                         const HS during = hostStates[rng.bounded(4)];
@@ -3808,8 +3801,9 @@ private:
                         if (off) {
                             expectedEmitted.append({again, BS::DisabledByUser});
                         }
+                        endSignOut(&expected);
                     } else {
-                        domainGone(false);
+                        domainGone();
                         cfgEnabled = true;
                     }
                 }
@@ -3854,14 +3848,7 @@ private:
                 if (delta.contains(R) && !domainSetupStep && (anySignedOut() || off)) {
                     fail(QStringLiteral("step %1: reconnected while %2").arg(step).arg(anySignedOut() ? QStringLiteral("a Space is signed out") : QStringLiteral("switched off")));
                 }
-                // DEFECT (testSignOutAfterTheDetachedSignedOutSpace): the controller keeps its sign-out disconnection "open" after the server's
-                // return reconnected the domain; the next sign-out then does not disconnect it. Counted, a failure with OCFP_MODEL_STRICT=1.
-                const bool staleSignOut = signOutOpen && connected;
-                const bool staleDisconnectNow = signOutOpen && !connected && !anySignedOut() && !off;
-                if (staleSignOut) {
-                    ++staleSignOuts;
-                }
-                if (anySignedOut() && connected && !(staleSignOut && !strict)) {
+                if (anySignedOut() && connected) {
                     fail(QStringLiteral("step %1: the domain is connected while a Space is signed out").arg(step));
                 }
                 if (anySignedOut() && !signOutOpen) {
@@ -3870,16 +3857,16 @@ private:
                 if (!off && !connected && !signOutOpen) {
                     fail(QStringLiteral("step %1: the domain is disconnected and no sign-out disconnection is open").arg(step));
                 }
-                if (strict && (staleSignOut || staleDisconnectNow)) {
-                    fail(QStringLiteral("step %1: the sign-out disconnection is open and %2").arg(step).arg(staleSignOut ? QStringLiteral("the domain is connected") : QStringLiteral("no Space is signed out")));
+                // (testSignOutAfterTheDetachedSignedOutSpace, testSignedOutSpaceDetachedAndAttachedAgain)
+                if (signOutOpen && connected) {
+                    fail(QStringLiteral("step %1: the sign-out disconnection is open and the domain is connected").arg(step));
+                }
+                // while a Space is attached the sign-out disconnection ends with the last signed-out Space
+                if (signOutOpen && !anySignedOut() && !attached.isEmpty()) {
+                    fail(QStringLiteral("step %1: the sign-out disconnection is open and no Space is signed out").arg(step));
                 }
                 // whatever came before: the account is reachable and nobody is signed out, so the domain is back
-                // (DEFECT, second symptom: testSignedOutSpaceDetachedAndAttachedAgain)
-                const bool staleDisconnect = signOutOpen && !connected && !anySignedOut() && !off;
-                if (staleDisconnect) {
-                    ++staleSignOuts;
-                }
-                if (backOnline && !off && !connected && !(staleDisconnect && !strict)) {
+                if (backOnline && !off && !connected) {
                     fail(QStringLiteral("step %1: every Space is reachable and the domain is still disconnected").arg(step));
                 }
                 if (controller->isUserDisabled() != off) {
@@ -3903,9 +3890,6 @@ private:
             if (sorted(emitted) != sorted(expectedEmitted)) {
                 fail(QStringLiteral("step %1: reported [%2], expected [%3]").arg(step).arg(describe(sorted(emitted)), describe(sorted(expectedEmitted))));
             }
-        }
-        if (staleSignOuts > 0) {
-            qWarning() << context << ": the known defect (stale sign-out disconnection) was in effect for" << staleSignOuts << "steps";
         }
         if (!problem.isEmpty()) {
             const QStringList tail = trace.mid(std::max<qsizetype>(0, trace.size() - (qEnvironmentVariableIntValue("OCFP_MODEL_TRACE") > 0 ? qEnvironmentVariableIntValue("OCFP_MODEL_TRACE") : 14)));

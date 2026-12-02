@@ -76,9 +76,11 @@ class FileProviderHost;
  * The host hears of a change of the domain's condition once, not once per Space:
  * - the first Space going SignedOut disconnects the domain temporarily, with "Signed out of <host>" as the reason (a
  *   domain set up while a Space is signed out is not reconnected at the setup, and disconnected right after it);
- * - when no Space is SignedOut any more, whatever their state now (paused, offline), the domain is reconnected and
- *   NotAuthenticated resolved;
- * - when, after a Space went Offline or SignedOut, a Space goes Online and none is Offline or SignedOut any more (the
+ * - when no Space is SignedOut any more, whatever their state now (paused, offline), or the last signed-out one was
+ *   detached while others stay attached, the domain is reconnected and NotAuthenticated resolved (checked on every
+ *   push and every new attach as well, so a Space attached again ends a sign-out that is over); any reconnection ends
+ *   the sign-out disconnection;
+ * - when, after a Space went Offline or SignedOut, a Space pushes Online and none is Offline or SignedOut any more (the
  *   server is reachable again; pausing a Space says nothing about the server), the domain is reconnected (unless the
  *   sign-in did since) and ServerUnreachable resolved; after a sign-in every Space is also asked to scan;
  * - a single Space going from Paused to Online resolves ServerUnreachable (the domain stayed connected).
@@ -122,7 +124,11 @@ public:
      */
     void attachSpace(const VfsSetupParams &params, AttachCompletion completion);
 
-    /// Vfs::stop(): stops and drops the Space's service; a pending attach of it fails. Idempotent; keeps the store rows.
+    /** Vfs::stop(): stops and drops the Space's service; a pending attach of it fails. Idempotent; keeps the store rows.
+     *
+     * Forgets the Space's host state: when it was the last signed-out one and other Spaces stay attached, the sign-out
+     * disconnection ends (see above).
+     */
     void detachSpace(const QString &spaceId);
 
     /** Vfs::unregisterFolder(): detaches the Space and deletes its rows.
@@ -248,6 +254,12 @@ private:
     void reportSpaceState(const QString &spaceId, Vfs::BackendState state, const QString &message);
     /// Reports DisabledByUser for the Space.
     void reportUserDisabled(const QString &spaceId);
+    /// detachSpace() without looking at the domain's condition (removeSpace() may remove the domain).
+    void dropSpace(const QString &spaceId);
+    /** Ends the sign-out disconnection when no Space is SignedOut any more: reconnects, resolves NotAuthenticated and owes
+     * every Space a scan once the server is reachable. Returns whether it reconnected.
+     */
+    bool endSignOutIfOver();
     /// Disconnects the domain for a sign-out, unless it is already, or not set up.
     void disconnectForSignOut();
     /// The host state of an attached or pending Space is SignedOut.
