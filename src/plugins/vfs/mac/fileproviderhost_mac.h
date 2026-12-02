@@ -19,9 +19,13 @@ namespace OCC::FileProvider {
  * first addDomain() of the process, the app's FileProviderExt.appex is
  * registered with `pluginkit -a` (a copy made with ditto stays unknown to
  * fileproviderd until then, and addDomain() fails with FP -2001, underlying
- * -2014). If addDomain() still fails that way and the app has the extension,
- * the bundle is registered with `lsregister -f -R`, the extension with
- * `pluginkit -a` again, and addDomain() is retried once. The commands run asynchronously, never blocking the main
+ * -2014). If addDomain() still fails that way, the app has the extension and
+ * is installed (in /Applications or ~/Applications), the bundle is registered
+ * with `lsregister -f -R`, the extension with `pluginkit -a` again, and
+ * addDomain() is retried once. An app with the stock bundle id
+ * com.owncloud.desktopclient that isn't installed (a worktree build) registers
+ * nothing: that would take over the installed official client's registration.
+ * A host destroyed before its addDomain() reaches the system adds nothing. The commands run asynchronously, never blocking the main
  * thread, and are logged.
  *
  * domainUserEnabled() reads NSFileProviderDomain.userEnabled from the system's
@@ -92,13 +96,23 @@ private:
     void connectionLost(quint64 generation, const char *how);
     /// Invalidates the connection, cancels the attempt in flight; emits backendDisconnected() last if it was established.
     void dropConnection();
-    /// A fresh reading of userEnabled: emits domainUserEnabledChanged() last if it differs from the previous one.
-    void userEnabledRead(bool enabled);
+    /// Reading number reading of userEnabled arrived: ignored if a later one was applied, else emits
+    /// domainUserEnabledChanged() last if it differs from the previous one.
+    void userEnabledRead(quint64 reading, bool enabled);
     /// Reads userEnabled again after NSFileProviderDomainDidChange; one reading at a time, a change during one is read after it.
     void refreshUserEnabled();
 
     std::unique_ptr<Private> d;
 };
+
+/** Posts call to the Qt main thread, from any thread; dropped once the application's destructor has started.
+ *
+ * For completion handlers of system APIs, which run on other queues and may arrive while or after
+ * ~QCoreApplication runs: checking QCoreApplication::instance() and then posting to it races with
+ * the destructor. Dropping destroys call on the calling thread. Works for every QCoreApplication
+ * created while this code is loaded (a startup function records it).
+ */
+void postToMainThread(std::function<void()> call);
 
 } // namespace OCC::FileProvider
 
@@ -128,6 +142,8 @@ struct MacFileProviderHostSeam
     std::function<void(const QString &program, const QStringList &arguments, CommandDone done)> runCommand;
     /// Replaces the app bundle (-[NSBundle mainBundle]) whose Contents/PlugIns/FileProviderExt.appex is registered.
     QString appBundlePath;
+    /// Replaces /Applications and ~/Applications, where an installed app lies.
+    QStringList applicationDirs;
     /// Replaces +[NSFileProviderManager addDomain:completionHandler:]; done may be called on any thread.
     std::function<void(NSFileProviderDomain *domain, std::function<void(NSError *error)> done)> addDomain;
     /// Replaces reading userEnabled from +[NSFileProviderManager getDomainsWithCompletionHandler:]; done may be

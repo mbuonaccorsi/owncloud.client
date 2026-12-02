@@ -392,10 +392,35 @@ struct SystemFixture
     std::shared_ptr<std::atomic<bool>> userEnabled = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<bool>> listed = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<int>> reads = std::make_shared<std::atomic<int>>(0);
+    /// readings wait for releaseReading(); each answers with the values at the time it was asked
+    bool holdReads = false;
+    std::vector<std::function<void()>> heldReads;
     int settingsShown = 0;
 
-    SystemFixture() { QDir().mkpath(appex + QStringLiteral("/Contents")); }
+    /// the bundle is installed: bundleDir stands in for /Applications, else elsewhere does
+    bool installed = true;
+    QTemporaryDir elsewhere;
+
+    SystemFixture()
+    {
+        QDir().mkpath(appex + QStringLiteral("/Contents"));
+        setBundleId(QStringLiteral("com.example.dev"));
+    }
     Q_DISABLE_COPY_MOVE(SystemFixture)
+
+    void setBundleId(const QString &id)
+    {
+        const QString path = bundle + QStringLiteral("/Contents/Info.plist");
+        NSURL *plist = [NSURL fileURLWithPath:path.toNSString()];
+        [@{@"CFBundleIdentifier" : id.toNSString()} writeToURL:plist error:nil];
+    }
+
+    /// Answers the held reading number index (in the order they were asked).
+    void releaseReading(size_t index)
+    {
+        auto reading = std::exchange(heldReads.at(index), nullptr);
+        reading();
+    }
 
     void withoutExtension() { QDir(bundle + QStringLiteral("/Contents/PlugIns")).removeRecursively(); }
 
@@ -419,6 +444,7 @@ struct SystemFixture
     {
         MacFileProviderHostSeam seam;
         seam.appBundlePath = bundle;
+        seam.applicationDirs = {installed ? bundleDir.path() : elsewhere.path()};
         seam.runCommand = [this](const QString &program, const QStringList &arguments, MacFileProviderHostSeam::CommandDone done) {
             commands.append(program + QLatin1Char(' ') + arguments.join(QLatin1Char(' ')));
             if (holdCommands) {
@@ -440,7 +466,14 @@ struct SystemFixture
         auto enabled = userEnabled;
         auto isListed = listed;
         auto readCount = reads;
-        seam.readUserEnabled = [enabled, isListed, readCount](const QString &, std::function<void(NSError *, bool, bool)> done) {
+        seam.readUserEnabled = [this, enabled, isListed, readCount](const QString &, std::function<void(NSError *, bool, bool)> done) {
+            if (holdReads) {
+                ++*readCount;
+                const bool wasListed = isListed->load();
+                const bool wasEnabled = enabled->load();
+                heldReads.push_back([done, wasListed, wasEnabled] { done(nil, wasListed, wasEnabled); });
+                return;
+            }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 ++*readCount;
                 done(nil, isListed->load(), enabled->load());
@@ -500,47 +533,62 @@ public:
         }
     }
 
-    /** An application destroyed while system queues keep completing host calls.
+    /// What teardownChild() holds for its post routine.
+    struct TeardownState
+    {
+        std::function<void(NSError *, bool, bool)> heldReading;
+        std::shared_ptr<int> token;
+        long useCountAfterReply = -1;
+    };
+
+    static TeardownState &teardownState()
+    {
+        static TeardownState state;
+        return state;
+    }
+
+    /// A post routine of the child: runs inside ~QCoreApplication, after the guard's.
+    static void replyDuringTeardown()
+    {
+        auto &state = teardownState();
+        auto reply = std::exchange(state.heldReading, nullptr);
+        // what a system queue does when its answer arrives while the application goes
+        reply(nil, true, true);
+        reply = nullptr;
+        // dropped: nothing but the child's own reference keeps the completion's token
+        state.useCountAfterReply = state.token.use_count();
+    }
+
+    /** A system completion arriving while ~QCoreApplication runs is dropped, not posted.
      *
-     * Starts many userEnabled readings that complete on a global queue after a random delay,
-     * and destroys the host and the application at once: the completions arrive while
-     * ~QCoreApplication runs and after it. They must be dropped, never posted to an
-     * application on its way out. One application per process: the test utilities' startup
-     * function doesn't survive a second one. Returns 0; a crash is the failure.
+     * The host's reading is held and answered from a post routine registered before the
+     * application exists. Post routines run last-registered first, and the guard registers
+     * its own when the application is constructed, so this one runs after it, inside
+     * ~QCoreApplication: the completion must then be dropped at once, leaving its captured
+     * token with no other reference. Posting it (the unguarded hop) would keep a reference in
+     * the posted event. One application per process: the test utilities' startup function
+     * doesn't survive a second one. Prints the token's use counts.
      */
     static int teardownChild()
     {
-        constexpr int readings = 400;
-        auto pending = std::make_shared<std::atomic<int>>(0);
-        MacFileProviderHostSeam seam;
-        seam.readUserEnabled = [pending](const QString &, std::function<void(NSError *, bool, bool)> done) {
-            ++*pending;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(arc4random_uniform(4000)) * NSEC_PER_USEC),
-                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    done(nil, true, true);
-                    --*pending;
-                });
-        };
+        qAddPostRoutine(replyDuringTeardown);
         int argc = 1;
         char name[] = "teardown";
         char *argv[] = {name, nullptr};
         auto app = std::make_unique<QCoreApplication>(argc, argv);
+
+        MacFileProviderHostSeam seam;
+        seam.readUserEnabled = [](const QString &, std::function<void(NSError *, bool, bool)> done) { teardownState().heldReading = std::move(done); };
         setMacFileProviderHostSeam(seam);
+        auto &state = teardownState();
+        state.token = std::make_shared<int>(0);
         {
             MacFileProviderHost host(QStringLiteral("teardown-domain"), nullptr);
-            for (int i = 0; i < readings; ++i) {
-                host.domainUserEnabled([](const QString &, bool) {});
-            }
-            // some completions get delivered, most are still on their way
-            QThread::usleep(static_cast<unsigned long>(500 + arc4random_uniform(1000)));
-            QCoreApplication::processEvents();
+            host.domainUserEnabled([token = state.token](const QString &, bool) { Q_UNUSED(token); });
         }
+        const long whileHeld = state.token.use_count();
         app.reset();
-        // every completion has run, after the application was gone
-        for (int i = 0; i < 500 && pending->load() > 0; ++i) {
-            QThread::usleep(10000);
-        }
-        std::printf("TEARDOWN_DONE pending=%d\n", pending->load());
+        std::printf("TEARDOWN held=%ld after=%ld\n", whileHeld, state.useCountAfterReply);
         std::fflush(stdout);
         return 0;
     }
@@ -2230,19 +2278,157 @@ private Q_SLOTS:
 
     void testHostTeardownRace()
     {
-        // child processes: each destroys its application while completions arrive
-        for (int run = 0; run < 10; ++run) {
-            QProcess child;
-            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-            environment.insert(QString::fromLatin1(teardownChildEnv), QStringLiteral("1"));
-            child.setProcessEnvironment(environment);
-            child.start(QCoreApplication::applicationFilePath(), {});
-            QVERIFY(child.waitForFinished(60000));
-            const QByteArray output = child.readAllStandardOutput();
-            QVERIFY2(child.exitStatus() == QProcess::NormalExit, child.readAllStandardError().right(2000).constData());
-            QCOMPARE(child.exitCode(), 0);
-            QVERIFY2(output.contains("TEARDOWN_DONE pending=0"), output.right(2000).constData());
+        // in a child process: it destroys its application
+        QProcess child;
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QString::fromLatin1(teardownChildEnv), QStringLiteral("1"));
+        child.setProcessEnvironment(environment);
+        child.start(QCoreApplication::applicationFilePath(), {});
+        QVERIFY(child.waitForFinished(60000));
+        const QByteArray output = child.readAllStandardOutput();
+        QVERIFY2(child.exitStatus() == QProcess::NormalExit, child.readAllStandardError().right(2000).constData());
+        QCOMPARE(child.exitCode(), 0);
+        // held: the child's token plus the held reading's completion; after: only the child's
+        QVERIFY2(output.contains("TEARDOWN held=2 after=1"), output.right(2000).constData());
+    }
+
+    void testHostRegistrationOutsideApplications_data()
+    {
+        QTest::addColumn<QString>("bundleId");
+        QTest::addColumn<bool>("installed");
+        QTest::addColumn<bool>("registers");
+        QTest::addColumn<bool>("repairs");
+        QTest::newRow("stock id, build directory: nothing") << QStringLiteral("com.owncloud.desktopclient") << false << false << false;
+        QTest::newRow("stock id, installed") << QStringLiteral("com.owncloud.desktopclient") << true << true << true;
+        QTest::newRow("dev id, build directory: no lsregister") << QStringLiteral("com.example.dev") << false << true << false;
+        QTest::newRow("dev id, installed") << QStringLiteral("com.example.dev") << true << true << true;
+    }
+
+    void testHostRegistrationOutsideApplications()
+    {
+        QFETCH(QString, bundleId);
+        QFETCH(bool, installed);
+        QFETCH(bool, registers);
+        QFETCH(bool, repairs);
+
+        SystemFixture system;
+        system.setBundleId(bundleId);
+        system.installed = installed;
+        [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+
+        const QString error = addDomainAndWait(host, QStringLiteral("Name"));
+        QStringList expected;
+        if (registers) {
+            expected.append(system.pluginkit());
         }
+        if (repairs) {
+            expected.append({system.lsregister(), system.pluginkit()});
+        }
+        QCOMPARE(system.commands, expected);
+        // without a repair the failure stands, and addDomain isn't retried
+        QCOMPARE(error.isEmpty(), repairs);
+        QCOMPARE(system.addedDomains.size(), repairs ? 2 : 1);
+    }
+
+    void testHostDestroyedBeforeAddDomainAddsNothing()
+    {
+        // during the first registration
+        {
+            SystemFixture system;
+            system.holdCommands = true;
+            setMacFileProviderHostSeam(system.seam());
+            auto host = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-uuid"), nullptr);
+            QStringList errors;
+            host->addDomain(QStringLiteral("Name"), [&](const QString &error) { errors.append(error); });
+            host.reset();
+            system.finishCommands();
+            QCOMPARE(errors.size(), 1);
+            QVERIFY(!errors.first().isEmpty());
+            QTest::qWait(100);
+            QVERIFY(system.addedDomains.isEmpty());
+            QCOMPARE(errors.size(), 1);
+        }
+        // during a repair
+        {
+            SystemFixture system;
+            [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+            system.holdCommands = true;
+            setMacFileProviderHostSeam(system.seam());
+            auto host = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-uuid"), nullptr);
+            QStringList errors;
+            host->addDomain(QStringLiteral("Name"), [&](const QString &error) { errors.append(error); });
+            system.finishCommands();
+            QCOMPARE(system.addedDomains.size(), 1);
+            QTRY_COMPARE(system.heldCommands.size(), size_t(1));
+            QCOMPARE(system.commands.last(), system.lsregister());
+            host.reset();
+            system.finishCommands();
+            QCOMPARE(errors.size(), 1);
+            QVERIFY(!errors.first().isEmpty());
+            QTest::qWait(100);
+            QCOMPARE(system.addedDomains.size(), 1);
+            QCOMPARE(errors.size(), 1);
+        }
+    }
+
+    void testHostUserEnabledRepliesOutOfOrder()
+    {
+        SystemFixture system;
+        setMacFileProviderHostSeam(system.seam());
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+        QCOMPARE(addDomainAndWait(host, QStringLiteral("Name")), QString());
+        // the baseline: on
+        QTRY_COMPARE(system.reads->load(), 1);
+        QTest::qWait(100);
+        QSignalSpy changed(&host, &FileProviderHost::domainUserEnabledChanged);
+
+        struct Reading
+        {
+            int completions = 0;
+            bool enabled = false;
+        };
+        const auto read = [&host] {
+            auto reading = std::make_shared<Reading>();
+            host.domainUserEnabled([reading](const QString &, bool enabled) {
+                ++reading->completions;
+                reading->enabled = enabled;
+            });
+            return reading;
+        };
+
+        // off, then on again: the older "off" answers last and must not win
+        system.holdReads = true;
+        system.userEnabled->store(false);
+        auto older = read();
+        system.userEnabled->store(true);
+        auto newer = read();
+        QCOMPARE(system.heldReads.size(), size_t(2));
+        system.releaseReading(1);
+        system.releaseReading(0);
+        QTRY_COMPARE(older->completions, 1);
+        QTRY_COMPARE(newer->completions, 1);
+        // each caller gets its own answer, but the state is the newer one
+        QVERIFY(!older->enabled);
+        QVERIFY(newer->enabled);
+        QTest::qWait(100);
+        QCOMPARE(changed.count(), 0);
+
+        // a newer "off" from a notification-driven reading, an older "on" from a call answering after it
+        system.heldReads.clear();
+        auto olderOn = read();
+        system.userEnabled->store(false);
+        postDomainDidChange();
+        QTRY_COMPARE(system.heldReads.size(), size_t(2));
+        system.releaseReading(1);
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(changed.last().first().toBool(), false);
+        system.releaseReading(0);
+        QTRY_COMPARE(olderOn->completions, 1);
+        QVERIFY(olderOn->enabled);
+        QTest::qWait(100);
+        QCOMPARE(changed.count(), 1);
     }
 
     void testFactoryWithoutTestRoot()
