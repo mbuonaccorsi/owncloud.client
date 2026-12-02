@@ -123,14 +123,15 @@ CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSi
     if (sameContent(local.size, local.checksumHeader, server.size, server.checksumHeader)) {
         return CreateCollisionAction::AdoptServerItem;
     }
+    // without a checksum to compare, as classic discovery: equal size and mtime count as the same file (a retried create whose
+    // PUT was applied, its reply lost, finds its own upload)
+    if (local.hasContents && checksumTypeToCompare(server.checksumHeader) == CheckSums::Algorithm::NONE && local.size == server.size && local.mtime > 0
+        && local.mtime == server.mtime) {
+        return CreateCollisionAction::AdoptServerItem;
+    }
     if (createOptions & CreateOption::MayAlreadyExist) {
         // a re-import: a dataless file has nothing to lose; local bytes that may differ go up as a copy
         if (!local.hasContents) {
-            return CreateCollisionAction::AdoptServerItem;
-        }
-        // without a checksum to compare, as classic discovery: equal size and mtime count as the same file
-        if (checksumTypeToCompare(server.checksumHeader) == CheckSums::Algorithm::NONE && local.size == server.size && local.mtime > 0
-            && local.mtime == server.mtime) {
             return CreateCollisionAction::AdoptServerItem;
         }
         return CreateCollisionAction::UploadConflictCopy;

@@ -254,8 +254,17 @@ private Q_SLOTS:
         QTest::newRow("mayAlreadyExist, no checksum, mtimes unknown") << mayExist << fileSide(5, {}) << fileSide(5, {}) << copy;
         QTest::newRow("mayAlreadyExist, server checksum differs, same size and mtime")
             << mayExist << withMtime(fileSide(5, "SHA1:abc"), 1700000000) << withMtime(fileSide(5, "SHA1:abd"), 1700000000) << copy;
+        // the same rule for any create: a retried create whose PUT was applied (its reply lost) finds its own upload
         QTest::newRow("no checksum, same size and mtime, not a re-import")
-            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << conflictName;
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << adopt;
+        QTest::newRow("no checksum, same size, other mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000001) << conflictName;
+        QTest::newRow("no checksum, other size, same mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(6, {}), 1700000000) << conflictName;
+        QTest::newRow("server checksum differs, same size and mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, "SHA1:abc"), 1700000000) << withMtime(fileSide(5, "SHA1:abd"), 1700000000) << conflictName;
+        QTest::newRow("dataless, server without checksum, same size and mtime")
+            << quint64(0) << withMtime(datalessSide(5), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << conflictName;
         QTest::newRow("mayAlreadyExist, same content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
         // found dataless: nothing local to lose
         QTest::newRow("mayAlreadyExist, dataless") << mayExist << datalessSide(5) << fileSide(9, "SHA1:fff") << adopt;

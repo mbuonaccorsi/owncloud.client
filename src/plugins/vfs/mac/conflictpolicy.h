@@ -125,11 +125,12 @@ enum class CreateCollisionAction {
  * Any type mismatch (a file on a folder, a folder on a file): CreateUnderConflictName. Two
  * directories: adopt (they merge, as in the classic client: the user creates "Photos" while another
  * device has just created it on the server). Two files:
- * - with the same content (sameContent()): adopt;
+ * - with the same content (sameContent()), or, when the server has no usable checksum, the local
+ *   file's size and mtime (both known) equal to the server's (classic discovery's rule; a retried
+ *   create whose PUT was applied finds its own upload): adopt;
  * - CreateOption::MayAlreadyExist (a re-import): adopt when the local file has no contents (found
- *   dataless: nothing local to lose), or when the server has no usable checksum and size and mtime
- *   (both known) are equal (classic discovery's rule); else, content different or unknown,
- *   UploadConflictCopy, so that local bytes never uploaded are neither taken for the server's nor lost;
+ *   dataless: nothing local to lose); else, content different or unknown, UploadConflictCopy, so
+ *   that local bytes never uploaded are neither taken for the server's nor lost;
  * - otherwise (different or unknown content): CreateUnderConflictName.
  * A file without contents has nothing to create under another name: SpaceBackend answers it as when
  * the server has nothing of that name.
