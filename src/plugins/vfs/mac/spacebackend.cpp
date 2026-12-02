@@ -95,6 +95,12 @@ QString numberedName(const QString &name, const QString &copyName, int attempt)
     return copyName + number;
 }
 
+/// The time a conflict name is made from: the local content's mtime, else now (seconds since the epoch).
+qint64 conflictTime(qint64 mtime)
+{
+    return mtime > 0 ? mtime : QDateTime::currentSecsSinceEpoch();
+}
+
 /// A name the server can store as one path segment.
 bool isStorableName(const QString &name)
 {
@@ -395,6 +401,11 @@ struct SpaceBackend::Write
     QString supersededId;
     /// PUTs that must not overwrite and found the name taken (412): bounded by MaxNameTakenRetries
     int nameTakenRetries = 0;
+    /** createItem, or a rename or move, that found its name taken on the server by another item and took a conflict name
+     * (ruling 6a): that item, announced after a successful reply (revealTaken()), when the system has the local item under
+     * its new name
+     */
+    std::optional<StoredItem> taken;
     WriteCompletion completion;
 
     Write() = default;
@@ -1100,12 +1111,44 @@ void SpaceBackend::finishWrite(const WriteRef &write, const Error &error, const 
         qCInfo(lcFpSpace) << "Write" << write->transferId << "failed:" << static_cast<int>(error.code) << error.message;
     }
     const QString superseded = error || item.id.isEmpty() || item.id == write->supersededId ? QString() : write->supersededId;
+    const auto taken = error || !write->taken || write->taken->id == item.id ? std::nullopt : write->taken;
     QPointer<SpaceBackend> guard(this);
     write->complete(error, item, shouldFetchContent);
     // after the reply: the system has merged the item away by now
     if (guard && !superseded.isEmpty()) {
         announceAgain(superseded);
     }
+    // after the reply: the system has the local item under its new name by now
+    if (guard && taken) {
+        revealTaken(*taken);
+    }
+}
+
+void SpaceBackend::revealTaken(const StoredItem &taken)
+{
+    // listed again: what the write found is as old as its upload, and storing a row replaces whatever has its name
+    const auto parentPath = _store->relativePath(taken.parentId);
+    if (!parentPath || unavailable() || !_account) {
+        requestScan();
+        return;
+    }
+    const QString relPath = joinPath(*parentPath, taken.name);
+    const quint64 requestId = addPending([](const Error &) { });
+    list(
+        requestId, relPath, PropfindJob::Depth::Zero, [this, requestId, taken, relPath](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+            takePending(requestId);
+            if (error || self.id != taken.id) {
+                // gone or replaced since: a scan finds what is there now
+                qCInfo(lcFpSpace) << "The server's" << taken.id << "is no longer at" << relPath << ": scanning";
+                requestScan();
+                return;
+            }
+            qCInfo(lcFpSpace) << "Announcing the server's" << self.id << relPath << ": the local item took another name";
+            // a database error, or its folder is gone (then a scan was requested): the next scan brings it
+            if (storeRow(rowFrom(self, taken.parentId, taken.name), nullptr)) {
+                signalWorkingSet();
+            }
+        });
 }
 
 void SpaceBackend::announceAgain(const QString &id)
@@ -1402,13 +1445,7 @@ void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, co
                 return;
             }
             if (write->fd < 0) {
-                if (options & CreateOption::MayAlreadyExist) {
-                    // found by the system without contents, and the server has nothing of that name: not matched
-                    qCInfo(lcFpSpace) << "No server item matches" << relPath;
-                    finishWrite(write, {}, Item{});
-                } else {
-                    finishWrite(write, {ErrorCode::CannotSynchronize, tr("No contents were given for %1").arg(lastSegment(relPath)), {}});
-                }
+                finishWithoutContents(write, relPath, options);
                 return;
             }
             // never over a file created since the look (If-None-Match: *)
@@ -1445,6 +1482,17 @@ void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, co
         });
 }
 
+void SpaceBackend::finishWithoutContents(const WriteRef &write, const QString &relPath, quint64 options)
+{
+    if (options & CreateOption::MayAlreadyExist) {
+        // found by the system without contents, and the server has no file of that name: not matched
+        qCInfo(lcFpSpace) << "No server item matches" << relPath;
+        finishWrite(write, {}, Item{});
+        return;
+    }
+    finishWrite(write, {ErrorCode::CannotSynchronize, tr("No contents were given for %1").arg(lastSegment(relPath)), {}});
+}
+
 void SpaceBackend::resolveCreateCollision(
     const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options)
 {
@@ -1458,7 +1506,15 @@ void SpaceBackend::resolveCreateCollision(
             uploadConflictCopy(write, parentId, server.name, server, QString());
             return;
         }
-        // the server's item, known from now on: adopted, or named by the collision
+        if (action == ConflictPolicy::CreateCollisionAction::CreateUnderConflictName) {
+            // never FilenameCollision: the system would rename the item it names, the server's (ruling 6a). The local item
+            // takes another name; the server's is announced once the system has that
+            qCInfo(lcFpSpace) << "Name collision with the server's" << server.id << server.name << ": the local item takes a conflict name";
+            write->taken = rowFrom(server, parentId, server.name);
+            createUnderConflictName(write, parentId, server.name, localIsDir, options);
+            return;
+        }
+        // the server's item, known from now on: adopted
         bool othersChanged = false;
         const auto stored = storeRow(rowFrom(server, parentId, server.name), &othersChanged);
         if (!stored) {
@@ -1468,13 +1524,8 @@ void SpaceBackend::resolveCreateCollision(
         if (othersChanged) {
             signalWorkingSet();
         }
-        if (action == ConflictPolicy::CreateCollisionAction::AdoptServerItem) {
-            qCInfo(lcFpSpace) << "Adopting the server's" << stored->id << stored->name;
-            finishWrite(write, {}, toItem(*stored, writable()));
-            return;
-        }
-        qCInfo(lcFpSpace) << "Name collision with the server's" << stored->id << stored->name;
-        finishWrite(write, {ErrorCode::FilenameCollision, tr("%1 already exists on the server").arg(stored->name), toItem(*stored, writable())});
+        qCInfo(lcFpSpace) << "Adopting the server's" << stored->id << stored->name;
+        finishWrite(write, {}, toItem(*stored, writable()));
     };
     const bool compareContent = !localIsDir && !server.isDir && write->fd >= 0 && localSize == server.size;
     if (!compareContent) {
@@ -1482,6 +1533,81 @@ void SpaceBackend::resolveCreateCollision(
         return;
     }
     checksumOfContents(write, server.checksumHeader, decide);
+}
+
+void SpaceBackend::createUnderConflictName(const WriteRef &write, const QString &parentId, const QString &name, bool isDir, quint64 options, int attempt)
+{
+    const auto parentPath = _store->relativePath(parentId);
+    if (!parentPath) {
+        finishWrite(write, noSuchItem(parentId));
+        return;
+    }
+    if (!isDir && write->fd < 0) {
+        // no contents to create a file from
+        finishWithoutContents(write, joinPath(*parentPath, name), options);
+        return;
+    }
+    // the classic client's pattern, as a conflict copy (plan §4.7 row 1)
+    const QString copyName = numberedName(name, ConflictPolicy::conflictFileName(name, conflictTime(write->mtime)), attempt);
+    const QString copyPath = joinPath(*parentPath, copyName);
+    qCInfo(lcFpSpace) << "Creating the local" << (isDir ? "folder" : "file") << name << "as" << copyName;
+    const auto nameTaken = [this, write, parentId, name, isDir, options, attempt] {
+        // another item of the same second: the next name, a bounded number of times
+        if (attempt + 1 > MaxNameTakenRetries) {
+            finishWrite(write, {ErrorCode::CannotSynchronize, tr("Could not find a free name for %1").arg(name), {}});
+            return;
+        }
+        createUnderConflictName(write, parentId, name, isDir, options, attempt + 1);
+    };
+    if (isDir) {
+        runWrite(write->requestId, WriteVerb::MkCol, copyPath, QString(),
+            [this, write, parentId, copyPath, copyName, nameTaken](const Error &error, const WriteReply &reply) {
+                if (!error) {
+                    StoredItem fallback;
+                    fallback.id = reply.fileId;
+                    fallback.parentId = parentId;
+                    fallback.name = copyName;
+                    fallback.isDir = true;
+                    fallback.etag = reply.etag;
+                    replyWithServerRow(write, parentId, copyPath, reply.fileId, QString(), fallback);
+                    return;
+                }
+                if (reply.httpStatus == 405) {
+                    nameTaken();
+                    return;
+                }
+                if (reply.httpStatus == 409 || error.code == ErrorCode::NoSuchItem) {
+                    parentGone(write, parentId);
+                    return;
+                }
+                finishWrite(write, error);
+            });
+        return;
+    }
+    // never over what has that name (If-None-Match: *)
+    upload(write, copyPath, std::nullopt, /*createOnly=*/true,
+        [this, write, parentId, copyPath, copyName, nameTaken](const Error &error, const QString &etag, const QString &fileId) {
+            if (error.code == ErrorCode::VersionConflict) {
+                nameTaken();
+                return;
+            }
+            if (error.code == ErrorCode::NoSuchItem) {
+                parentGone(write, parentId);
+                return;
+            }
+            if (error) {
+                finishWrite(write, error);
+                return;
+            }
+            StoredItem fallback;
+            fallback.id = fileId;
+            fallback.parentId = parentId;
+            fallback.name = copyName;
+            fallback.size = sizeOf(write->fd);
+            fallback.mtime = write->mtime;
+            fallback.etag = etag;
+            replyWithServerRow(write, parentId, copyPath, fileId, etag, fallback);
+        });
 }
 
 void SpaceBackend::modifyItem(
@@ -1606,13 +1732,11 @@ void SpaceBackend::moveItem(
         finishWrite(write, noSuchItem(sourcePath ? newParentId : row.id));
         return;
     }
-    const QString targetPath = joinPath(*parentPath, newName);
-    // MoveJob wants the destination as a full URL path (propagateremotemove.cpp)
-    const QString destination = QDir::cleanPath(_space.davUrl.path() + QLatin1Char('/') + targetPath);
     const QString source = *sourcePath;
     // the item must still be where the store has it: a stale store would move someone else's
     list(write->requestId, source, PropfindJob::Depth::Zero,
-        [this, write, row, newParentId, newName, source, targetPath, destination, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+        [this, write, row, newParentId, newName, source, targetPath = joinPath(*parentPath, newName), next](
+            const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
             if (error.code == ErrorCode::NoSuchItem) {
                 // not there: maybe moved already (an earlier MOVE whose reply was lost)
                 findMoved(write, row, newParentId, newName, targetPath, next);
@@ -1628,81 +1752,115 @@ void SpaceBackend::moveItem(
                 finishWrite(write, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(row.name), {}});
                 return;
             }
-            runWrite(write->requestId, WriteVerb::Move, source, destination,
-                [this, write, row, newParentId, newName, targetPath, next](const Error &error, const WriteReply &reply) {
-                    if (error) {
-                        if (reply.httpStatus == 412) {
-                            // Overwrite: F, and something has the name: the item itself (moved before), or another
-                            list(write->requestId, targetPath, PropfindJob::Depth::Zero,
-                                [this, write, row, newParentId, newName, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
-                                    const Error collision{ErrorCode::FilenameCollision, tr("%1 already exists on the server").arg(newName), {}};
-                                    if (error.code == ErrorCode::Cancelled) {
-                                        finishWrite(write, error);
-                                        return;
-                                    }
-                                    if (error) {
-                                        finishWrite(write, collision);
-                                        return;
-                                    }
-                                    if (self.id == row.id) {
-                                        storeMoved(write, self, newParentId, newName, next);
-                                        return;
-                                    }
-                                    bool othersChanged = false;
-                                    const auto stored = storeRow(rowFrom(self, newParentId, newName), &othersChanged);
-                                    if (othersChanged) {
-                                        signalWorkingSet();
-                                    }
-                                    finishWrite(write, stored ? Error{collision.code, collision.message, toItem(*stored, writable())} : collision);
-                                });
-                            return;
-                        }
-                        if (reply.httpStatus == 409) {
-                            // the new parent is not there
-                            parentGone(write, newParentId);
-                            return;
-                        }
-                        if (error.code == ErrorCode::NoSuchItem) {
-                            findMoved(write, row, newParentId, newName, targetPath, next);
-                            return;
-                        }
-                        finishWrite(write, error);
+            sendMove(write, row, source, newParentId, newName, 0, next);
+        });
+}
+
+void SpaceBackend::sendMove(const WriteRef &write, const StoredItem &row, const QString &source, const QString &newParentId, const QString &newName,
+    int attempt, const std::function<void(const StoredItem &moved)> &next)
+{
+    const auto parentPath = _store->relativePath(newParentId);
+    if (!parentPath) {
+        finishWrite(write, noSuchItem(newParentId));
+        return;
+    }
+    // attempt 0: the name asked for; then its conflict names (ruling 6a)
+    const QString targetName =
+        attempt == 0 ? newName : numberedName(newName, ConflictPolicy::conflictFileName(newName, conflictTime(write->mtime)), attempt - 1);
+    const QString targetPath = joinPath(*parentPath, targetName);
+    // the item at its new place, as the server has it
+    const auto arrived = [this, write, row, newParentId, targetName, targetPath, next] {
+        list(write->requestId, targetPath, PropfindJob::Depth::Zero,
+            [this, write, row, newParentId, targetName, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                if (error.code == ErrorCode::Cancelled) {
+                    finishWrite(write, error);
+                    return;
+                }
+                if (!error && self.id != row.id) {
+                    // moved, but something else is there now: no success to report
+                    qCWarning(lcFpSpace) << "Found" << self.id << "where" << row.id << "was moved to";
+                    requestScan();
+                    finishWrite(write, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(targetName), {}});
+                    return;
+                }
+                if (!error) {
+                    storeMoved(write, self, newParentId, targetName, next);
+                    return;
+                }
+                // the MOVE succeeded; the listing didn't: the row moves as asked
+                StoredItem moved = row;
+                moved.parentId = newParentId;
+                moved.name = targetName;
+                bool othersChanged = false;
+                const auto stored = storeRow(moved, &othersChanged);
+                if (!stored) {
+                    finishWrite(write, storeFailed());
+                    return;
+                }
+                if (othersChanged) {
+                    signalWorkingSet();
+                }
+                next(*stored);
+            });
+    };
+    if (attempt > 0 && targetPath == source) {
+        // there already: an earlier attempt of this rename moved it to this conflict name
+        arrived();
+        return;
+    }
+    // MoveJob wants the destination as a full URL path (propagateremotemove.cpp)
+    const QString destination = QDir::cleanPath(_space.davUrl.path() + QLatin1Char('/') + targetPath);
+    runWrite(write->requestId, WriteVerb::Move, source, destination,
+        [this, write, row, source, newParentId, newName, targetName, targetPath, attempt, next, arrived](const Error &error, const WriteReply &reply) {
+            if (error) {
+                if (reply.httpStatus == 412 && attempt > 0) {
+                    // a conflict name taken as well (another of the same second): the next one, a bounded number of times
+                    if (attempt > MaxNameTakenRetries) {
+                        finishWrite(write, {ErrorCode::CannotSynchronize, tr("Could not find a free name for %1").arg(newName), {}});
                         return;
                     }
-                    // the item at its new place, as the server has it
+                    sendMove(write, row, source, newParentId, newName, attempt + 1, next);
+                    return;
+                }
+                if (reply.httpStatus == 412) {
+                    // Overwrite: F, and something has the name: the item itself (moved before), or another
                     list(write->requestId, targetPath, PropfindJob::Depth::Zero,
-                        [this, write, row, newParentId, newName, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
-                            if (error.code == ErrorCode::Cancelled) {
-                                finishWrite(write, error);
-                                return;
-                            }
-                            if (!error && self.id != row.id) {
-                                // moved, but something else is there now: no success to report
-                                qCWarning(lcFpSpace) << "Found" << self.id << "where" << row.id << "was moved to";
+                        [this, write, row, source, newParentId, newName, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                            if (error.code == ErrorCode::NoSuchItem) {
+                                // taken a moment ago, free now: the system tries again
                                 requestScan();
                                 finishWrite(write, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(newName), {}});
                                 return;
                             }
-                            if (!error) {
+                            if (error) {
+                                finishWrite(write, error);
+                                return;
+                            }
+                            if (self.id == row.id) {
                                 storeMoved(write, self, newParentId, newName, next);
                                 return;
                             }
-                            // the MOVE succeeded; the listing didn't: the row moves as asked
-                            StoredItem moved = row;
-                            moved.parentId = newParentId;
-                            moved.name = newName;
-                            bool othersChanged = false;
-                            const auto stored = storeRow(moved, &othersChanged);
-                            if (!stored) {
-                                finishWrite(write, storeFailed());
-                                return;
-                            }
-                            if (othersChanged) {
-                                signalWorkingSet();
-                            }
-                            next(*stored);
+                            // never FilenameCollision: the system would rename the item it names, the server's (ruling 6a). This
+                            // item takes a conflict name; the server's is announced once the system has that
+                            qCInfo(lcFpSpace) << newName << "is taken on the server by" << self.id << ": moving" << row.id << "to a conflict name";
+                            write->taken = rowFrom(self, newParentId, newName);
+                            sendMove(write, row, source, newParentId, newName, 1, next);
                         });
-                });
+                    return;
+                }
+                if (reply.httpStatus == 409) {
+                    // the new parent is not there
+                    parentGone(write, newParentId);
+                    return;
+                }
+                if (error.code == ErrorCode::NoSuchItem) {
+                    findMoved(write, row, newParentId, targetName, targetPath, next);
+                    return;
+                }
+                finishWrite(write, error);
+                return;
+            }
+            arrived();
         });
 }
 

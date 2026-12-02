@@ -28,9 +28,13 @@ class ExcludedFiles;
  * 2. The same with ModifyOption::FailOnConflict: onEditVersionConflict() → FailWithVersionConflict,
  *    no copy.
  * 3. createItem whose name the server has: onCreateCollision() → AdoptServerItem (reply with the
- *    server's item; two directories always merge), FailWithFilenameCollision (Error::item = the
- *    server's item; fpd renames the local item and retries), or, for a re-import of a file with
- *    local contents that may differ from the server's, UploadConflictCopy (as row 1).
+ *    server's item; two directories always merge), CreateUnderConflictName (the local item is
+ *    created as conflictFileName() next to the server's and the reply is that item; the system
+ *    renames the local item to it), or, for a re-import of a file with local contents that may
+ *    differ from the server's, UploadConflictCopy (as row 1). Never FilenameCollision (ruling 6a):
+ *    the system answers it by renaming the server's item, which may be another user's.
+ *    A rename or move onto a name the server has goes to conflictFileName() of that name in the
+ *    target directory as well (SpaceBackend::modifyItem()).
  * 4. deleteItem of something changed remotely since its base version: onDelete() → Delete
  *    (directories, unchanged files) or RejectDeletion (DeletionRejected with the current item).
  * 5. An edit upload of something deleted remotely (PUT 404/409, NoSuchItem; or a 412 whose
@@ -106,8 +110,10 @@ struct CollisionSide
 enum class CreateCollisionAction {
     /// reply with the server's item, upload nothing
     AdoptServerItem,
-    /// reply FilenameCollision with the server's item
-    FailWithFilenameCollision,
+    /** create the local item as conflictFileName() next to the server's (PUT with If-None-Match: *, or MKCOL; the next name
+     * when that one is taken too) and reply with it; the server's item stays as it is (ruling 6a)
+     */
+    CreateUnderConflictName,
     /** keep the server's file: upload the local content as conflictFileName() next to it, reply with
      * the server's item and shouldFetchContent = true (row 1, for a re-import)
      */
@@ -116,15 +122,17 @@ enum class CreateCollisionAction {
 
 /** Row 3: createItem of a name the server already has.
  *
- * Any type mismatch: FilenameCollision. Two directories: adopt (they merge, as in the classic
- * client: the user creates "Photos" while another device has just created it on the server).
- * Two files:
+ * Any type mismatch (a file on a folder, a folder on a file): CreateUnderConflictName. Two
+ * directories: adopt (they merge, as in the classic client: the user creates "Photos" while another
+ * device has just created it on the server). Two files:
  * - with the same content (sameContent()): adopt;
  * - CreateOption::MayAlreadyExist (a re-import): adopt when the local file has no contents (found
  *   dataless: nothing local to lose), or when the server has no usable checksum and size and mtime
  *   (both known) are equal (classic discovery's rule); else, content different or unknown,
  *   UploadConflictCopy, so that local bytes never uploaded are neither taken for the server's nor lost;
- * - otherwise (different or unknown content): FilenameCollision.
+ * - otherwise (different or unknown content): CreateUnderConflictName.
+ * A file without contents has nothing to create under another name: SpaceBackend answers it as when
+ * the server has nothing of that name.
  */
 CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSide &local, const CollisionSide &server);
 

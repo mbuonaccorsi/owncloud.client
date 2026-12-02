@@ -18,6 +18,8 @@
 #     none, writes while idle), materialized_has and wait_materialized; step 5 settles before it asks
 #   - step 2: a domain that refuses the folder is read-only and steps 3-8 are skipped
 #   - step 4 (Q2): the conflict copy found by its bytes, the mode (app-made or VersionConflict), no copy
+#   - step 6 (Q4): the collision (ruling 6a: the server's items keep name, id and bytes, one new item, no
+#     FilenameCollision, both files locally), .DS_Store, the quota (ruling 6b: call_rate, watch_calls)
 #   - step 7 (Q5): DeletionRejected passes, a deletion that went through fails, a deletion never held
 #   - step 10 (Q8): the extension's plist, and the pin replies Unsupported, NotPermitted, None, nothing
 #
@@ -95,17 +97,17 @@ build_prelude() {
         rng '^RC=0; LINE=""' '^removal=""; removal_attempted=0' incl
         for f in now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control cmd_reply scan_space server_info wait_ls cat_check \
             quit_probe pending_adds remove_domain removal_report check running finish skip_rest \
-            content local_write wait_server server_entries entry_names entry_with_bytes write_calls failed_writes settle materialized_has wait_materialized \
-            dataless unlisted_folder; do
+            content local_write wait_server server_entries entry_names entry_with_bytes write_calls failed_writes settle watch_calls call_rate \
+            server_ids changed_entries materialized_has wait_materialized dataless unlisted_folder; do
             if [ -z "$(fn "$f")" ]; then echo "the gate has no function $f(): this test needs updating" >&2; exit 100; fi
             fn "$f"
         done
-        grep -E '^(GONE|CONTENT=|IDLE_WRITES=)' "$gate"
+        grep -E '^(GONE|CONTENT=|IDLE_WRITES=|RATE=)' "$gate"
     } > "$work/prelude.sh"
     # scaled down, as in the L1 test: a timeout n waits n-1 to n seconds, so n >= 2 for anything the fake probe does
     cat >> "$work/prelude.sh" <<'EOF'
 T_ROOT_PATH=3; T_USER_ENABLED=2; T_READY=3; T_CONNECT=2; T_CMD=2; T_EXIT=2; T_REMOVE=3; REMOVE_RETRY_WAITS="1 1"; T_LOG=5; T_PROMPT=1
-T_SYNC=3; T_VISIBLE=3; T_WRITE=3; T_SETTLE=7; T_MATERIALIZED=3; T_SCAN=3; T_LS=3; T_CAT=3; T_HOLD_MS=1000
+T_SYNC=3; T_VISIBLE=3; T_WRITE=3; T_SETTLE=7; T_MATERIALIZED=3; T_SCAN=3; T_LS=3; T_CAT=3; T_HOLD_MS=1000; T_QUOTA_WATCH=1; WATCH_POLL=0.1
 log() { :; }
 EOF
 }
@@ -555,45 +557,116 @@ EOF
 
 test_step6() {
     section "step 6 (Q4): collision, .DS_Store, the quota (507 on the PUT only)"
-    # step6 <name> <quota events> <.DS_Store events> <entries of Alpha/l2> <.DS_Store on the server: 1|0> <quota.bin on the server: 1|0>
+    # step6 <name> <quota events> <.DS_Store events> <entries of Alpha/l2 after the create> <.DS_Store on the server: 1|0>
+    #       <quota.bin on the server: 1|0> [<clash.txt events>] [<names whose id differs after the create>]
+    # Before the create the server has BEFORE (the server's clash.txt and an older file); ids are "id-<name>".
     step6() {
         runcase "s6-$1" <<EOF
 alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2
 probe_out="\$out/probe.out"; : > "\$probe_out"; : > "\$CASE_DIR/cmds"
 $STUBS
 $SAFE
+# server_ids reads the entry names; ask never reads here (not interactive)
+read() { builtin read "\$@"; }
 cmd_reply() { printf '%s\n' "\$1" >> "\$CASE_DIR/cmds"; case "\$1" in add*) LINE="CHANGED \$1" ;; fail*) LINE="FAIL x" ;; *) LINE="" ;; esac; return 0; }
-local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; case "\$label" in q4-dsstore) printf '%s\n' $3 >> "\$probe_out" ;; q4-quota) printf '%s\n' $2 >> "\$probe_out" ;; esac; return \$RC; }
+local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; case "\$label" in q4-create) touch "\$CASE_DIR/created"; printf '%s\n' ${7:-} >> "\$probe_out" ;; q4-dsstore) printf '%s\n' $3 >> "\$probe_out" ;; q4-quota) printf '%s\n' $2 >> "\$probe_out" ;; esac; return \$RC; }
 wait_server() { WAITED_MS=1; if [ "\$4" = "\$GONE" ]; then case "\$3" in l2/.DS_Store) [ "$5" = 0 ] ;; l2/quota.bin) [ "$6" = 0 ] ;; *) return 0 ;; esac; else return 0; fi; }
-server_entries() { printf '%s\n' $4 | sed "s/LOCAL/\$local_clash_sha/g" > "\$out/\$3.entries"; }
+server_entries() { printf '%s\n' "server_entries \$3" >> "\$CASE_DIR/cmds"; if [ -e "\$CASE_DIR/created" ]; then printf '%s\n' $4; else printf '%s\n' "\$BEFORE"; fi | sed "s/LOCAL/\${local_clash_sha:-}/g" > "\$out/\$3.entries"; }
+server_info() { printf '%s\n' "info alpha \$2" >> "\$CASE_DIR/cmds"; local name="\${2#l2/}" id; id="id-\$name"; if [ -e "\$CASE_DIR/created" ]; then case " ${8:-} " in *" \$name "*) id="new-\$name" ;; esac; fi; LINE="INFO space=alpha path=\$2 type=file size=1 sha1=x id=\$id etag=e"; return 0; }
+BEFORE='f/100/S/-/clash.txt
+f/300/O/-/older.txt'
 step_ok=1
 $(step_block 6)
 sed 's/^/CMD: /' "\$CASE_DIR/cmds"
 EOF
     }
     local quota_ok="'CREATE parent=p name=quota.bin error=InsufficientQuota'" ds_ok="'CREATE parent=p name=.DS_Store error=ExcludedFromSync'"
-    local copy="'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt'"
-    step6 clean "$quota_ok" "$ds_ok" "$copy" 0 0
+    local quota4 quota7
+    quota4="$(for i in 1 2 3 4; do printf "'CREATE parent=p name=quota.bin error=InsufficientQuota' "; done)"
+    quota7="$(for i in 1 2 3 4 5 6 7; do printf "'CREATE parent=p name=quota.bin error=InsufficientQuota' "; done)"
+    local copy="'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/300/O/-/older.txt'"
+    local created="'CREATE parent=p name=clash.txt fields=5c7 error=None'"
+    step6 clean "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
     assert_line "all as it should be: PASS" "-- Step 6: PASS"
+    assert_line "... the local file under its new name" 'the local clash.txt reached the server under another name: "clash (conflicted copy).txt"'
+    assert_line "... nothing else changed" "ok   no server item other than the new one changed name, id or bytes"
+    assert_line "... one new item" "ok   one new item on the server (1)"
+    assert_line "... no FilenameCollision" "ok   no write call answered FilenameCollision (0)"
+    assert_line "... both files locally" 'ok   locally: clash.txt and "clash (conflicted copy).txt" are listed'
+    assert_line "... the rate of the quota calls" "ok   quota.bin: no retry loop: 1 call(s), at most 1 in a minute (allowed 6), intervals (ms): none"
     assert_line "the server is told to fail the PUT only" "CMD: fail alpha l2/quota.bin 507 PUT"
     assert_eq "no failure without the verb is ever set (a listing before the PUT must work)" "0" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin 507$')"
     assert_eq "the failure is lifted afterwards, once" "1" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin off$')"
     assert_eq "... after the one that set it" "507 PUT|off" "$(printf '%s\n' "$OUT" | sed -n 's/^CMD: fail alpha l2\/quota\.bin \(.*\)$/\1/p' | paste -sd '|' -)"
-    step6 collision-lost "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt'" 0 0
+    assert_eq "the server is listed before the create, then after it" "q4-before|q4-after" \
+        "$(printf '%s\n' "$OUT" | sed -nE 's/^CMD: server_entries (q4-before|q4-after)$/\1/p' | paste -sd '|' -)"
+    assert_eq "the ids are asked before and after the create, of the names without blanks" "4" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/(clash|older)\.txt$')"
+    assert_eq "... never of a name with blanks (the probe's info takes none)" "0" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/clash \(')"
+    step6 collision-lost "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/300/O/-/older.txt'" 0 0 "$created"
     assert_line "the local clash.txt never reached the server: FAIL" "-- Step 6: FAIL"
-    step6 quota-ok "'CREATE parent=p name=quota.bin error=None'" "$ds_ok" "$copy" 0 0
+    # L2 run 1: the system renamed the server's file ("clash 2.txt") and created the local one under the name
+    step6 server-renamed "$quota_ok" "$ds_ok" "'f/100/S/-/clash 2.txt' 'f/120/LOCAL/LOCAL/clash.txt' 'f/300/O/-/older.txt'" 0 0 \
+        "'CREATE parent=p name=clash.txt fields=5c7 error=FilenameCollision' 'MODIFY id=S fields=2 error=None' $created" "clash.txt"
+    assert_line "the server's file renamed (L2 run 1): FAIL" "-- Step 6: FAIL"
+    assert_line "... naming what changed" "FAIL no server item other than the new one changed name, id or bytes (changed: f/100/S/clash.txt;clash.txt id-clash.txt;)"
+    assert_line "... and the FilenameCollision" "FAIL no write call answered FilenameCollision (1)"
+    step6 id-changed "$quota_ok" "$ds_ok" "$copy" 0 0 "$created" "clash.txt"
+    assert_line "the server's clash.txt replaced by another item of the same name and bytes: FAIL" "-- Step 6: FAIL"
+    assert_line "... naming it" "(changed: clash.txt id-clash.txt;)"
+    step6 older-changed "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/301/P/-/older.txt'" 0 0 "$created"
+    assert_line "another server file changed its bytes: FAIL" "-- Step 6: FAIL"
+    step6 two-new "$quota_ok" "$ds_ok" "$copy 'f/120/LOCAL/LOCAL/clash (conflicted copy) (2).txt'" 0 0 "$created"
+    assert_line "two new items for one create: FAIL" "-- Step 6: FAIL"
+    assert_line "... counted" "FAIL one new item on the server (2)"
+    CAT_OK=0 step6 local-not-converged "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "the local files don't have the bytes: FAIL" "-- Step 6: FAIL"
+    step6 quota-ok "'CREATE parent=p name=quota.bin error=None'" "$ds_ok" "$copy" 0 0 "$created"
     assert_line "quota.bin accepted although the PUT is refused: FAIL (no InsufficientQuota)" "-- Step 6: FAIL"
     assert_eq "... the failure is lifted all the same" "1" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin off$')"
-    step6 quota-loop "'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota'" "$ds_ok" "$copy" 0 0
-    assert_line "createItem retried more than the threshold: FAIL (a loop)" "-- Step 6: FAIL"
-    step6 quota-three "'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota'" "$ds_ok" "$copy" 0 0
-    assert_line "exactly the threshold (3) calls: still PASS" "-- Step 6: PASS"
-    step6 quota-onserver "$quota_ok" "$ds_ok" "$copy" 0 1
+    # ruling 6b: four calls within a minute (L2 run 1) are the system's backoff; more than six a minute are a loop
+    step6 quota-four "$quota4" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "four createItem calls in a minute: PASS" "-- Step 6: PASS"
+    step6 quota-loop "$quota7" "$ds_ok" "$copy" 0 0 "$created"
+    assert_line "seven createItem calls in a minute: FAIL (a loop)" "-- Step 6: FAIL"
+    assert_contains "... saying so" "$OUT" "FAIL quota.bin: no retry loop: 7 call(s), at most 7 in a minute (allowed 6)"
+    step6 quota-onserver "$quota_ok" "$ds_ok" "$copy" 0 1 "$created"
     assert_line "quota.bin on the server although the PUT failed: FAIL" "-- Step 6: FAIL"
-    step6 ds-onserver "$quota_ok" "$ds_ok" "$copy" 1 0
+    step6 ds-onserver "$quota_ok" "$ds_ok" "$copy" 1 0 "$created"
     assert_line ".DS_Store uploaded: FAIL" "-- Step 6: FAIL"
-    step6 ds-loop "$quota_ok" "'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize'" "$copy" 0 0
+    step6 ds-loop "$quota_ok" "'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize'" "$copy" 0 0 "$created"
     assert_line ".DS_Store createItem retried in a loop: FAIL" "-- Step 6: FAIL"
+
+    section "step 6: call_rate (ruling 6b) and watch_calls"
+    local rates=0
+    rate() { # <times...>: RATE and the status
+        rates=$((rates + 1))
+        runcase "rate-$rates" <<EOF
+printf '%s\n' $* | grep . > "\$out/t.times"
+call_rate "\$out/t.times"; echo "STATUS=\$? RATE=\$RATE"
+EOF
+    }
+    rate; assert_line "no call: fine" "STATUS=0 RATE=0 call(s), at most 0 in a minute (allowed 6), intervals (ms): none"
+    rate 0; assert_line "one call: fine" "STATUS=0 RATE=1 call(s), at most 1 in a minute (allowed 6), intervals (ms): none"
+    rate 0 1000 5000 20000; assert_line "growing intervals (L2 run 1 had four calls): fine" "STATUS=0 RATE=4 call(s), at most 4 in a minute (allowed 6), intervals (ms): 1000 4000 15000"
+    rate 0 0 0; assert_line "calls seen in one look (interval 0) don't shrink" "STATUS=0 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 0 0"
+    rate 0 3000 5500; assert_line "shorter by less than the polling's jitter: fine" "STATUS=0 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 3000 2500"
+    rate 0 10000 12000; assert_line "a shrinking interval: a loop" "STATUS=1 RATE=3 call(s), at most 3 in a minute (allowed 6), intervals (ms): 10000 2000, shrinking: 10000->2000"
+    rate 0 1000 3000 7000 15000 31000 50000; assert_contains "seven in a minute: a loop" "$OUT" "STATUS=1 RATE=7 call(s), at most 7 in a minute (allowed 6)"
+    rate 0 1000 3000 7000 15000 31000 63000; assert_contains "seven, never more than six in a minute, growing: fine" "$OUT" "STATUS=0 RATE=7 call(s), at most 6 in a minute (allowed 6)"
+    unset -f rate
+
+    # the times are when the gate saw the lines: two calls about 0.3 s and 1.2 s after the watch began
+    runcase watch <<'EOF'
+probe_out="$out/probe.out"; printf '%s\n' 'CREATE parent=p name=quota.bin error=InsufficientQuota' > "$probe_out"
+mark="$(lines_of "$probe_out")"
+( sleep 0.3; echo 'CREATE parent=p name=quota.bin error=InsufficientQuota' >> "$probe_out"; echo 'CREATE parent=p name=other error=None' >> "$probe_out"
+  sleep 0.9; echo 'CREATE parent=p name=quota.bin error=InsufficientQuota' >> "$probe_out" ) &
+watch_calls "$mark" '^CREATE .* name=quota\.bin ' 3 w
+wait
+awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { d = b - a; print "COUNT=" NR " GAP_OK=" ((d >= 600 && d <= 1600) ? 1 : 0) " FIRST_OK=" ((a >= 150 && a <= 1000) ? 1 : 0) }' "$out/w.times"
+EOF
+    assert_line "watch_calls: the calls after the mark that match, one line each" "COUNT=2"
+    assert_contains "... time-stamped as they arrive (the first after about 0.3 s, the next 0.9 s later)" "$OUT" "GAP_OK=1 FIRST_OK=1"
 }
 
 test_step9() {

@@ -45,8 +45,12 @@
 #    5  (Q3, oCIS) safe-save: a temp file renamed over the document (as NSDocument does); with --apps
 #       TextEdit (osascript); an Office or iWork document by hand when asked: no temp file is left on
 #       the server, the document keeps its bytes
-#    6  (Q4) a name collision on create (the server got the name first): both versions kept; .DS_Store
-#       stays local; a 507 (probe fail) is InsufficientQuota and nothing loops
+#    6  (Q4) a name collision on create (the server got the name first): the server's file keeps its
+#       name, id and bytes, no other server item changes name or id, no reply is FilenameCollision
+#       (ruling 6a), the local file reaches the server under another name and both show locally;
+#       .DS_Store stays local; a 507 (probe fail) is InsufficientQuota and its createItem calls,
+#       time-stamped as the gate sees them over a minute, are at most QUOTA_MAX_PER_MIN with intervals
+#       that don't shrink (ruling 6b: the system's backoff, not a loop)
 #    7  (Q5) a deletion held by the probe while the server changes the file and a scan sees it: the
 #       backend rejects it (DeletionRejected), the server keeps the file, the server version reappears
 #    8  (Q6) an xattr and a Finder tag on a writable file: kept? how many modifyItem calls, with which
@@ -126,7 +130,11 @@ REMOVE_RETRY_WAITS="10 20"
 T_GONE=30
 T_LOG=180
 T_PROMPT=600       # an answer to a prompt
+T_QUOTA_WATCH=60   # step 6: how long the createItem calls of quota.bin are watched (the rate is per minute)
 
+QUOTA_MAX_PER_MIN=6  # step 6: at most this many createItem calls of quota.bin in any minute (ruling 6b)
+QUOTA_JITTER_MS=1000 # step 6: how much shorter than the one before an interval may be (the gate's polling, not the system)
+WATCH_POLL=0.5       # seconds between two looks at the probe's events while calls are watched
 LOOP_THRESHOLD=3   # more calls than this for one item in a settle window: a retry loop
 
 die() { echo "live_gate_l2.sh: $*" >&2; exit 100; }
@@ -742,6 +750,65 @@ settle() {
     check "$2: nothing pending, no write call in a ${T_SETTLE}s idle window ($IDLE_WRITES)" "$([ "$IDLE_WRITES" = 0 ]; echo $?)"
 }
 
+# watch_calls <mark> <regex> <seconds> <label>: watches the probe's events after mark for that long and time-stamps each
+# line matching regex when the gate sees it (the probe prints no times; the gate looks every WATCH_POLL s):
+# $out/<label>.times, one line per call, the ms since the watch began
+watch_calls() {
+    local mark="$1" regex="$2" deadline=$((SECONDS + $3)) times="$out/$4.times" t0 seen=0 n
+    t0="$(now_ms)"
+    : > "$times"
+    while :; do
+        n="$(count_since "$mark" "$regex")"
+        while [ "$seen" -lt "$n" ]; do echo $(($(now_ms) - t0)) >> "$times"; seen=$((seen + 1)); done
+        [ "$SECONDS" -lt "$deadline" ] || return 0
+        sleep "$WATCH_POLL"
+    done
+}
+
+# call_rate <times file>: RATE = what the times of watch_calls say; status 0 when at most QUOTA_MAX_PER_MIN calls fall in
+# any minute and no interval is shorter than the one before it by more than QUOTA_JITTER_MS (ruling 6b)
+RATE=""
+call_rate() {
+    RATE="$(awk -v max="$QUOTA_MAX_PER_MIN" -v jitter="$QUOTA_JITTER_MS" '
+        { t[NR] = $1 }
+        END {
+            worst = 0
+            for (i = 1; i <= NR; i++) { n = 0; for (j = i; j <= NR && t[j] - t[i] < 60000; j++) n++; if (n > worst) worst = n }
+            gaps = ""; shrinking = ""
+            for (i = 2; i <= NR; i++) {
+                g = t[i] - t[i - 1]
+                gaps = gaps (i > 2 ? " " : "") g
+                if (i > 2 && g + jitter < prev) shrinking = shrinking " " prev "->" g
+                prev = g
+            }
+            printf "%d call(s), at most %d in a minute (allowed %d), intervals (ms): %s", NR, worst, max, (gaps == "" ? "none" : gaps)
+            if (shrinking != "") printf ", shrinking:%s", shrinking
+            if (worst > max || shrinking != "") exit 1
+            exit 0
+        }' "$1")"
+}
+
+# server_ids <label>: "<name> <id>" of each entry of server_entries' <label> (in Alpha/l2) whose name has no blank (the
+# probe's info takes none), in $out/<label>.ids
+server_ids() {
+    local name
+    : > "$out/$1.ids"
+    while IFS= read -r name; do
+        case "$name" in ''|*[[:space:]]*) continue ;; esac
+        server_info alpha "l2/$name" && printf '%s %s\n' "$name" "$(field "$LINE" id)" >> "$out/$1.ids"
+    done < <(entry_names "$1")
+}
+
+# changed_entries <before> <after>: the entries of server_entries' <before> that <after> lacks (by type, size, served bytes
+# and name), then the "<name> <id>" lines of server_ids' <before> that <after> lacks: items renamed, replaced or changed
+changed_entries() {
+    local strip='{ name = $0; sub(/^([^\/]*\/){4}/, "", name); print $1 "/" $2 "/" $3 "/" name }'
+    awk -F/ "$strip" "$out/$2.entries" 2>/dev/null | sort > "$out/$2.cmp"
+    awk -F/ "$strip" "$out/$1.entries" 2>/dev/null | sort | comm -23 - "$out/$2.cmp"
+    sort "$out/$2.ids" 2>/dev/null > "$out/$2.ids.cmp"
+    sort "$out/$1.ids" 2>/dev/null | comm -23 - "$out/$2.ids.cmp"
+}
+
 # materialized_has <path>: status 0 when the probe's materialized alpha lists path
 materialized_has() {
     cmd_reply "materialized alpha" '^(MATERIALIZED_SET space=alpha |ERROR command materialized)' || return 2
@@ -963,11 +1030,13 @@ fi
 # step 6: collision, excluded names, quota (Q4)
 # ---------------------------------------------------------------------------------------------
 
-begin 6 "(Q4) a name collision on create; .DS_Store stays local; a full quota (507) surfaces and doesn't loop"
+begin 6 "(Q4) a name collision on create: the server's file stays as it is, the local one takes another name; .DS_Store stays local; a full quota (507) surfaces and doesn't loop"
 step_ok=1
 mark6="$(lines_of "$probe_out")"
 cmd_reply "add alpha l2/clash.txt 100 s" '^(CHANGED |ERROR command )'; check "the server gets l2/clash.txt first (no scan): $LINE" "$([ "${LINE#CHANGED }" != "$LINE" ]; echo $?)"
 server_clash_sha="$(content q4-server 100 s; echo "$SHA")"
+# what the server has before the local create: none of it may change name, id or bytes (ruling 6a)
+server_entries alpha l2 q4-before; server_ids q4-before
 content q4-local 120 k
 local_clash_sha="$SHA"
 local_write q4-create "create l2/clash.txt locally (other bytes)" cp "$CONTENT" "$l2/clash.txt"
@@ -978,7 +1047,20 @@ while [ -z "$renamed" ] && [ "$SECONDS" -lt "$deadline" ]; do
 done
 wait_server "$T_CMD" alpha l2/clash.txt " sha1=$server_clash_sha "; check "the server's clash.txt keeps its bytes" $?
 check "the local clash.txt reached the server under another name: \"${renamed:-nothing}\"" "$([ -n "$renamed" ]; echo $?)"
+server_entries alpha l2 q4-after; server_ids q4-after
+changed="$(changed_entries q4-before q4-after | tr '\n' ';')"
+check "no server item other than the new one changed name, id or bytes${changed:+ (changed: $changed)}" "$([ -z "$changed" ]; echo $?)"
+added=$(($(lines_of "$out/q4-after.entries") - $(lines_of "$out/q4-before.entries")))
+check "one new item on the server ($added)" "$([ "$added" = 1 ]; echo $?)"
+collisions="$(write_calls "$mark6" ' error=FilenameCollision$' | grep -c . | tr -d ' ')"
+check "no write call answered FilenameCollision ($collisions)" "$([ "$collisions" = 0 ]; echo $?)"
 note "createItem replies for clash.txt: $(write_calls "$mark6" '^CREATE .* name=clash\.txt ' | sed 's/.* error=//' | sort | uniq -c | sed 's/^ *//' | tr '\n' ' ')"
+if [ -n "$renamed" ]; then
+    # the system renamed the local file to the name of the reply, and learnt the server's file after it
+    wait_ls "$l2" q4-ls "$T_VISIBLE" +clash.txt "+$renamed"; check "locally: clash.txt and \"$renamed\" are listed (${WAITED_MS}ms)" $?
+    cat_check "$l2/clash.txt" "$server_clash_sha" q4-cat-server; check "locally: clash.txt has the server's bytes (exit $RC)" $?
+    cat_check "$l2/$renamed" "$local_clash_sha" q4-cat-local; check "locally: \"$renamed\" has the local bytes (exit $RC)" $?
+fi
 
 mark6b="$(lines_of "$probe_out")"
 content q4-dsstore 64 x
@@ -987,7 +1069,8 @@ content q4-quota 100 q
 # only the PUT, as a full quota does: the listing before it is answered as usual
 cmd_reply "fail alpha l2/quota.bin 507 PUT" '^(FAIL |ERROR command )'; check "the server answers 507 to a PUT of l2/quota.bin: $LINE" "$([ "${LINE#FAIL }" != "$LINE" ]; echo $?)"
 local_write q4-quota "create l2/quota.bin" cp "$CONTENT" "$l2/quota.bin"
-sleep "$T_SETTLE"
+# ruling 6b: the system retries a refused upload by itself; its calls, time-stamped as they arrive, for a minute
+watch_calls "$mark6b" '^CREATE .* name=quota\.bin ' "$T_QUOTA_WATCH" q4-quota
 ds_calls="$(write_calls "$mark6b" '^CREATE .* name=\.DS_Store ')"
 note ".DS_Store: $(printf '%s\n' "$ds_calls" | grep -c . | tr -d ' ') createItem call(s): $(printf '%s\n' "$ds_calls" | sed 's/.* error=//' | tr '\n' ' ') (none: the system kept it local by itself)"
 wait_server "$T_CMD" alpha l2/.DS_Store "$GONE"; check ".DS_Store is not on the server" $?
@@ -996,7 +1079,7 @@ check ".DS_Store: no retry loop (at most $LOOP_THRESHOLD createItem calls)" "$([
 quota_calls="$(write_calls "$mark6b" '^CREATE .* name=quota\.bin ')"
 check "quota.bin: createItem answered InsufficientQuota ($(printf '%s\n' "$quota_calls" | sed 's/.* error=//' | tr '\n' ' '))" \
     "$(printf '%s\n' "$quota_calls" | grep -q ' error=InsufficientQuota$'; echo $?)"
-check "quota.bin: no retry loop (at most $LOOP_THRESHOLD createItem calls)" "$([ "$(printf '%s\n' "$quota_calls" | grep -c .)" -le "$LOOP_THRESHOLD" ]; echo $?)"
+call_rate "$out/q4-quota.times"; check "quota.bin: no retry loop: $RATE" $?
 wait_server "$T_CMD" alpha l2/quota.bin "$GONE"; check "quota.bin is not on the server" $?
 check "quota.bin is still there locally" "$([ -f "$l2/quota.bin" ]; echo $?)"
 ask Q4 "In Finder, \"$l2/quota.bin\": what does it show (an error badge, a message about the quota)?"
@@ -1006,7 +1089,7 @@ if wait_server "$T_SYNC" alpha l2/quota.bin " uploaded=$quota_sha\$"; then quota
 else quota_retry="not uploaded within ${T_SYNC}s after the quota was lifted (the system waits for a signal or a change)"; fi
 note "quota.bin: $quota_retry"
 if [ "$step_ok" = 1 ]; then
-    answer Q4 "collision: both kept (the local file as \"$renamed\"); .DS_Store stays local ($(printf '%s\n' "$ds_calls" | grep -c . | tr -d ' ') calls); quota: InsufficientQuota, no loop, $quota_retry"
+    answer Q4 "collision: the server's file kept as it was, the local file as \"$renamed\", no FilenameCollision; .DS_Store stays local ($(printf '%s\n' "$ds_calls" | grep -c . | tr -d ' ') calls); quota: InsufficientQuota, no loop ($RATE), $quota_retry"
     result PASS
 else
     answer Q4 "NOT clean: see step 6"

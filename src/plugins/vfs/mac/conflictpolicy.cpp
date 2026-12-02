@@ -114,7 +114,7 @@ EditConflictAction onEditVersionConflict(quint64 modifyOptions)
 CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSide &local, const CollisionSide &server)
 {
     if (local.isDir != server.isDir) {
-        return CreateCollisionAction::FailWithFilenameCollision;
+        return CreateCollisionAction::CreateUnderConflictName;
     }
     // two directories merge, as in the classic client: their children are created one by one
     if (local.isDir) {
@@ -135,7 +135,7 @@ CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSi
         }
         return CreateCollisionAction::UploadConflictCopy;
     }
-    return CreateCollisionAction::FailWithFilenameCollision;
+    return CreateCollisionAction::CreateUnderConflictName;
 }
 
 CheckSums::Algorithm checksumTypeToCompare(const QByteArray &serverChecksumHeader)

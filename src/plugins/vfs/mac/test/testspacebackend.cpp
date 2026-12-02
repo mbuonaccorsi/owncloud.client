@@ -507,6 +507,49 @@ QStringList namesOf(const QList<Item> &items)
     return names;
 }
 
+/** Answers as a real server where FakeAM would create or overwrite: a MKCOL of a taken name gets 405, a MOVE with
+ * Overwrite: F onto a taken name 412. extra (may be empty) is asked first.
+ */
+void refuseTakenNames(Space &space, const FakeAM::Override &extra = {})
+{
+    space.recordRequests([&space, extra](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device) -> QNetworkReply * {
+        if (auto *reply = extra ? extra(op, request, device) : nullptr) {
+            return reply;
+        }
+        const QByteArray verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+        if (verb == "MKCOL" && space.remote().find(getFilePathFromUrl(request.url()))) {
+            return new FakeErrorReply(op, request, fakeAm(space.account()), 405);
+        }
+        if (verb == "MOVE" && request.rawHeader("Overwrite") == "F"
+            && space.remote().find(getFilePathFromUrl(QUrl::fromEncoded(request.rawHeader("Destination"))))) {
+            return new FakeErrorReply(op, request, fakeAm(space.account()), 412);
+        }
+        return nullptr;
+    });
+}
+
+/// A server item as it was: what ruling 6a protects (its id, name, type and bytes).
+struct ServerItemState
+{
+    QString id;
+    bool isDir = false;
+    quint64 size = 0;
+    char contentChar = 0;
+
+    static std::optional<ServerItemState> at(Space &space, const QString &path)
+    {
+        const FileInfo *info = space.remote().find(path);
+        if (!info) {
+            return std::nullopt;
+        }
+        return ServerItemState{QString::fromUtf8(info->fileId), info->isDir, info->isDir ? 0 : info->contentSize, info->isDir ? char(0) : info->contentChar};
+    }
+    friend bool operator==(const ServerItemState &a, const ServerItemState &b)
+    {
+        return std::tie(a.id, a.isDir, a.size, a.contentChar) == std::tie(b.id, b.isDir, b.size, b.contentChar);
+    }
+};
+
 // ---- the write model (testModelBasedWrites) ----
 
 /// A content in the write model is identified by a token: its size is tokenSize + token and its bytes are one
@@ -542,8 +585,9 @@ int tokenOfSize(qint64 size)
  *   what the system asked to delete (id), with If-Match, the content it had as base (a file) or only what the
  *   store knew (a folder: the walk); a MOVE never overwrites and moves the item asked for;
  * - on the reply side (checkReply()): completed once, the descriptor closed, the reply is the stored row with a
- *   place in the store, an edit believed uploaded is in the history of the file replied (or, with
- *   shouldFetchContent, was written somewhere), no two live rows share a name;
+ *   place in the store, at the place asked for or at a conflict name of it (ruling 6a: a name the server has),
+ *   an edit believed uploaded is in the history of the file replied (or, with shouldFetchContent, was written
+ *   somewhere), no two live rows share a name, and no reply is FilenameCollision (ruling 6a);
  * - after everything settled (finish()): the store and the system's items equal the server's tree, and every
  *   edit believed uploaded was on the server.
  * What the model found and the tests pin is counted by knownLimit(), not failed.
@@ -594,6 +638,8 @@ public:
         /// a modifyItem with contents, as the last launch found the store: the item tombstoned, and the request
         /// routed to its Space by DomainController::modifyItem() (see routeModify())
         bool editOfTombstoned = false;
+        /// the last launch was answered by DomainController without its Space (routeModify())
+        bool answeredByController = false;
         QString lastError;
     };
 
@@ -686,6 +732,8 @@ private:
         return slash < 0 ? QString() : path.left(slash);
     }
     static QString nameOf(const QString &path) { return path.mid(path.lastIndexOf(QLatin1Char('/')) + 1); }
+    /// conflictFileName() of name, numbered or not (the names of the model have no extension)
+    static bool isConflictNameOf(const QString &candidate, const QString &name) { return candidate.startsWith(name + QStringLiteral(" (conflicted copy ")); }
     static QString join(const QString &dir, const QString &name) { return dir.isEmpty() ? name : dir + QLatin1Char('/') + name; }
 
     FileInfo &remote() { return _space.remote(); }
@@ -1602,6 +1650,7 @@ private:
     bool routeModify(Op &op, int fd)
     {
         op.editOfTombstoned = false;
+        op.answeredByController = false;
         if (_space.store.item(op.itemId)) {
             return true;
         }
@@ -1616,6 +1665,7 @@ private:
             }
         }
         ++_stats["edit-of-tombstoned-not-routed"];
+        op.answeredByController = true;
         trace(QStringLiteral("  DomainController: NoSuchItem %1 (tombstoned or unknown, no live folder for it)").arg(op.itemId));
         // the controller closes the descriptor with its answer, and the Space is not asked
         if (fd >= 0) {
@@ -1661,9 +1711,12 @@ private:
                 } else {
                     ++_stats["edit-of-tombstoned-saved-then-no-such-item"];
                 }
-            } else if (editOfItem && !_everWritten.contains(op.token) && _space.store.item(op.parentId) && _space.store.relativePath(op.parentId)) {
+            } else if (editOfItem && !op.answeredByController && !_everWritten.contains(op.token) && _space.store.item(op.parentId)
+                && _space.store.relativePath(op.parentId)) {
                 // the item was live when the edit started and a scan tombstoned it while the edit was on its way: its folder is
-                // live, so the edit is saved as one of a deleted file (SpaceBackend::pathOfEdited()), never dropped
+                // live, so the edit is saved as one of a deleted file (SpaceBackend::pathOfEdited()), never dropped. Not when
+                // DomainController answered without the Space: it goes by the folder the store has (a scan may have moved the
+                // item into a folder that is gone since), op.parentId is the system's
                 _violations.append(QStringLiteral("op %1 (%2): an edit whose item %3 was tombstoned in flight was answered NoSuchItem, its folder %4 is live")
                                        .arg(op.number)
                                        .arg(describe(op), missing, op.parentId));
@@ -1681,17 +1734,8 @@ private:
             break;
         }
         case ErrorCode::FilenameCollision:
-            if (op.create && !op.isDir) {
-                // the system renames the local item and tries again
-                const QString name = replicaFreeName(op.parentId);
-                if (!name.isEmpty() && op.attempts < 6) {
-                    op.name = name;
-                    op.item.name = name;
-                    op.options = 0;
-                    op.retry = true;
-                    break;
-                }
-            }
+            // the system would rename the item the error names, the server's (L2 step 6)
+            _violations.append(QStringLiteral("op %1 (%2) was answered FilenameCollision (ruling 6a: no write does)").arg(op.number).arg(describe(op)));
             op.finished = true;
             break;
         case ErrorCode::DeletionRejected:
@@ -1789,6 +1833,9 @@ private:
             return;
         }
         ++_stats[QStringLiteral("ok-%1%2").arg(op.create ? "create" : "modify").arg(shouldFetch ? "-fetch" : "")];
+        if (!item.id.isEmpty() && isConflictNameOf(item.name, op.name)) {
+            ++_stats[op.create ? "create-under-a-conflict-name" : "move-to-a-conflict-name"];
+        }
         if (op.editOfTombstoned) {
             ++_stats[item.id == op.itemId ? "edit-of-tombstoned-saved-in-place" : shouldFetch ? "edit-of-tombstoned-saved-as-copy" : "edit-of-tombstoned-saved-as-new-file"];
         }
@@ -1866,12 +1913,17 @@ private:
         if (!_everIds.contains(item.id)) {
             fail(what + QStringLiteral(": an id the server never had"));
         }
-        if (op.create && !shouldFetch && (item.parentId != op.parentId || item.name != op.name)) {
+        // the name asked for, or (the server has that name) a conflict name of it in the same folder
+        const bool nameAsAsked = item.name == op.name || isConflictNameOf(item.name, op.name);
+        if (op.create && !shouldFetch && (item.parentId != op.parentId || !nameAsAsked)) {
             fail(what + QStringLiteral(": not at the requested place"));
         }
         if (!op.create && !shouldFetch && item.id == op.itemId
-            && (((op.fields & ItemField::ParentItemIdentifier) && item.parentId != op.parentId) || ((op.fields & ItemField::Filename) && item.name != op.name))) {
+            && (((op.fields & ItemField::ParentItemIdentifier) && item.parentId != op.parentId) || ((op.fields & ItemField::Filename) && !nameAsAsked))) {
             fail(what + QStringLiteral(": not moved as asked"));
+        }
+        if (isConflictNameOf(item.name, op.name) && (op.isDir != item.isDir)) {
+            fail(what + QStringLiteral(": a conflict name of another type"));
         }
         if (op.hasContents) {
             // the local edit must be on the server: as the file of the reply, or (with shouldFetchContent) as another file
@@ -2998,7 +3050,7 @@ private Q_SLOTS:
     {
         QTest::addColumn<bool>("serverHasFolder");
         QTest::addRow("folder: adopted") << true;
-        QTest::addRow("file: collision") << false;
+        QTest::addRow("file: a folder under a conflict name") << false;
     }
 
     void testCreateFolderThatExists()
@@ -3014,30 +3066,37 @@ private Q_SLOTS:
         } else {
             space.remote().insert(QStringLiteral("A/dup"), 3_B);
         }
-        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
-            if (request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "MKCOL") {
-                return new FakeErrorReply(op, request, fakeAm(space.account()), 405);
-            }
-            return nullptr;
-        });
+        // a MKCOL of a taken name gets 405
+        refuseTakenNames(space);
 
-        const auto outcome = space.create(Space::newItem(a, QStringLiteral("dup"), /*isDir=*/true), -1);
+        const int signalled = space.workingSetSignals();
+        const auto outcome = space.create(Space::newItem(a, QStringLiteral("dup"), /*isDir=*/true, 1700000004), -1);
         QCOMPARE(outcome->calls, 1);
         const QString serverId = space.idOf(QStringLiteral("A/dup"));
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
         if (serverHasFolder) {
             // two folders merge
-            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
             QCOMPARE(outcome->item.id, serverId);
             QVERIFY(outcome->item.isDir);
+            QCOMPARE(space.writes(), QStringList({QStringLiteral("MKCOL A/dup")}));
         } else {
-            QCOMPARE(outcome->error.code, ErrorCode::FilenameCollision);
-            QVERIFY(outcome->error.item);
-            QCOMPARE(outcome->error.item->id, serverId);
-            QVERIFY(!outcome->error.item->isDir);
+            // never FilenameCollision (ruling 6a): the local folder is created under a conflict name and replied
+            const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("dup"), 1700000004);
+            QCOMPARE(space.writes(), QStringList({QStringLiteral("MKCOL A/dup"), QStringLiteral("MKCOL A/") + copyName}));
+            QCOMPARE(outcome->item.name, copyName);
+            QCOMPARE(outcome->item.parentId, a);
+            QVERIFY(outcome->item.isDir);
+            QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/") + copyName));
+            QCOMPARE(outcome->item, space.stored(outcome->item.id));
+            // the server's file stays as it was, and the system learns it after the reply
+            const FileInfo *file = space.remote().find(QStringLiteral("A/dup"));
+            QVERIFY(file && !file->isDir);
+            QCOMPARE(file->contentSize, quint64(3));
+            QTRY_COMPARE(space.workingSetSignals(), signalled + 1);
         }
         // known from now on
-        QVERIFY(space.store.item(serverId));
-        QCOMPARE(space.writes(), QStringList({QStringLiteral("MKCOL A/dup")}));
+        QTRY_VERIFY(space.store.item(serverId));
+        QCOMPARE(space.store.item(serverId)->name, QStringLiteral("dup"));
         QVERIFY(space.duplicateNames().isEmpty());
     }
 
@@ -3091,7 +3150,7 @@ private Q_SLOTS:
         QTest::addColumn<QByteArray>("local");
         QTest::addColumn<quint64>("options");
         QTest::addColumn<bool>("serverChecksum");
-        // 0: adopted, 1: FilenameCollision, 2: conflict copy
+        // 0: adopted, 1: created under a conflict name (ruling 6a), 2: conflict copy
         QTest::addColumn<int>("outcome");
         const quint64 mayExist = CreateOption::MayAlreadyExist;
         QTest::addRow("other content") << QByteArray(4, 'X') << quint64(0) << true << 1;
@@ -3135,11 +3194,24 @@ private Q_SLOTS:
             QVERIFY(!result->shouldFetchContent);
             QVERIFY(space.writes().isEmpty());
         } else if (outcome == 1) {
-            QCOMPARE(result->error.code, ErrorCode::FilenameCollision);
-            QVERIFY(result->error.item);
-            QCOMPARE(result->error.item->id, serverId);
-            QCOMPARE(result->error.item->name, QStringLiteral("a1"));
-            QVERIFY(space.writes().isEmpty());
+            // never FilenameCollision: the local bytes are created under a conflict name, which the reply carries (the system
+            // renames the local file); the server's file is announced after the reply
+            QVERIFY2(!result->error, qPrintable(result->error.message));
+            QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/") + copyName}));
+            QCOMPARE(space.lastRequest("PUT")->ifNoneMatch, QByteArrayLiteral("*"));
+            QVERIFY(space.lastRequest("PUT")->ifMatch.isEmpty());
+            const FileInfo *copy = space.remote().find(QStringLiteral("A/") + copyName);
+            QVERIFY(copy);
+            QCOMPARE(copy->contentSize, quint64(local.size()));
+            QCOMPARE(copy->contentChar, local.at(0));
+            QCOMPARE(result->item.id, QString::fromUtf8(copy->fileId));
+            QCOMPARE(result->item.name, copyName);
+            QCOMPARE(result->item.parentId, a);
+            QVERIFY(!result->shouldFetchContent);
+            QCOMPARE(result->item, space.stored(result->item.id));
+            QTRY_VERIFY(space.store.item(serverId));
+            QCOMPARE(space.store.item(serverId)->name, QStringLiteral("a1"));
+            QTRY_COMPARE(space.workingSetSignals(), signalled + 1);
         } else {
             // the local bytes went up as a copy; the server's file is the reply, and the system fetches it
             QVERIFY2(!result->error, qPrintable(result->error.message));
@@ -3154,8 +3226,9 @@ private Q_SLOTS:
             QVERIFY(space.child(a, copyName));
             QCOMPARE(space.workingSetSignals(), signalled + 1);
         }
-        // the server's file was not overwritten
+        // the server's file was not overwritten, nor renamed
         QCOMPARE(space.remote().find(QStringLiteral("A/a1"))->contentChar, 'W');
+        QCOMPARE(space.idOf(QStringLiteral("A/a1")), serverId);
         QVERIFY(space.store.item(serverId));
         QVERIFY(space.duplicateNames().isEmpty());
     }
@@ -3989,15 +4062,17 @@ private Q_SLOTS:
             return nullptr;
         });
 
-        // onto an existing name: a collision carrying what is there; nothing overwritten
+        // onto an existing name: a2 stays, a1 takes a conflict name of it (ruling 6a; testRenameOntoATakenName)
         Item item = space.stored(a1);
         item.name = QStringLiteral("a2");
+        item.mtime = 1700000001;
         const auto collision = space.modify(item, space.versionOfStored(a1), ItemField::Filename, -1);
-        QCOMPARE(collision->error.code, ErrorCode::FilenameCollision);
-        QVERIFY(collision->error.item);
-        QCOMPARE(collision->error.item->id, a2);
-        QVERIFY(space.remote().find(QStringLiteral("A/a1")));
-        QCOMPARE(space.store.item(a1)->name, QStringLiteral("a1"));
+        QVERIFY2(!collision->error, qPrintable(collision->error.message));
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("a2"), 1700000001);
+        QCOMPARE(collision->item.id, a1);
+        QCOMPARE(collision->item.name, copyName);
+        QCOMPARE(space.idOf(QStringLiteral("A/a2")), a2);
+        QCOMPARE(space.idOf(QStringLiteral("A/") + copyName), a1);
 
         // a Space's folder stays where it is
         Item rootItem = space.stored(root);
@@ -4014,7 +4089,7 @@ private Q_SLOTS:
 
         // the item is neither at its place nor where it was to go: a scan tells deleted from moved; a
         // retry, not NoSuchItem (that only once the store has tombstoned it)
-        space.remote().remove(QStringLiteral("A/a1"));
+        space.remote().remove(QStringLiteral("A/") + copyName);
         const int scansBefore = space.scans.size();
         space.requests.clear();
         item = space.stored(a1);
@@ -4024,6 +4099,388 @@ private Q_SLOTS:
         QVERIFY(space.writes().isEmpty());
         QTRY_VERIFY(space.scans.size() > scansBefore);
         QTRY_VERIFY(!space.store.item(a1));
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** Ruling 6a, every way a write meets a name the server has: no reply is FilenameCollision (the system would rename the
+     * server's item, maybe another user's). The server's item keeps its id, name and bytes; the new item takes a conflict
+     * name, or the server's is adopted or (a re-import) gets a copy next to it.
+     */
+    void testNoWriteRepliesFilenameCollision_data()
+    {
+        QTest::addColumn<QString>("request");
+        QTest::addColumn<bool>("localIsDir");
+        QTest::addColumn<bool>("serverIsDir");
+        // the local file's bytes: 'W' x4 is the server file's content; empty: found dataless (no contents)
+        QTest::addColumn<QByteArray>("local");
+        QTest::addColumn<quint64>("options");
+        // adopt, conflict-name, conflict-copy, not-matched, cannot-sync
+        QTest::addColumn<QString>("expected");
+        const quint64 mayExist = CreateOption::MayAlreadyExist;
+        const QByteArray other(6, 'L');
+        const QByteArray same(4, 'W');
+        QTest::addRow("create file on file, other content") << "create" << false << false << other << quint64(0) << "conflict-name";
+        QTest::addRow("create file on file, same content") << "create" << false << false << same << quint64(0) << "adopt";
+        QTest::addRow("create file on file, re-import, other content") << "create" << false << false << other << mayExist << "conflict-copy";
+        QTest::addRow("create file on folder") << "create" << false << true << other << quint64(0) << "conflict-name";
+        QTest::addRow("create file on folder, re-import") << "create" << false << true << other << mayExist << "conflict-name";
+        QTest::addRow("create folder on file") << "create" << true << false << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("create folder on folder") << "create" << true << true << QByteArray() << quint64(0) << "adopt";
+        QTest::addRow("create dataless file on file") << "create" << false << false << QByteArray() << quint64(0) << "cannot-sync";
+        QTest::addRow("create dataless file on file, re-import") << "create" << false << false << QByteArray() << mayExist << "adopt";
+        QTest::addRow("create dataless file on folder, re-import") << "create" << false << true << QByteArray() << mayExist << "not-matched";
+        QTest::addRow("rename file onto file") << "rename" << false << false << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("rename file onto folder") << "rename" << false << true << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("rename folder onto file") << "rename" << true << false << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("rename folder onto folder") << "rename" << true << true << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("rename and edit file onto file") << "rename" << false << false << other << quint64(0) << "conflict-name";
+        QTest::addRow("move file into another folder onto file") << "move" << false << false << QByteArray() << quint64(0) << "conflict-name";
+        QTest::addRow("move folder into another folder onto folder") << "move" << true << true << QByteArray() << quint64(0) << "conflict-name";
+    }
+
+    void testNoWriteRepliesFilenameCollision()
+    {
+        QFETCH(QString, request);
+        QFETCH(bool, localIsDir);
+        QFETCH(bool, serverIsDir);
+        QFETCH(QByteArray, local);
+        QFETCH(quint64, options);
+        QFETCH(QString, expected);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString b = space.idOf(QStringLiteral("B"));
+        // the items to rename or move, known to the store
+        space.remote().mkdir(QStringLiteral("A/sub"));
+        space.remote().mkdir(QStringLiteral("B/bsub"));
+        QCOMPARE(space.enumerateAll(a).size(), 3);
+        QCOMPARE(space.enumerateAll(b).size(), 3);
+        // the server gets A/x after A was listed: nobody has told the system (L2 step 6)
+        if (serverIsDir) {
+            space.remote().mkdir(QStringLiteral("A/x"));
+            space.remote().insert(QStringLiteral("A/x/inside"), 2_B, 'I');
+        } else {
+            space.remote().insert(QStringLiteral("A/x"), 4_B, 'W');
+            space.remote().find(QStringLiteral("A/x"))->checksums = QByteArrayLiteral("SHA1:") + checksumOf(QByteArray(4, 'W'), CheckSums::Algorithm::SHA1);
+        }
+        const auto original = ServerItemState::at(space, QStringLiteral("A/x"));
+        QVERIFY(original);
+        refuseTakenNames(space);
+        const int signalled = space.workingSetSignals();
+
+        constexpr qint64 mtime = 1700000002;
+        const int fd = local.isEmpty() ? -1 : space.newSource(local);
+        std::shared_ptr<WriteOutcome> outcome;
+        QString movedId;
+        if (request == QLatin1String("create")) {
+            outcome = space.create(Space::newItem(a, QStringLiteral("x"), localIsDir, mtime), fd, options);
+        } else {
+            movedId = space.idOf(request == QLatin1String("move") ? (localIsDir ? QStringLiteral("B/bsub") : QStringLiteral("B/b1"))
+                                                                  : (localIsDir ? QStringLiteral("A/sub") : QStringLiteral("A/a1")));
+            Item item = space.stored(movedId);
+            item.parentId = a;
+            item.name = QStringLiteral("x");
+            item.mtime = mtime;
+            const quint64 fields = ItemField::Filename | (request == QLatin1String("move") ? ItemField::ParentItemIdentifier : 0)
+                | (fd >= 0 ? ItemField::Contents | ItemField::ContentModificationDate : 0);
+            outcome = space.modify(item, space.versionOfStored(movedId), fields, fd);
+        }
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY(outcome->fdClosedAtCompletion);
+        QVERIFY2(outcome->error.code != ErrorCode::FilenameCollision, "ruling 6a: no write replies FilenameCollision");
+
+        // the server's item: same id, name, type and bytes
+        QVERIFY2(ServerItemState::at(space, QStringLiteral("A/x")) == original, "the server's item changed");
+        QVERIFY(space.duplicateNames().isEmpty());
+
+        if (expected == QLatin1String("adopt")) {
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            QCOMPARE(outcome->item.id, original->id);
+            QVERIFY(!outcome->shouldFetchContent);
+        } else if (expected == QLatin1String("conflict-copy")) {
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            QCOMPARE(outcome->item.id, original->id);
+            QVERIFY(outcome->shouldFetchContent);
+            QCOMPARE(space.remote().find(QStringLiteral("A/") + ConflictPolicy::conflictFileName(QStringLiteral("x"), mtime))->contentChar, 'L');
+        } else if (expected == QLatin1String("not-matched")) {
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            QVERIFY(outcome->item.id.isEmpty());
+            QVERIFY(space.writes().isEmpty());
+        } else if (expected == QLatin1String("cannot-sync")) {
+            QCOMPARE(outcome->error.code, ErrorCode::CannotSynchronize);
+            QVERIFY(space.writes().isEmpty());
+        } else {
+            QCOMPARE(expected, QStringLiteral("conflict-name"));
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            // the new item under the conflict name, which the reply carries: the system renames the local item to it
+            const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("x"), mtime);
+            QCOMPARE(outcome->item.name, copyName);
+            QCOMPARE(outcome->item.parentId, a);
+            QCOMPARE(outcome->item.isDir, localIsDir);
+            QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/") + copyName));
+            QVERIFY(outcome->item.id != original->id);
+            if (!movedId.isEmpty()) {
+                QCOMPARE(outcome->item.id, movedId);
+            }
+            if (!local.isEmpty()) {
+                QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentChar, 'L');
+                QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentSize, quint64(local.size()));
+            }
+            QVERIFY(!outcome->shouldFetchContent);
+            QCOMPARE(outcome->item, space.stored(outcome->item.id));
+            // the server's item, listed again and announced after the reply
+            QTRY_VERIFY(space.store.item(original->id));
+            QCOMPARE(space.store.item(original->id)->name, QStringLiteral("x"));
+            QCOMPARE(space.store.item(original->id)->parentId, a);
+            QTRY_VERIFY(space.workingSetSignals() > signalled);
+            // a write that never overwrites: the new file's PUT carried If-None-Match, the MOVEs Overwrite: F
+            for (const auto &sent : std::as_const(space.requests)) {
+                if (request == QLatin1String("create") && sent.verb == "PUT") {
+                    QCOMPARE(sent.ifNoneMatch, QByteArrayLiteral("*"));
+                }
+                if (sent.verb == "MOVE") {
+                    QCOMPARE(sent.overwrite, QByteArrayLiteral("F"));
+                }
+            }
+        }
+    }
+
+    /** The server's item that has the name is listed again and announced after the reply (the system has the local item under
+     * its new name by then), and not at all when the write fails.
+     */
+    void testTakenNameIsAnnouncedAfterTheReply_data()
+    {
+        QTest::addColumn<bool>("rename");
+        QTest::addColumn<bool>("fails");
+        QTest::addRow("create") << false << false;
+        QTest::addRow("rename") << true << false;
+        QTest::addRow("create, the upload fails") << false << true;
+        QTest::addRow("rename, the move fails") << true << true;
+    }
+
+    void testTakenNameIsAnnouncedAfterTheReply()
+    {
+        QFETCH(bool, rename);
+        QFETCH(bool, fails);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        const QString serverId = space.idOf(QStringLiteral("A/x"));
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("x"), 1700000003);
+        refuseTakenNames(space, [&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            const QByteArray verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+            const bool toCopy = (op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()).endsWith(copyName))
+                || (verb == "MOVE" && getFilePathFromUrl(QUrl::fromEncoded(request.rawHeader("Destination"))).endsWith(copyName));
+            return fails && toCopy ? new FakeErrorReply(op, request, fakeAm(space.account()), 500) : nullptr;
+        });
+        const int signalled = space.workingSetSignals();
+
+        int calls = 0;
+        bool knownAtReply = true;
+        int signalsAtReply = -1;
+        Error error;
+        Item replied;
+        const auto completion = [&](const Error &e, const Item &item, quint64, bool) {
+            ++calls;
+            error = e;
+            replied = item;
+            knownAtReply = space.store.item(serverId).has_value();
+            signalsAtReply = space.workingSetSignals();
+        };
+        if (rename) {
+            Item item = space.stored(a1);
+            item.name = QStringLiteral("x");
+            item.mtime = 1700000003;
+            space.backend->modifyItem(item, space.versionOfStored(a1), ItemField::Filename, -1, 0, QStringLiteral("w1"), completion);
+        } else {
+            const int fd = space.newSource("LOCAL");
+            space.backend->createItem(Space::newItem(a, QStringLiteral("x"), false, 1700000003),
+                ItemField::Filename | ItemField::ParentItemIdentifier | ItemField::Contents, fd, 0, QStringLiteral("w1"), completion);
+        }
+        QTRY_COMPARE(calls, 1);
+        QVERIFY(!knownAtReply);
+        QCOMPARE(signalsAtReply, signalled);
+        if (fails) {
+            QVERIFY(error);
+            QVERIFY(error.code != ErrorCode::FilenameCollision);
+            // the system still has the local item at the name: telling it of the server's would be a collision of its own
+            space.requests.clear();
+            QTest::qWait(100);
+            QVERIFY(space.propfinds().isEmpty());
+            QVERIFY(!space.store.item(serverId));
+            QCOMPARE(space.workingSetSignals(), signalled);
+        } else {
+            QVERIFY2(!error, qPrintable(error.message));
+            QCOMPARE(replied.name, copyName);
+            // listed again after the reply
+            QTRY_VERIFY(space.store.item(serverId));
+            QCOMPARE(space.store.item(serverId)->name, QStringLiteral("x"));
+            QCOMPARE(space.workingSetSignals(), signalled + 1);
+            QCOMPARE(space.propfinds().last(), QStringLiteral("A/x@0"));
+        }
+        QCOMPARE(space.remote().find(QStringLiteral("A/x"))->contentChar, 'T');
+        QCOMPARE(space.idOf(QStringLiteral("A/x")), serverId);
+    }
+
+    /** The server's item that had the name is gone or replaced by the time of the reply: nothing stale is stored (storing a row
+     * replaces whatever the store has at its name); a scan finds what is there.
+     */
+    void testTakenNameChangedBeforeTheReveal_data()
+    {
+        QTest::addColumn<bool>("replaced");
+        QTest::addRow("gone") << false;
+        QTest::addRow("replaced") << true;
+    }
+
+    void testTakenNameChangedBeforeTheReveal()
+    {
+        QFETCH(bool, replaced);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        const QString serverId = space.idOf(QStringLiteral("A/x"));
+        bool changed = false;
+        refuseTakenNames(space, [&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!changed && op == QNetworkAccessManager::PutOperation) {
+                // while the local file goes up under its conflict name
+                changed = true;
+                space.remote().remove(QStringLiteral("A/x"));
+                if (replaced) {
+                    space.remote().insert(QStringLiteral("A/x"), 4_B, 'R');
+                }
+            }
+            return nullptr;
+        });
+        const int scansBefore = space.scans.size();
+        const auto outcome = space.create(Space::newItem(a, QStringLiteral("x"), false, 1700000006), space.newSource("LOCAL"));
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(changed);
+        QCOMPARE(outcome->item.name, ConflictPolicy::conflictFileName(QStringLiteral("x"), 1700000006));
+        // the scan the reveal asked for
+        QTRY_VERIFY(space.scans.size() > scansBefore);
+        QVERIFY(!space.store.item(serverId));
+        if (replaced) {
+            QTRY_VERIFY(space.child(a, QStringLiteral("x")));
+            QCOMPARE(space.child(a, QStringLiteral("x"))->id, space.idOf(QStringLiteral("A/x")));
+        } else {
+            QVERIFY(!space.child(a, QStringLiteral("x")));
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /// Conflict names taken by other items: the next numbered one, five names in all, then CannotSynchronize, not a loop.
+    void testConflictNamesTakenFiveTimes_data()
+    {
+        QTest::addColumn<QString>("request");
+        QTest::addColumn<int>("taken");
+        for (const char *request : {"file", "folder", "rename"}) {
+            QTest::addRow("%s, four names taken", request) << QString::fromLatin1(request) << 4;
+            QTest::addRow("%s, five names taken", request) << QString::fromLatin1(request) << 5;
+        }
+    }
+
+    void testConflictNamesTakenFiveTimes()
+    {
+        QFETCH(QString, request);
+        QFETCH(int, taken);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        const auto original = ServerItemState::at(space, QStringLiteral("A/x"));
+        constexpr qint64 mtime = 1700000005;
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("x"), mtime);
+        QStringList names{copyName};
+        for (int n = 2; n <= 6; ++n) {
+            names.append(copyName + QStringLiteral(" (%1)").arg(n));
+        }
+        for (int i = 0; i < taken; ++i) {
+            space.remote().insert(QStringLiteral("A/") + names.at(i), 1_B, 'C');
+        }
+        refuseTakenNames(space);
+
+        std::shared_ptr<WriteOutcome> outcome;
+        if (request == QLatin1String("rename")) {
+            Item item = space.stored(a1);
+            item.name = QStringLiteral("x");
+            item.mtime = mtime;
+            outcome = space.modify(item, space.versionOfStored(a1), ItemField::Filename, -1);
+        } else {
+            const bool isDir = request == QLatin1String("folder");
+            outcome = space.create(Space::newItem(a, QStringLiteral("x"), isDir, mtime), isDir ? -1 : space.newSource("LOCAL"));
+        }
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY(outcome->error.code != ErrorCode::FilenameCollision);
+        // the tries at conflict names: one per taken name, and one more when a fifth was free
+        int tries = 0;
+        for (const auto &sent : std::as_const(space.requests)) {
+            const QString target = sent.verb == "MOVE" ? sent.destination : sent.path;
+            if (sent.verb != "PROPFIND" && target.startsWith(QStringLiteral("A/") + copyName)) {
+                ++tries;
+            }
+        }
+        if (taken == 5) {
+            QCOMPARE(outcome->error.code, ErrorCode::CannotSynchronize);
+            QCOMPARE(tries, 5);
+            QVERIFY(!space.remote().find(QStringLiteral("A/") + names.at(5)));
+        } else {
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            QCOMPARE(tries, 5);
+            QCOMPARE(outcome->item.name, names.at(4));
+            QVERIFY(space.remote().find(QStringLiteral("A/") + names.at(4)));
+        }
+        // nothing taken was overwritten
+        QVERIFY(ServerItemState::at(space, QStringLiteral("A/x")) == original);
+        for (int i = 0; i < taken; ++i) {
+            QCOMPARE(space.remote().find(QStringLiteral("A/") + names.at(i))->contentChar, 'C');
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** A rename onto a taken name sent again (its reply was lost): the item is at the conflict name already, so it stays
+     * there, with no further MOVE to another conflict name.
+     */
+    void testRenameOntoATakenNameSentAgain()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        const QString serverId = space.idOf(QStringLiteral("A/x"));
+        refuseTakenNames(space);
+        Item item = space.stored(a1);
+        const ItemVersion base = space.versionOfStored(a1);
+        item.name = QStringLiteral("x");
+        item.mtime = 1700000008;
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("x"), 1700000008);
+
+        const auto first = space.modify(item, base, ItemField::Filename, -1);
+        QVERIFY2(!first->error, qPrintable(first->error.message));
+        QCOMPARE(first->item.name, copyName);
+        space.requests.clear();
+        const auto again = space.modify(item, base, ItemField::Filename, -1);
+        QVERIFY2(!again->error, qPrintable(again->error.message));
+        QCOMPARE(again->item.id, a1);
+        QCOMPARE(again->item.name, copyName);
+        // one MOVE to the name asked for (refused), none to a second conflict name
+        QStringList moves;
+        for (const auto &sent : std::as_const(space.requests)) {
+            if (sent.verb == "MOVE") {
+                moves.append(sent.destination);
+            }
+        }
+        QCOMPARE(moves, QStringList({QStringLiteral("A/x")}));
+        QCOMPARE(space.idOf(QStringLiteral("A/") + copyName), a1);
+        QCOMPARE(space.idOf(QStringLiteral("A/x")), serverId);
         QVERIFY(space.duplicateNames().isEmpty());
     }
 
@@ -5534,7 +5991,8 @@ private Q_SLOTS:
     }
 
     /** A file another user creates between createItem's look and its PUT is not overwritten: the PUT carries If-None-Match: *,
-     * and the 412 makes it a name collision. (Found by testModelBasedWrites as known-unconditional-put-overwrote; fixed.)
+     * and the 412 makes it a name collision, resolved by a conflict name. (Found by testModelBasedWrites as
+     * known-unconditional-put-overwrote; fixed.)
      */
     void testCreateNeverOverwritesAFileCreatedBetweenTheLookAndThePut()
     {
@@ -5558,12 +6016,14 @@ private Q_SLOTS:
         QVERIFY(put);
         QVERIFY(put->ifMatch.isEmpty());
         QCOMPARE(put->ifNoneMatch, QByteArrayLiteral("*"));
-        // the other user's file stays, and is the collision the system resolves (it renames ours and creates it again)
+        // the other user's file stays; ours takes a conflict name (ruling 6a)
         QCOMPARE(space.remote().find(QStringLiteral("A/new"))->contentChar, 'T');
-        QCOMPARE(outcome->error.code, ErrorCode::FilenameCollision);
-        QVERIFY(outcome->error.item);
-        QCOMPARE(outcome->error.item->id, space.idOf(QStringLiteral("A/new")));
-        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/new")}));
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->item.name.startsWith(QStringLiteral("new (conflicted copy ")));
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/new"), QStringLiteral("PUT A/") + outcome->item.name}));
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + outcome->item.name)->contentChar, 'O');
+        QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/") + outcome->item.name));
+        QTRY_VERIFY(space.store.item(space.idOf(QStringLiteral("A/new"))));
     }
 
     /// The re-creation of a file deleted remotely while edited never overwrites a file that took its name meanwhile: it becomes a conflict copy.
@@ -5845,13 +6305,20 @@ private Q_SLOTS:
         static int runs = 0;
         static int routed = 0;
         static int saved = 0;
+        static int createdUnderConflictName = 0;
+        static int movedToConflictName = 0;
         ++runs;
         routed += model.stat("edit-of-tombstoned-routed");
         saved += model.stat("edit-of-tombstoned-saved-in-place") + model.stat("edit-of-tombstoned-saved-as-copy") + model.stat("edit-of-tombstoned-saved-as-new-file");
+        createdUnderConflictName += model.stat("create-under-a-conflict-name");
+        movedToConflictName += model.stat("move-to-a-conflict-name");
         const int wide = qEnvironmentVariableIntValue("FP_WRITE_MODEL_SEEDS");
         if (runs == 2 * (wide > 0 ? wide : 16) && !qEnvironmentVariableIsSet("FP_WRITE_MODEL_ITERATIONS")) {
             QVERIFY2(routed > 0, "no run issued an edit of a tombstoned file that was routed to its Space");
             QVERIFY2(saved > 0, "no edit of a tombstoned file was saved");
+            // ruling 6a: the runs met names the server had, on create and on move
+            QVERIFY2(createdUnderConflictName > 0, "no create took a conflict name");
+            QVERIFY2(movedToConflictName > 0, "no rename or move took a conflict name");
         }
     }
 };

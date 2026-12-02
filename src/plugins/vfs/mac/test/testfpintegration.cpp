@@ -13,6 +13,7 @@
  */
 
 #include "backendservice.h"
+#include "conflictpolicy.h"
 #include "domaincontroller.h"
 #include "fileproviderhost_loopback.h"
 #include "fptypes.h"
@@ -1098,6 +1099,78 @@ private Q_SLOTS:
         QVERIFY2(changes->updated.isEmpty(), qPrintable(names(changes->updated).join(QLatin1Char(','))));
         QVERIFY(changes->deleted.isEmpty());
         QCOMPARE(host->calls().count(workingSetSignal()), signalsBefore);
+    }
+
+    /** L2 step 6 through DomainController: the server gets clash.txt after the folder was listed, then the extension creates
+     * clash.txt. No reply is FilenameCollision (the system would rename the server's file, ruling 6a): the local file goes up
+     * under a conflict name, which the reply carries; the server's file keeps its id, name and bytes, and reaches the system
+     * through the change feed after the reply.
+     */
+    void testCreateCollisionEndToEnd()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        const QUrl urlB = spaceUrl(account, QStringLiteral("B"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"1\"")}}));
+        fakeAm(account)->setHonourIfMatch(true);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-b")));
+        Folder *folder = addFolder(accountState.get(), urlB, QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        LoopbackFileProviderHost *host = domain.host();
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        const Item spaceRoot = rootListing(backend).first();
+        const auto top = enumerate(backend, spaceRoot.id);
+        QVERIFY(waitFor(top));
+        settle();
+        FileInfo &remote = fakeAm(account)->currentRemoteState();
+
+        // another user's file, nobody scanned
+        remote.insert(QStringLiteral("B/clash.txt"), quint64(10), 's');
+        const QByteArray serverFileId = remote.find(QStringLiteral("B/clash.txt"))->fileId;
+        const auto anchor = currentAnchor(backend);
+        QVERIFY(anchor->done);
+        const int signalsBefore = host->calls().count(workingSetSignal());
+
+        Item fileTemplate;
+        fileTemplate.id = QStringLiteral("template-clash");
+        fileTemplate.parentId = spaceRoot.id;
+        fileTemplate.name = QStringLiteral("clash.txt");
+        fileTemplate.mtime = 1700000010;
+        const auto created = create(backend, fileTemplate, sourceFile(QByteArray(12, 'k')), QStringLiteral("upload-clash"));
+        QVERIFY(waitFor(created));
+        QVERIFY(created->error.code != ErrorCode::FilenameCollision);
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("clash.txt"), 1700000010);
+        QCOMPARE(created->item.name, copyName);
+        QCOMPARE(created->item.parentId, spaceRoot.id);
+        QVERIFY(!created->shouldFetchContent);
+        const FileInfo *copy = remote.find(QStringLiteral("B/") + copyName);
+        QVERIFY(copy);
+        QCOMPARE(copy->contentChar, 'k');
+        QCOMPARE(created->item.id, QString::fromUtf8(copy->fileId));
+
+        // the server's file as it was
+        const FileInfo *original = remote.find(QStringLiteral("B/clash.txt"));
+        QVERIFY(original);
+        QCOMPARE(original->fileId, serverFileId);
+        QCOMPARE(original->contentSize, quint64(10));
+        QCOMPARE(original->contentChar, 's');
+
+        // after the reply, the system is told of the server's file
+        QTRY_VERIFY(host->calls().count(workingSetSignal()) > signalsBefore);
+        const auto changes = changesSince(backend, anchor->anchor);
+        QVERIFY(changes->done);
+        QVERIFY(!changes->error);
+        const auto announced = byName(changes->updated, QStringLiteral("clash.txt"));
+        QVERIFY2(announced, qPrintable(names(changes->updated).join(QLatin1Char(','))));
+        QCOMPARE(announced->id, QString::fromUtf8(serverFileId));
+        QCOMPARE(announced->parentId, spaceRoot.id);
+        QCOMPARE(announced->size, 10);
     }
 
     /** A file moved on the server into a folder nobody listed looks deleted to the scan; a local edit of it, arriving after the
