@@ -9,6 +9,7 @@
 
 #include <QMap>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -67,6 +68,8 @@ class TransferManager;
  *   quiet Space; any pass starting cancels the pending retry, a complete pass resets the backoff,
  *   stop() cancels it. stateChanged(): Busy when a pass walks, then Idle,
  *   Offline (ServerUnreachable, NotAuthenticated) or Error, emitted on transitions only.
+ *   Every fullPassInterval() (6 h) one pass is a full one (RemoteChangeScanner::start(): etags ignored, every listed
+ *   directory listed), against a server whose etags didn't propagate (plan risk 6); it stays due until one completes.
  * - setHostState(): while not Online every new request fails with ServerUnreachable
  *   (NotAuthenticated when SignedOut) and scans wait. Leaving Online ends every request in flight
  *   (listings, transfers, writes) with that error, and a running scan pass, which runs again once Online.
@@ -77,7 +80,12 @@ class TransferManager;
  * send the content again. remainingFields is always 0. After every successful MKCOL, PUT or MOVE a
  * depth-0 listing of the item gives the row that is stored and replied (ruling 13): a PUT whose
  * listing has another etag replies shouldFetchContent; a failed listing replies a row built from
- * the reply headers (empty checksum), which is stored too. Storing a row tombstones any other live
+ * the reply headers (empty checksum), which is stored too. Uploads are resumable (TransferManager::setResumeStore() at
+ * start(), the target's parent id with every upload): a TUS upload may complete without an etag (oCIS), then the
+ * checksum it sent is compared with the listing's oc:checksums of the same type: equal → the server has what was sent;
+ * different, or no checksum of that type to compare → replied with shouldFetchContent, as for another etag. A folder
+ * that MKCOL created gets the MKCOL's etag as its children_etag (it is listed: empty; without one, a mark that no etag
+ * equals), so that scans walk it and a recursive delete of it checks what others put in it. Storing a row tombstones any other live
  * row of its directory with the same name (the server has this one there now), so no two live rows
  * share a (parent, name).
  * The working set is signalled only when rows other than the replied item changed.
@@ -131,11 +139,25 @@ class TransferManager;
  *   changed, maybe only by our own writes inside) → a read-only depth-1 walk
  *   (at most DefaultMaxDeleteWalkFolders folders and DefaultMaxDeleteWalkEntries entries) in which
  *   every entry must have a live row with its id, parent, name, type and, for files, content
- *   version; then DELETE with If-Match: <the walked etag>. Anything else, and a 412 on a folder →
+ *   version, except in a folder the system never opened (neverOpened(): its entries without a row
+ *   go with it, unchecked, within the same limits; a folder MKCOL created counts as opened); then
+ *   DELETE with If-Match: <the walked etag>. That the system was given every stored row is checked
+ *   before (DomainController's deliver-before-delete check). Anything else, and a 412 on a folder →
  *   DeletionRejected with the stored folder, and a scan. 404 is success when the item's folder is
- *   still at its stored path (listed); else that path is stale (a folder above moved on the server)
- *   → CannotSynchronize and a scan, nothing tombstoned. Success tombstones the subtree.
- * - performAction(): Unsupported (pinning is Wave 5).
+ *   still at its stored path (listed) and the store has the item there (the folder is then listed
+ *   again before its listing is trusted); else that path is stale (a folder above moved on the server,
+ *   or the item was renamed or moved) → CannotSynchronize and a scan, nothing tombstoned. Success
+ *   tombstones the subtree.
+ * - performAction(): actionPinId() sets the items' pin to AlwaysLocal, actionUnpinId() to Inherited (ItemStore::setPin(),
+ *   meta_rev and change_seq), signals the working set and, for a pin, asks the host to download each item; an id the store
+ *   doesn't have → NoSuchItem naming it and nothing changes; other actions → Unsupported. Needs no server.
+ * - A reply of NoSuchItem makes the system drop the item it names (Error::missingId, else as the extension picks it) with
+ *   its subtree. When the store still has that item live (e.g. moved on the server since the last scan), it is noted with
+ *   its live subtree and a scan requested; after the next complete scan every noted item still live is listed at its place:
+ *   there, it is announced again with its subtree (ItemStore::touch(): a new change_seq each) and the working set signalled,
+ *   so that the system has it back; not there (gone, or moved where no scan looks), it is tombstoned as the system dropped it.
+ *   A DeletionRejected reply announces its item again at once (the system replaces its item with the reply's, which a
+ *   change delivered before may have overtaken).
  * - Status mapping beyond TransferManager's: 507 → InsufficientQuota, 403 → NotPermitted.
  */
 class SpaceBackend : public SpaceService
@@ -169,6 +191,11 @@ public:
     void cancelTransfer(const QString &transferId) override;
     void performAction(const QString &actionId, const QStringList &itemIds, ErrorCompletion completion) override;
 
+    /// The Finder action "Always Keep Downloaded" (OCFPActionPinIdentifier, OCFileProviderKeys.h).
+    static QString actionPinId();
+    /// Its inverse (OCFPActionUnpinIdentifier).
+    static QString actionUnpinId();
+
     /** The Space-relative paths of the items withheld from listings for a name clash (plan §4.7), sorted.
      *
      * For the client's "not synced" list. A directory's entries are replaced each time it is listed.
@@ -181,6 +208,12 @@ public:
     static constexpr std::chrono::milliseconds DefaultMaxRetry = std::chrono::seconds(300);
     /// Whether a retry scan is scheduled.
     bool isRetryScheduled() const;
+
+    /// How often a scan pass is a full one (see the class comment), for tests; at least 1 ms.
+    void setFullPassInterval(std::chrono::milliseconds interval);
+    static constexpr std::chrono::milliseconds DefaultFullPassInterval = std::chrono::hours(6);
+    /// The next scan pass is a full one.
+    bool isFullPassDue() const { return _fullPassDue; }
 
     /// Items per enumerateItems page; at least 1.
     void setPageSize(int pageSize);
@@ -224,7 +257,15 @@ private:
     };
     using WriteDone = std::function<void(const Error &error, const WriteReply &reply)>;
     enum class WriteVerb { MkCol, Move, Delete };
-    using UploadDone = std::function<void(const Error &error, const QString &etag, const QString &fileId)>;
+    /// What a successful upload reported (TransferManager::UploadResult): what ruling 13's "changed since" check compares.
+    struct Uploaded
+    {
+        /// empty when the server sent none (a TUS upload on oCIS)
+        QString etag;
+        /// the checksum header of the bytes sent, empty when none was sent
+        QByteArray checksum;
+    };
+    using UploadDone = std::function<void(const Error &error, const QString &fileId, const Uploaded &uploaded)>;
 
     /// The error a new request gets in the current state; None when it may proceed.
     Error unavailable() const;
@@ -247,8 +288,8 @@ private:
     void addWrite(const WriteRef &write);
     /// Completes a write once: closes its descriptor first. No-op when it was answered already.
     void finishWrite(const WriteRef &write, const Error &error, const Item &item = {}, bool shouldFetchContent = false);
-    /** After the reply to an edit of a deleted file under another id (Write::supersededId): the store has id live after all,
-     * so it gets a new change_seq and the working set is signalled; the system re-creates the item it merged away.
+    /** After the reply to a modifyItem under another id (Write::supersededId): the store has id live after all, so it gets a
+     * new change_seq and the working set is signalled; the system re-creates the item it merged away.
      */
     void announceAgain(const QString &id);
     /** The path of an edited item; nullopt when the write was completed or handed on: a scan tombstoned the item while its edit
@@ -256,6 +297,8 @@ private:
      * parent and name of the request, when that folder is live); else NoSuchItem.
      */
     std::optional<QString> pathOfEdited(const WriteRef &write, const StoredItem &row);
+    /// row with the parent and name the store has for it now (a scan may have moved it while a request about it was under way); row when it is gone.
+    StoredItem placedNow(const StoredItem &row);
     /// The parent of a write is gone on the server (404/409): NoSuchItem naming it, and a scan to learn where it went.
     void parentGone(const WriteRef &write, const QString &parentId);
     void createDirectory(const WriteRef &write, const QString &parentId, const QString &relPath);
@@ -309,18 +352,25 @@ private:
      * usable server checksum equal size and mtime), an earlier attempt of this edit uploaded it: adopt it, no copy; else a conflict copy.
      */
     void adoptOrCopyAfterEditOfDeleted(const WriteRef &write, const StoredItem &row, const RemoteItem &server);
-    /** PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
-     * createOnly: If-None-Match: *, the PUT never overwrites (412 → VersionConflict: the name is taken).
+    /** Uploads a dup() of the write's descriptor to relPath in parentId (resumable, TransferManager::upload()); done runs only
+     * while the write is pending. createOnly: If-None-Match: *, the upload never overwrites (412 → VersionConflict: the name is taken).
      */
-    void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done);
+    void upload(const WriteRef &write, const QString &relPath, const QString &parentId, const std::optional<QString> &ifMatchEtag, bool createOnly,
+        UploadDone done);
     /// PUTs, MKCOLs and MOVEs that must not overwrite and find the name taken are tried again at most this often (another look, another copy name).
     static constexpr int MaxNameTakenRetries = 4;
     /** Lists relPath (depth 0) after a successful write, stores the server's row under parentId and
      * completes the write with it (ruling 13). The listing failing, or finding another id than
-     * expectedId (when set): fallback is stored and replied instead.
+     * expectedId (when set): fallback is stored and replied instead. uploaded: what the upload reported (none for a
+     * MKCOL); the reply has shouldFetchContent when changedSinceUpload(). A MKCOL's folder (fallback.isDir) gets
+     * fallback.etag, the MKCOL's, as children_etag (none: a mark no etag equals).
      */
-    void replyWithServerRow(
-        const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId, const QString &putEtag, const StoredItem &fallback);
+    void replyWithServerRow(const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId,
+        const std::optional<Uploaded> &uploaded, const StoredItem &fallback);
+    /** Whether the server's item is not what the upload sent: its etag differs from the upload's; without an etag, its
+     * oc:checksums has another value of the type sent; true when neither can tell (safe: the system fetches).
+     */
+    static bool changedSinceUpload(const Uploaded &uploaded, const RemoteItem &server);
     /// The checksum header of the write's contents, of the type serverChecksumHeader has (computed on a pool thread); empty when not comparable.
     void checksumOfContents(const WriteRef &write, const QByteArray &serverChecksumHeader, std::function<void(const QByteArray &checksumHeader)> done);
     void sendDelete(quint64 requestId, const StoredItem &row, const QString &ifMatchEtag, const ItemVersion &baseVersion, bool retried);
@@ -333,10 +383,16 @@ private:
     void walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk);
     /// Every folder below id (stored, live) has had its children listed.
     bool subtreeListed(const QString &id);
+    /** A folder whose children the system has never been given: no stored row, or a row never listed (children_etag NULL)
+     * that the system doesn't hold (not materialized). A recursive delete takes what is in it as it is (see deleteItem()).
+     */
+    bool neverOpened(const QString &id);
     /// DeletionRejected with the folder as stored now (NoSuchItem when the store has lost it meanwhile), and a scan.
     void rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason);
-    /** Nothing at the path of an item to delete: gone (onDeleted()) when its folder is still at its stored path with its id;
-     * else the path is stale (a folder above it moved): CannotSynchronize and a scan, nothing tombstoned.
+    /** Nothing at the path of an item to delete: gone (onDeleted()) when its folder is still at its stored path with its id
+     * and the store has the item where the request had it (that folder is then listed again before its listing is trusted:
+     * nothing was deleted, its etag stays, and the item may be back); else the path is stale (a folder above it moved, or a listing found
+     * the item renamed or moved meanwhile): CannotSynchronize (and a scan), nothing tombstoned.
      */
     void onDeleteNotFound(quint64 requestId, const StoredItem &row);
     /// The item is gone from the server: tombstones it with its subtree, completes the delete.
@@ -357,8 +413,19 @@ private:
     /// Tombstones id (and its subtree) after the server answered 404; signals the working set if that changed anything.
     void forget(const QString &id);
     void signalWorkingSet();
+    /** After a reply with error: notes a live item the system drops for a NoSuchItem (impliedId: the one the extension names
+     * when Error::missingId is empty), or announces a DeletionRejected's item again (see the class comment).
+     */
+    void afterError(const Error &error, const QString &impliedId);
+    /** Lists every noted item that is still live at its stored path (a noted item whose noted folder is still its parent goes with
+     * that): there → it and its live subtree get a new change_seq and the working set is signalled; not there → forget(); a
+     * failed listing keeps it noted.
+     */
+    void announceDropped();
 
     void runScan();
+    /// The full-pass timer fired: the next pass is a full one.
+    void onFullPassDue();
     void onScanFinished(const Error &error, bool changed);
     void setState(Vfs::BackendState state, const QString &message = {});
     void recordWithheld(const QMap<QString, QStringList> &withheld);
@@ -391,6 +458,13 @@ private:
     int _maxDeleteWalkEntries = DefaultMaxDeleteWalkEntries;
     /// the client's ignore lists, loaded on the first create
     std::unique_ptr<ExcludedFiles> _excludes;
+    /// items the system dropped for a NoSuchItem while the store had them live (afterError())
+    QSet<QString> _droppedLive;
+    /// makes the next pass a full one (setFullPassInterval())
+    QTimer *_fullPassTimer;
+    bool _fullPassDue = false;
+    /// the running pass is a full one
+    bool _runningFullPass = false;
 };
 
 } // namespace OCC::FileProvider

@@ -67,7 +67,8 @@ class FileProviderHost;
  * server's row; the reply item is toItem() of that row (the same contentVersion
  * a later scan computes). If the PROPFIND etag differs from the etag the PUT
  * returned (a concurrent remote change), it replies with the server's row and
- * shouldFetchContent = true. If the PROPFIND fails, it replies with an item built
+ * shouldFetchContent = true; an upload without an etag (TUS on oCIS) compares the
+ * checksum it sent with oc:checksums of that type instead (W5-A). If the PROPFIND fails, it replies with an item built
  * from the PUT headers, with an empty checksum. The upload primitive
  * (TransferManager::upload, W3-E) sends OC-Checksum with the account's preferred
  * upload checksum type, for integrity only; its completion stays

@@ -31,6 +31,15 @@ Q_LOGGING_CATEGORY(lcXpcAdapter, "plugins.vfs.mac.xpc", QtInfoMsg)
 
 static_assert(DomainController::protocolVersion == OCFP_PROTOCOL_VERSION, "DomainController::protocolVersion != OCFP_PROTOCOL_VERSION");
 
+namespace {
+constexpr bool sameString(const char *a, const char *b)
+{
+    return *a == *b && (*a == '\0' || sameString(a + 1, b + 1));
+}
+}
+static_assert(sameString(ActionId::Pin, OCFP_ACTION_PIN_IDENTIFIER), "ActionId::Pin != OCFP_ACTION_PIN_IDENTIFIER");
+static_assert(sameString(ActionId::Unpin, OCFP_ACTION_UNPIN_IDENTIFIER), "ActionId::Unpin != OCFP_ACTION_UNPIN_IDENTIFIER");
+
 #pragma clang diagnostic push
 // AllowsEvicting is deprecated, ModifyItemFailOnConflict and IsImmediateUpload... are newer than the deployment target: only their values are used
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

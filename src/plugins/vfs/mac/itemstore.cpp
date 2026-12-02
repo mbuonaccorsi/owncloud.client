@@ -1213,6 +1213,49 @@ QStringList ItemStore::materializedDescendants(const QString &id)
     return readStrings(query).value_or(QStringList());
 }
 
+QList<StoredItem> ItemStore::subtreeChangedAfter(const QString &id, qint64 seq)
+{
+    QList<StoredItem> out;
+    if (!_db.isOpen()) {
+        return out;
+    }
+    SqlQuery query(_db);
+    if (!prepare(query, QByteArrayLiteral(SUBTREE_CTE(" AND items.deleted = 0") "SELECT " ITEM_COLUMNS " FROM items WHERE id IN (SELECT id FROM subtree)"
+                                                                                " AND change_seq > ?2 ORDER BY change_seq"))) {
+        return out;
+    }
+    query.bindValue(1, id);
+    query.bindValue(2, seq);
+    readItems(query, &out);
+    return out;
+}
+
+int ItemStore::touch(const QStringList &ids)
+{
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
+        return -1;
+    }
+    int count = 0;
+    for (const auto &id : ids) {
+        const qint64 seq = takeSeq();
+        if (seq < 0) {
+            return -1;
+        }
+        SqlQuery query(_db);
+        if (!prepare(query, QByteArrayLiteral("UPDATE items SET meta_rev = meta_rev + 1, change_seq = ?1 WHERE id = ?2 AND deleted = 0"))) {
+            return -1;
+        }
+        query.bindValue(1, seq);
+        query.bindValue(2, id);
+        if (!run(query)) {
+            return -1;
+        }
+        count += query.numRowsAffected();
+    }
+    return transaction.commit() ? count : -1;
+}
+
 bool ItemStore::upsertSpace(const SpaceRow &row)
 {
     ImplicitTransaction transaction(*this);

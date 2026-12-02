@@ -259,6 +259,13 @@ public:
     Vfs::AvailabilityResult subtreeAvailability(const QString &id);
     /// Ids of the materialised, non-deleted items in id's subtree, id included.
     QStringList materializedDescendants(const QString &id);
+    /// The non-deleted items of id's subtree, id included (the walk stops at tombstones), whose change_seq is above seq, by change_seq.
+    QList<StoredItem> subtreeChangedAfter(const QString &id, qint64 seq);
+
+    /** Takes a new change_seq for each of these non-deleted items and bumps its meta_rev, so that the change feed sends it again
+     * (e.g. after the system dropped an item the store still has). Unknown and deleted ids are skipped. Returns the count, -1 on error.
+     */
+    int touch(const QStringList &ids);
 
     // Spaces
 

@@ -58,7 +58,8 @@ void propertyMapToRemoteItem(const QMap<QString, QString> &map, RemoteItem &resu
         result.id = it->value();
     }
     if (auto it = Utility::optionalFind(map, QStringLiteral("checksums"))) {
-        result.checksumHeader = findBestChecksum(it->value().toUtf8());
+        result.checksums = it->value().toUtf8();
+        result.checksumHeader = findBestChecksum(result.checksums);
     }
     if (auto it = Utility::optionalFind(map, QStringLiteral("permissions"))) {
         result.perms = RemotePermissions::fromServerString(it->value());

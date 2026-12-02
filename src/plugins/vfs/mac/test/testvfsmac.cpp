@@ -96,7 +96,7 @@ public:
     void removeDomain(RemovalMode, std::function<void(const QString &, const QString &)> completion) override
     {
         calls.append(QStringLiteral("removeDomain"));
-        run([completion] { completion({}, {}); });
+        run([this, completion] { completion({}, preservedPath); });
     }
     void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override
     {
@@ -134,6 +134,8 @@ public:
 
     bool deferred = false;
     QString addDomainError;
+    /// where removeDomain() says the unsynced data went
+    QString preservedPath;
     bool userEnabled = true;
     QStringList calls;
     QList<std::function<void()>> pending;
@@ -431,6 +433,107 @@ private Q_SLOTS:
         // a second unregister does nothing
         project.unregisterFolder();
         QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+    }
+
+    /// Pins need the Space: before start() nothing is known.
+    void testPinStateBeforeStart()
+    {
+        VfsMac vfs;
+        QVERIFY(!vfs.setPinState(QStringLiteral("docs"), PinState::AlwaysLocal));
+        QVERIFY(!vfs.pinState(QStringLiteral("docs")));
+        QCOMPARE(vfs.availability(QStringLiteral("docs")).error(), Vfs::AvailabilityError::NoSuchItem);
+    }
+
+    /// setPinState(), pinState() and availability() resolve the Space-relative path through the account's store (DomainController).
+    void testPinStateByPath()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            return new RecordingSpaceService(row, parent);
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        vfs.start(setupParams(account, QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 1);
+
+        auto *controller = qobject_cast<DomainController *>(vfs.domainController());
+        QVERIFY(controller);
+        ItemStore *store = controller->store();
+        SpaceRow space = *store->space(QStringLiteral("space-id"));
+        space.rootItemId = QStringLiteral("root");
+        QVERIFY(store->upsertSpace(space));
+        const auto row = [](const QString &id, const QString &parentId, const QString &name, bool isDir) {
+            StoredItem item;
+            item.id = id;
+            item.spaceId = QStringLiteral("space-id");
+            item.parentId = parentId;
+            item.name = name;
+            item.isDir = isDir;
+            item.etag = id + QStringLiteral("-etag");
+            return item;
+        };
+        QVERIFY(store->upsert(row(QStringLiteral("root"), rootContainerId(), QStringLiteral("Personal"), true)) > 0);
+        QVERIFY(store->upsert(row(QStringLiteral("docs"), QStringLiteral("root"), QStringLiteral("docs"), true)) > 0);
+        QVERIFY(store->upsert(row(QStringLiteral("a"), QStringLiteral("docs"), QStringLiteral("a.txt"), false)) > 0);
+        QVERIFY(store->setMaterialized({QStringLiteral("root"), QStringLiteral("docs"), QStringLiteral("a")}));
+
+        QVERIFY(vfs.setPinState(QStringLiteral("docs"), PinState::AlwaysLocal));
+        QCOMPARE(store->item(QStringLiteral("docs"))->pin, PinState::AlwaysLocal);
+        QCOMPARE(*vfs.pinState(QStringLiteral("docs/a.txt")), PinState::AlwaysLocal);
+        QCOMPARE(*vfs.pinState(QString()), PinState::Unspecified);
+        QCOMPARE(*vfs.availability(QStringLiteral("docs")), VfsItemAvailability::AlwaysLocal);
+        QCOMPARE(*vfs.availability(QString()), VfsItemAvailability::AllHydrated);
+        // unknown paths
+        QVERIFY(!vfs.setPinState(QStringLiteral("docs/nothing"), PinState::AlwaysLocal));
+        QVERIFY(!vfs.pinState(QStringLiteral("nothing")));
+        QCOMPARE(vfs.availability(QStringLiteral("nothing")).error(), Vfs::AvailabilityError::NoSuchItem);
+        // free up space: unpinned
+        QVERIFY(vfs.setPinState(QStringLiteral("docs"), PinState::OnlineOnly));
+        QCOMPARE(store->item(QStringLiteral("docs"))->pin, PinState::Inherited);
+    }
+
+    /// Removing the domain kept unsynced files: every VfsMac of the account still there says where, also the one whose removal it was.
+    void testPreservedDataLocationIsForwarded()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            host->preservedPath = QStringLiteral("/preserved/here");
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            return new RecordingSpaceService(row, parent);
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        VfsMac personal;
+        VfsMac project;
+        QSignalSpy personalPreserved(&personal, &Vfs::preservedUserDataLocation);
+        QSignalSpy projectPreserved(&project, &Vfs::preservedUserDataLocation);
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
+
+        // the first folder goes: the domain is removed (W5-A), and set up again for the other
+        personal.stop();
+        personal.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QCOMPARE(personalPreserved.count(), 1);
+        QCOMPARE(personalPreserved.first().first().toString(), QStringLiteral("/preserved/here"));
+        QCOMPARE(projectPreserved.count(), 1);
+        QCOMPARE(host->calls.count(QStringLiteral("addDomain")), 2);
+
+        // the last one
+        project.stop();
+        project.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 2);
+        QCOMPARE(projectPreserved.count(), 2);
+        QCOMPARE(personalPreserved.count(), 2);
     }
 
     void testStopOvertakesStart()

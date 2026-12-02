@@ -322,6 +322,12 @@ Q_SIGNALS:
     /// The backend of a plugin that doesn't use the sync engine changed its state (see usesSyncEngine())
     void backendStateChanged(OCC::Vfs::BackendState state);
 
+    /** Removing the plugin's provider data (a folder's or account's removal, leaving the plugin's mode) kept the user's
+     * unsynced files at path, for the user to look at. Only from plugins that don't use the sync engine; emitted by every
+     * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned.
+     */
+    void preservedUserDataLocation(const QString &path);
+
 protected:
     /** Update placeholder metadata during discovery.
      *

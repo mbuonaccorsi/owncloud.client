@@ -9,13 +9,13 @@ import os
 ///
 /// Each is offered by its activation rule on the selected items' userInfo (Item.pinnedUserInfoKey):
 /// pin when one of them is not pinned, unpin when one of them is. The identifiers cross to the app
-/// unchanged (performActionWithIdentifier:onItemsWithIdentifiers:), so they are fixed strings, the
-/// same in every branded build; the app's backend (the probe's pin and unpin commands too) knows them.
+/// unchanged (performActionWithIdentifier:onItemsWithIdentifiers:): they are OCFileProviderKeys.h's,
+/// which the app's backend mirrors (the probe's pin and unpin commands too).
 enum CustomAction {
     /// "Always Keep Downloaded".
-    static let pin = NSFileProviderExtensionActionIdentifier("com.owncloud.fileprovider.action.pin")
+    static let pin = NSFileProviderExtensionActionIdentifier(OCFPActionPinIdentifier)
     /// Its inverse: the items are downloaded on demand again.
-    static let unpin = NSFileProviderExtensionActionIdentifier("com.owncloud.fileprovider.action.unpin")
+    static let unpin = NSFileProviderExtensionActionIdentifier(OCFPActionUnpinIdentifier)
 
     static let all = [pin, unpin]
 

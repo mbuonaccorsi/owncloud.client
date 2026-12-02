@@ -61,7 +61,9 @@ namespace OCC::FileProvider {
  *   server call.
  * - shouldFetchContent is false except when a 412 conflict reply returns the
  *   server's item (plan §4.7 row 1), or when the post-upload depth-0 PROPFIND
- *   etag differs from the PUT's returned etag (ruling 13).
+ *   etag differs from the PUT's returned etag (ruling 13); an upload that returned
+ *   no etag (TUS on oCIS) compares the checksum it sent instead, and replies
+ *   shouldFetchContent when that can't be compared.
  */
 class BackendService
 {
