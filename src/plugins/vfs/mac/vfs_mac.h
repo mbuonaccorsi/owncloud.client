@@ -8,6 +8,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QUuid>
 
 namespace OCC {
 
@@ -24,9 +25,10 @@ namespace FileProvider {
  * and the user works in filesystemRoot(), not in the folder's local path.
  *
  * start() attaches the folder's Space to the account's DomainController,
- * stop() detaches it and unregisterFolder() removes it (DomainController::removeSpace(): the domain is
- * removed with PreserveDirtyUserData). preservedUserDataLocation() forwards where the system kept unsynced
- * files (DomainController::userDataPreserved()), from start() on, also after stop() and unregisterFolder().
+ * stop() detaches it and unregisterFolder() removes it (DomainController::removeSpace(): drained while
+ * other Spaces stay, else with the domain, PreserveDirtyUserData). preservedUserDataLocation() forwards where
+ * the system kept unsynced files (DomainController::userDataPreserved()), from start() on, also after stop()
+ * and unregisterFolder(); lastPreservedUserDataLocation() keeps it for the account.
  * Nothing is emitted for a start that stop() overtook.
  *
  * Pins: setPinState(), pinState() and availability() take a path relative to the Space's root and
@@ -57,6 +59,8 @@ public:
     void setHostState(HostState state) override;
     /// Forwards to the domain's host; does nothing before start().
     void openProviderSettings() override;
+    /// DomainController::lastPreservedUserDataLocation() of the account of the last start(); empty before the first.
+    QString lastPreservedUserDataLocation() const override;
 
     /// Explains the last backendStateChanged(): why the Space is Offline, in Error or DisabledByUser; empty otherwise.
     QString backendStateMessage() const;
@@ -98,6 +102,8 @@ private:
 
     QPointer<FileProvider::DomainController> _controller;
     QPointer<Account> _account;
+    /// the account of the last start(), also once it is gone
+    QUuid _accountUuid;
     QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;

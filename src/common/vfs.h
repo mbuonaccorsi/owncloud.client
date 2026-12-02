@@ -232,6 +232,12 @@ public:
      */
     virtual void openProviderSettings() {}
 
+    /** Where the last removal of the plugin's provider data for this folder's account kept the user's unsynced files; empty
+     * when none (see preservedUserDataLocation()). Kept by the plugin until the account's next such removal, also after the
+     * folder is gone and across restarts. The default implementation returns an empty string.
+     */
+    virtual QString lastPreservedUserDataLocation() const { return {}; }
+
 
     /** Whether the socket api should show pin state options
      *
@@ -324,7 +330,8 @@ Q_SIGNALS:
 
     /** Removing the plugin's provider data (a folder's or account's removal, leaving the plugin's mode) kept the user's
      * unsynced files at path, for the user to look at. Only from plugins that don't use the sync engine; emitted by every
-     * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned.
+     * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned, and
+     * may be none: lastPreservedUserDataLocation() keeps it.
      */
     void preservedUserDataLocation(const QString &path);
 

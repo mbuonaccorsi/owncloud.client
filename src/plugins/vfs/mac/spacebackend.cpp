@@ -398,9 +398,11 @@ struct SpaceBackend::Write
     int fd = -1;
     /// the contents' modification time (X-OC-Mtime, the conflict copy's name), seconds since the epoch
     qint64 mtime = 0;
-    /// modifyItem: the content version the local edit started from (empty: unknown), and its options
+    /// modifyItem: the content version the local edit started from (empty: unknown); the request's options
     QByteArray baseContentVersion;
     quint64 options = 0;
+    /// createItem
+    bool isCreate = false;
     /// modifyItem: the edit was sent again once after the item seemed gone (see onEditOfDeleted())
     bool editRetried = false;
     /// modifyItem: the parent and name the system has the item at (with the request's changes)
@@ -753,7 +755,8 @@ void SpaceBackend::onScanFinished(const Error &error, bool changed)
         // the pass skipped what changed while it walked
         _scanQueued = true;
     }
-    if (std::exchange(_runningFullPass, false) && !error && !_scanner->followUpNeeded()) {
+    // what a guard skipped is the normal follow-up's: the etags were not trusted once, that is what was due
+    if (std::exchange(_runningFullPass, false) && !error) {
         qCInfo(lcFpSpace) << "Full scan of Space" << _space.spaceId << "done";
         _fullPassDue = false;
     }
@@ -1449,24 +1452,29 @@ void SpaceBackend::upload(
         });
 }
 
-bool SpaceBackend::changedSinceUpload(const Uploaded &uploaded, const RemoteItem &server)
+std::optional<bool> SpaceBackend::sameAsUploaded(const Uploaded &uploaded, const RemoteItem &server)
 {
     if (!uploaded.etag.isEmpty()) {
-        return server.etag != uploaded.etag;
+        return server.etag == uploaded.etag;
     }
     // no etag (a TUS upload on oCIS): the checksum sent against the server's of the same type
     const auto sent = ChecksumHeader::parseChecksumHeader(uploaded.checksum);
     if (!sent.isValid()) {
-        return true;
+        return std::nullopt;
     }
     for (const auto &entry : server.checksums.split(' ')) {
         const auto has = ChecksumHeader::parseChecksumHeader(entry.trimmed());
         if (has.isValid() && has.type() == sent.type()) {
-            return has.checksum().compare(sent.checksum(), Qt::CaseInsensitive) != 0;
+            return has.checksum().compare(sent.checksum(), Qt::CaseInsensitive) == 0;
         }
     }
+    return std::nullopt;
+}
+
+bool SpaceBackend::changedSinceUpload(const Uploaded &uploaded, const RemoteItem &server)
+{
     // nothing to compare with: the system fetches what the server has, the bytes sent are on the server or in its history
-    return true;
+    return !sameAsUploaded(uploaded, server).value_or(false);
 }
 
 void SpaceBackend::replyWithServerRow(const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId,
@@ -1487,6 +1495,21 @@ void SpaceBackend::replyWithServerRow(const WriteRef &write, const QString &pare
                     _store->setChildrenEtag(stored.id, etag);
                 }
             };
+            bool createConfirmed = false;
+            if (!error && uploaded && write->isCreate && expectedId.isEmpty() && !self.isDir) {
+                // a create the server didn't name (TUS on oCIS, a resumed upload that was complete): what has the name may be
+                // another user's, put there since. Without a usable checksum, as classic discovery: equal size and mtime
+                const bool ours = sameAsUploaded(*uploaded, self)
+                                      .value_or(write->fd >= 0 && self.size == sizeOf(write->fd) && write->mtime > 0 && self.mtime == write->mtime);
+                if (!ours) {
+                    // ruling 6a: the local bytes go up under a conflict name, the other item is revealed once the system has that
+                    qCInfo(lcFpSpace) << relPath << "has another item than was uploaded:" << self.id << ": the local file takes a conflict name";
+                    write->taken = rowFrom(self, parentId, fallback.name);
+                    createUnderConflictName(write, parentId, fallback.name, /*isDir=*/false, write->options);
+                    return;
+                }
+                createConfirmed = true;
+            }
             if (!error && (expectedId.isEmpty() || self.id == expectedId)) {
                 bool othersChanged = false;
                 const auto stored = storeRow(rowFrom(self, parentId, fallback.name), &othersChanged);
@@ -1499,7 +1522,7 @@ void SpaceBackend::replyWithServerRow(const WriteRef &write, const QString &pare
                     signalWorkingSet();
                 }
                 // changed again between the upload and the listing: the system fetches what the server has (ruling 13)
-                const bool changedSince = uploaded && changedSinceUpload(*uploaded, self);
+                const bool changedSince = uploaded && !createConfirmed && changedSinceUpload(*uploaded, self);
                 if (changedSince) {
                     qCInfo(lcFpSpace) << relPath << "is not what was uploaded, or that can't be told: the system fetches the server's";
                 }
@@ -1580,6 +1603,8 @@ void SpaceBackend::createItem(const Item &itemTemplate, quint64 fields, int fd, 
     write->transferId = transferId;
     write->fd = fd;
     write->impliedMissingId = itemTemplate.parentId;
+    write->isCreate = true;
+    write->options = options;
     write->completion = std::move(completion);
     addWrite(write);
     if (!(fields & ItemField::Contents) || itemTemplate.isDir) {

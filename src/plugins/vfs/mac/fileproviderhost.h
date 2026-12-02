@@ -94,6 +94,19 @@ public:
     virtual void evictItem(const QString &id, std::function<void(const Error &error)> completion) = 0;
     virtual void requestDownload(const QString &id) = 0;
 
+    /** A barrier: completes when the extension has acknowledged every local change below the directory id (created, edited,
+     * moved in or deleted on disk), i.e. when nothing below it waits to be uploaded
+     * (-[NSFileProviderManager waitForChangesOnItemsBelowItemWithIdentifier:]). An error when a change could not be applied
+     * or the barrier could not be set; it has no timeout of its own (the caller's).
+     *
+     * Not pure, so that test hosts need no change: the default fails at once, which callers treat as "not known to be safe".
+     */
+    virtual void waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion)
+    {
+        Q_UNUSED(id);
+        completion(QStringLiteral("waiting for changes is not supported by this host"));
+    }
+
     /// Finder shows reason instead of errors; temporary: the domain comes back with reconnectDomain().
     virtual void disconnectDomain(const QString &reason, bool temporary) = 0;
     virtual void reconnectDomain() = 0;

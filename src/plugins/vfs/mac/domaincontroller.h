@@ -99,15 +99,29 @@ class FileProviderHost;
  * extension sends it in full after every accepted hello, so an accepted hello starts the accumulation afresh, and so
  * does a lost connection; backendConnected() doesn't (it follows the ping's reply, maybe after the first batches).
  *
- * Removing a Space (removeSpace()). The Space's items are never removed from the domain by announcing their deletion:
- * the system could drop a local edit it has not uploaded yet with them. A Space whose rows are stored is removed by
- * removing the domain with PreserveDirtyUserData (the system keeps every unsynced item at a location it reports,
- * userDataPreserved()); its rows are dropped from the store while the domain is gone, and when other Spaces stay
- * attached or wait to attach, the domain is set up again for them (their items are enumerated afresh; what of them was
- * downloaded is downloaded again when used, pinned items at once; their unsynced edits are preserved too). Removals
- * arriving while the domain goes are covered by that removal: leaving File Provider mode or removing the account, which
- * remove every folder in a row, remove the domain once. A removal waits for an attach in flight, and a failed one keeps
- * the rows (the system keeps showing the Space) and is tried again every startRetryInterval().
+ * Removing a Space (removeSpace()). A Space's items are never announced deleted while the system may hold a local change
+ * below them that it has not handed over: it could drop the change with them.
+ * (a) When every Space of the domain goes (the last one; removing the account or leaving File Provider mode remove every
+ *     folder in a row): the domain is removed with PreserveDirtyUserData (the system keeps every unsynced item at a
+ *     location it reports: userDataPreserved(), lastPreservedUserDataLocation()); the rows go meanwhile.
+ * (b) When one Space goes and others stay: the domain stays. The Space drains: its service is started again from its
+ *     SpaceRow (the folder's was stopped), so that what waits for it is uploaded, and the host's barrier
+ *     (FileProviderHost::waitForChangesBelow()) is set on its root. When every local change below the root has been
+ *     acknowledged, its rows are tombstoned and the working set signalled. When the barrier fails, takes longer than
+ *     drainTimeout(), the service can't start, or the server isn't reachable (a Space is Offline or SignedOut), it falls
+ *     back to (a) for that Space: the domain is removed and set up again for the Spaces that stay (their items are
+ *     enumerated afresh, their unsynced changes are preserved). A local change made after the barrier passed is offered
+ *     again by the system as a create with DeletionConflicted (see createItem()).
+ * A Space without a root row has nothing in the domain: its rows simply go. A draining Space is still served, attaching it
+ * again ends the drain, and when the last staying Space goes the drains in flight are covered by (a). Removals arriving
+ * while the domain goes are covered by that removal; a removal waits for an attach in flight, and a failed one keeps the
+ * rows (the system keeps showing the Space) and is tried again every startRetryInterval(). If the domain can't be set up
+ * again for the Spaces that stay, each of them reports Error and the setup is tried again every startRetryInterval().
+ *
+ * createItem() with DeletionConflicted (the system re-creates an item it could not delete because of a local change):
+ * under a Space that is gone (the parent unknown or tombstoned, or the domain root) → CannotSynchronize, so the item
+ * stays local with an error badge; under a live Space a normal create (collision rules apply), except that a NoSuchItem
+ * reply becomes CannotSynchronize too: such an item is never deleted.
  *
  * Deletes and the anchor (deliver before delete). The controller tracks what the system has been given: the highest
  * change_seq it acknowledged (the anchor of each enumerateChanges(), and the newAnchor delivered), the first page's seq
@@ -161,12 +175,13 @@ public:
 
     /** Vfs::unregisterFolder(): detaches the Space and removes it from the domain (see "Removing a Space" above).
      *
-     * Opens the store first if needed (an open error deletes nothing and keeps the domain). A Space with stored rows: the
-     * domain is removed (PreserveDirtyUserData) and the rows dropped meanwhile. When no Space is left stored, attached or
-     * waiting to attach, items.db and its -wal and -shm are deleted and this controller retires; else the domain is set
-     * up again for the attached and waiting Spaces. A Space without rows: the domain is only removed when no other Space
-     * is stored, attached or waiting to attach (as above). completion runs when the removal this call started is done, at
-     * once when a removal in flight covers it or it waits for an attach.
+     * Opens the store first if needed (an open error deletes nothing and keeps the domain). A Space with stored rows: drained
+     * while other Spaces stay (b), else the domain is removed (PreserveDirtyUserData) and the rows dropped meanwhile (a). When
+     * no Space is left stored, attached or waiting to attach, items.db and its -wal and -shm are deleted and this controller
+     * retires; else the domain is set up again for the attached and waiting Spaces. A Space without rows: the domain is only
+     * removed when no other Space is stored, attached or waiting to attach (as above). completion runs when the removal this
+     * call started is done (the drain ended, or the domain removal it handed over to), at once when a removal in flight covers
+     * it or it waits for an attach.
      */
     void removeSpace(const QString &spaceId, std::function<void()> completion);
 
@@ -180,9 +195,11 @@ public:
      * The item takes the state and every item below it inherits it (their own pins become Inherited); every pin that
      * changed takes a change_seq (the working set is signalled):
      * - AlwaysLocal: the item is pinned (as the "Always Keep Downloaded" action) and the host asked to download it;
-     * - OnlineOnly ("Free up space"): the item is evicted, a folder each materialised item below it; then its pin is
-     *   Inherited. false when an eviction failed (the count is logged). An eviction that completes later than this call
-     *   (the system's host) is only logged when it fails;
+     * - OnlineOnly ("Free up space"): refused (false) when a folder above is AlwaysLocal. Else the pins become Inherited and
+     *   the item is evicted, a folder each materialised file below it; when a pin changed, the evictions wait until the system
+     *   has been given that change (the change feed, or the working set, past its change_seq), so that it doesn't download the
+     *   item again. The return value reports only what is known when it returns (a refusal, an eviction failing at once);
+     *   every failed eviction, also later, is counted in evictionsFailed();
      * - Inherited, Unspecified: the pin becomes Inherited;
      * - anything else: false, nothing changes.
      */
@@ -197,6 +214,21 @@ public:
      * Tells the host what changed for the domain (see above). Back to Online also starts the Space if it isn't started.
      */
     void setHostState(const QString &spaceId, Vfs::HostState state);
+
+    /// How long a removed Space may drain before the domain is removed for it (see "Removing a Space" (b)); at least 1 ms.
+    std::chrono::milliseconds drainTimeout() const;
+    void setDrainTimeout(std::chrono::milliseconds timeout);
+    static constexpr std::chrono::milliseconds defaultDrainTimeout = std::chrono::minutes(2);
+
+    /** The location where the last removal of this account's domain kept unsynced files; empty when none.
+     *
+     * Persisted (ConfigFile::makeQSettings(), key preservedUserDataKey()), so it outlives the controller, the folders and the
+     * app; cleared by clearLastPreservedUserDataLocation().
+     */
+    static QString lastPreservedUserDataLocation(const QUuid &accountUuid);
+    static void clearLastPreservedUserDataLocation(const QUuid &accountUuid);
+    /// "FileProvider/<account uuid without braces>/preservedUserDataLocation"
+    static QString preservedUserDataKey(const QUuid &accountUuid);
 
     /// How long after a failed start() the Spaces that are not started try again; at least 1 ms.
     std::chrono::milliseconds startRetryInterval() const;
@@ -233,8 +265,11 @@ Q_SIGNALS:
     /// A Space's backend state changed (SpaceService::stateChanged).
     void spaceStateChanged(const QString &spaceId, OCC::Vfs::BackendState state, const QString &message);
 
-    /// Removing the domain kept unsynced items at path (FileProviderHost::removeDomain()); VfsMac forwards it.
+    /// Removing the domain kept unsynced items at path (FileProviderHost::removeDomain()); VfsMac forwards it. Also persisted: lastPreservedUserDataLocation().
     void userDataPreserved(const QString &path);
+
+    /// count evictions of setPinState(OnlineOnly) of relPath failed (once all of that call ended).
+    void evictionsFailed(const QString &spaceId, const QString &relPath, int count);
 
 private:
     struct PendingAttach
@@ -257,6 +292,16 @@ private:
         bool starting = false;
         /// its last start() failed (spaceStateChanged() reported it)
         bool startFailed = false;
+        /// removed, served until the barrier on its root passes (see "Removing a Space"); no folder hears of it
+        bool draining = false;
+    };
+
+    /// A Space being removed while others stay (see "Removing a Space" (b)).
+    struct Drain
+    {
+        /// identifies this drain: completions of an earlier one are dropped
+        quint64 serial = 0;
+        std::function<void()> done;
     };
 
     /// The owning Space of an id, or the error to reply with.
@@ -340,6 +385,20 @@ private:
     void removeDomainIfUnused(const QString &removedSpaceId, std::function<void()> done);
     /// Removes the domain for the Spaces in _spacesToRemove, unless a removal is in flight (it covers them) or an attach is (then later).
     void removeDomainForSpaces(std::function<void()> done);
+    /// Another Space stays: attached and not draining, waiting to attach, or stored and not being removed.
+    bool othersStay(const QString &spaceId);
+    /// Starts draining the stored Space (see "Removing a Space" (b)); done runs when it is removed, or handed to (a).
+    void drainSpace(const QString &spaceId, std::function<void()> done);
+    /// The drain of spaceId with this serial ended: error empty → its rows go; else (a).
+    void finishDrain(const QString &spaceId, quint64 serial, const QString &error);
+    /// Ends the drain of spaceId without a word: its service is stopped unless keepService (attached again); returns its done.
+    std::function<void()> endDrain(const QString &spaceId, bool keepService);
+    /// Every attached Space reports Error: the domain could not be set up again for them; the setup is tried again later.
+    void setupFailedForAttached(const QString &error);
+    /// Runs the evictions of setPinState(OnlineOnly) (see there); returns the failures known when it returns.
+    int evict(const QString &spaceId, const QString &relPath, const QStringList &ids);
+    /// Runs the evictions that waited for the system to have their pin changes.
+    void runDeliveredEvictions();
     void removeDomain(std::function<void()> done);
     /** After the domain was removed (error empty) or its removal failed: drops the rows of _spacesToRemove, then retires,
      * sets the domain up again for the attached and waiting Spaces, or leaves it removed for the stored ones; a failure
@@ -435,8 +494,21 @@ private:
     QHash<QString, qint64> _repliedSeqs;
     /// Folders enumerated to the end: id -> the store's seq when the first page was served (above _deliveredSeq)
     QHash<QString, qint64> _enumeratedSeqs;
-    /// Folders whose enumeration is under way: id -> the store's seq when its first page was served
-    QHash<QString, qint64> _enumerationStarts;
+    /// The removed Spaces draining (see "Removing a Space" (b))
+    QHash<QString, Drain> _drains;
+    quint64 _nextDrainSerial = 0;
+    std::chrono::milliseconds _drainTimeout = defaultDrainTimeout;
+    /// The domain could not be set up again for the attached Spaces: retryStarts() tries again
+    bool _setupRetryPending = false;
+    /// Evictions of setPinState(OnlineOnly) waiting until the system has their pin changes
+    struct PendingEviction
+    {
+        qint64 seq = 0;
+        QString spaceId;
+        QString relPath;
+        QStringList ids;
+    };
+    QList<PendingEviction> _pendingEvictions;
 };
 
 } // namespace OCC::FileProvider

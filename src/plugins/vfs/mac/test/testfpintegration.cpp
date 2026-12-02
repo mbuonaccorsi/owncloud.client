@@ -755,27 +755,25 @@ private Q_SLOTS:
         QPointer<QObject> host = domain.host();
         QTRY_COMPARE(rootListing(backend).size(), 2);
 
-        // the first: its Space leaves with the domain, which keeps unsynced data (W5-A: no deletion is announced), and the domain
-        // comes back for the other
+        // the first, while the other stays: its Space drains (the barrier on its root passes at once here), then its items go as
+        // deletions; the domain stays
         domain.host()->clearCalls();
         folderMan->removeFolderFromGui(personal);
         QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-a")));
-        QCOMPARE(names(rootListing(backend)), QStringList({QStringLiteral("Project")}));
+        QTRY_COMPARE(names(rootListing(backend)), QStringList({QStringLiteral("Project")}));
         QVERIFY(QFileInfo::exists(itemsDbPath(account)));
         QVERIFY(QFileInfo(domainRoot(account)).isDir());
         const QStringList first = domain.host()->calls();
-        QCOMPARE(first.filter(QStringLiteral("removeDomain(")), QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)")}));
-        QCOMPARE(first.filter(QStringLiteral("signalEnumerator(")).size(), 0);
-        QCOMPARE(first.filter(QStringLiteral("addDomain(")).size(), 1);
-        QCOMPARE(first.last(), QStringLiteral("connectBackend()"));
+        QCOMPARE(first.filter(QStringLiteral("waitForChangesBelow(")).size(), 1);
+        QCOMPARE(first.filter(QStringLiteral("removeDomain(")).size(), 0);
+        QVERIFY(first.contains(QStringLiteral("signalEnumerator(%1)").arg(workingSetId())));
         QVERIFY(project->isReady());
 
         // the last: the domain is removed, keeping unsynced data, and the store deleted
         folderMan->removeFolderFromGui(project);
         QVERIFY(host);
         const QStringList calls = domain.host()->calls();
-        QCOMPARE(calls.filter(QStringLiteral("removeDomain(")),
-            QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)"), QStringLiteral("removeDomain(PreserveDirtyUserData)")}));
+        QCOMPARE(calls.filter(QStringLiteral("removeDomain(")), QStringList({QStringLiteral("removeDomain(PreserveDirtyUserData)")}));
         QCOMPARE(calls.last(), QStringLiteral("connectBackend(nullptr)"));
         for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
             QVERIFY2(!QFileInfo::exists(itemsDbPath(account) + suffix), qPrintable(suffix));

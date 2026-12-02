@@ -498,7 +498,8 @@ private Q_SLOTS:
         QCOMPARE(store->item(QStringLiteral("docs"))->pin, PinState::Inherited);
     }
 
-    /// Removing the domain kept unsynced files: every VfsMac of the account still there says where, also the one whose removal it was.
+    /// Removing the domain kept unsynced files: every VfsMac of the account still there says where, also the one whose removal it was,
+    /// and the location is kept for the account (Vfs::lastPreservedUserDataLocation()).
     void testPreservedDataLocationIsForwarded()
     {
         QPointer<RecordingHost> host;
@@ -519,21 +520,25 @@ private Q_SLOTS:
         personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
         project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
 
-        // the first folder goes: the domain is removed (W5-A), and set up again for the other
+        // the first folder goes while the other stays: the domain stays (its Space never had a root row here: nothing to drain)
         personal.stop();
         personal.unregisterFolder();
-        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
-        QCOMPARE(personalPreserved.count(), 1);
-        QCOMPARE(personalPreserved.first().first().toString(), QStringLiteral("/preserved/here"));
-        QCOMPARE(projectPreserved.count(), 1);
-        QCOMPARE(host->calls.count(QStringLiteral("addDomain")), 2);
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 0);
+        QCOMPARE(personalPreserved.count(), 0);
 
-        // the last one
+        // the last one: the domain goes, keeping unsynced files; both still here hear where, and it is kept after they are gone
         project.stop();
         project.unregisterFolder();
-        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 2);
-        QCOMPARE(projectPreserved.count(), 2);
-        QCOMPARE(personalPreserved.count(), 2);
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QCOMPARE(projectPreserved.count(), 1);
+        QCOMPARE(projectPreserved.first().first().toString(), QStringLiteral("/preserved/here"));
+        QCOMPARE(personalPreserved.count(), 1);
+        QCOMPARE(project.lastPreservedUserDataLocation(), QStringLiteral("/preserved/here"));
+        QCOMPARE(DomainController::lastPreservedUserDataLocation(account->uuid()), QStringLiteral("/preserved/here"));
+        VfsMac other;
+        QVERIFY(other.lastPreservedUserDataLocation().isEmpty());
+        DomainController::clearLastPreservedUserDataLocation(account->uuid());
+        QVERIFY(project.lastPreservedUserDataLocation().isEmpty());
     }
 
     void testStopOvertakesStart()

@@ -56,6 +56,11 @@ void VfsMac::openProviderSettings()
     _controller->host()->openProviderSettings();
 }
 
+QString VfsMac::lastPreservedUserDataLocation() const
+{
+    return _accountUuid.isNull() ? QString() : DomainController::lastPreservedUserDataLocation(_accountUuid);
+}
+
 QString VfsMac::backendStateMessage() const
 {
     return _backendStateMessage;
@@ -170,6 +175,7 @@ void VfsMac::startImpl(const VfsSetupParams &params)
     }
     _controller = controller;
     _account = params.account;
+    _accountUuid = params.account->uuid();
     _spaceId = params.spaceId;
     _stopped = false;
 

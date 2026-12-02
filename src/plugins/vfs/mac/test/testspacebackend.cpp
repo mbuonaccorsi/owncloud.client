@@ -560,6 +560,8 @@ public:
     QMap<QString, Upload> uploads;
     /// the type of the oc:checksums a finished upload gets: "SHA1", or e.g. "MD5" for a server without the type sent
     QByteArray checksumType = "SHA1";
+    /// a finished upload's reply names the file (OC-FileID)
+    bool sendFileId = true;
     /// the answer to this request (verb, its number among those of the verb) is lost after it took effect
     std::function<bool(const QByteArray &verb, int count)> loseReply;
     /// runs before a HEAD is answered
@@ -647,8 +649,10 @@ private:
             const auto algorithm = checksumType == "SHA1" ? CheckSums::Algorithm::SHA1 : CheckSums::Algorithm::MD5;
             info->checksums = checksumType + ':' + checksumOf(QByteArray(upload.length, upload.data.at(0)), algorithm);
             root.find(upload.path, /*invalidate_etags=*/true);
-            // as oCIS: an OC-FileID, no etag
-            headers.append({"OC-FileID", info->fileId});
+            // as oCIS: an OC-FileID (when it sends one), no etag
+            if (sendFileId) {
+                headers.append({"OC-FileID", info->fileId});
+            }
         }
         return new ScriptedReply(op, request, am, status, {}, headers);
     }
@@ -8045,6 +8049,35 @@ private Q_SLOTS:
         QCOMPARE(space.propfinds(), QStringList({QStringLiteral("@1")}));
     }
 
+    /// A full pass whose commit skipped a row written while it walked is done all the same: the follow-up is an ordinary pass.
+    void testFullPassWithAFollowUpIsDone()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        QVERIFY(space.scan());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        bool touched = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!touched && request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "PROPFIND"
+                && getFilePathFromUrl(request.url()) == QLatin1String("A") && request.rawHeader("Depth") == "1") {
+                // a write while the full pass walks A: its commit skips the row
+                touched = true;
+                space.backend->setFullPassInterval(std::chrono::hours(1));
+                [&] { QCOMPARE(space.store.touch({a1}), 1); }();
+            }
+            return nullptr;
+        });
+        const auto scans = space.scans.size();
+        space.backend->setFullPassInterval(5ms);
+        QTRY_VERIFY(touched);
+        // the full pass, then its follow-up
+        QTRY_VERIFY(space.scans.size() >= scans + 2);
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.backend->isFullPassDue());
+        QCOMPARE(space.propfinds().count(QStringLiteral("A@1")), 1);
+    }
+
     /** A DeletionRejected reply: the system takes the reply's item, which a change it was given before may have overtaken: the item
      * is announced again (a new change_seq, the working set signalled).
      */
@@ -8120,12 +8153,31 @@ private Q_SLOTS:
         tus.verbs.clear();
         const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w4"));
         QVERIFY2(!retried->error, qPrintable(retried->error.message));
-        QCOMPARE(tus.verbs, QStringList({QStringLiteral("HEAD")}));
-        // the listing shows another content: the system fetches what the server has, and is not told that its bytes are there
-        QVERIFY(retried->shouldFetchContent);
-        QCOMPARE(retried->item.id, space.idOf(QStringLiteral("A/mine.bin")));
+        // the listing shows another content at the name: ruling 6a, the local bytes go up under a conflict name, that is the reply, and
+        // the other user's file keeps its name and bytes (W5-A review: a create never fetches over local bytes)
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("HEAD"), QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        QVERIFY(!retried->shouldFetchContent);
+        QVERIFY2(retried->item.name.startsWith(QStringLiteral("mine (conflicted copy ")), qPrintable(retried->item.name));
+        QCOMPARE(retried->item.size, 25);
+        const FileInfo *copy = space.remote().find(QStringLiteral("A/") + retried->item.name);
+        QVERIFY(copy);
+        QCOMPARE(copy->contentChar, 'M');
         QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'Z');
         QVERIFY(!space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+        // the other user's file is revealed once the system has the local one under its new name
+        QTRY_VERIFY(space.child(a, QStringLiteral("mine.bin")) && space.child(a, QStringLiteral("mine.bin"))->id == space.idOf(QStringLiteral("A/mine.bin")));
+
+        // a create the server names no item for, with no checksum of the type sent: equal size and mtime are what was uploaded
+        tus.beforeHead = {};
+        tus.sendFileId = false;
+        tus.checksumType = "MD5";
+        tus.verbs.clear();
+        created = space.create(Space::newItem(a, QStringLiteral("unnamed.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w5"));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        QVERIFY(!created->shouldFetchContent);
+        QCOMPARE(created->item.name, QStringLiteral("unnamed.bin"));
+        QCOMPARE(created->item.id, space.idOf(QStringLiteral("A/unnamed.bin")));
     }
 
     /** Writes against a server that other people change, with failures: a simulated fileproviderd, and the checks of WriteModel.

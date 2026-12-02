@@ -69,7 +69,8 @@ class TransferManager;
  *   stop() cancels it. stateChanged(): Busy when a pass walks, then Idle,
  *   Offline (ServerUnreachable, NotAuthenticated) or Error, emitted on transitions only.
  *   Every fullPassInterval() (6 h) one pass is a full one (RemoteChangeScanner::start(): etags ignored, every listed
- *   directory listed), against a server whose etags didn't propagate (plan risk 6); it stays due until one completes.
+ *   directory listed), against a server whose etags didn't propagate (plan risk 6); it stays due until one ends without
+ *   error (what its guards skipped is left to the normal follow-up).
  * - setHostState(): while not Online every new request fails with ServerUnreachable
  *   (NotAuthenticated when SignedOut) and scans wait. Leaving Online ends every request in flight
  *   (listings, transfers, writes) with that error, and a running scan pass, which runs again once Online.
@@ -83,7 +84,9 @@ class TransferManager;
  * the reply headers (empty checksum), which is stored too. Uploads are resumable (TransferManager::setResumeStore() at
  * start(), the target's parent id with every upload): a TUS upload may complete without an etag (oCIS), then the
  * checksum it sent is compared with the listing's oc:checksums of the same type: equal → the server has what was sent;
- * different, or no checksum of that type to compare → replied with shouldFetchContent, as for another etag. A folder
+ * different, or no checksum of that type to compare → an edit is replied with shouldFetchContent, as for another etag; a
+ * create the upload named no item for takes the collision path (ruling 6a: the local bytes under a conflict name; without
+ * a checksum to compare, equal size and mtime count as the same). A folder
  * that MKCOL created gets the MKCOL's etag as its children_etag (it is listed: empty; without one, a mark that no etag
  * equals), so that scans walk it and a recursive delete of it checks what others put in it. Storing a row tombstones any other live
  * row of its directory with the same name (the server has this one there now), so no two live rows
@@ -362,14 +365,18 @@ private:
     /** Lists relPath (depth 0) after a successful write, stores the server's row under parentId and
      * completes the write with it (ruling 13). The listing failing, or finding another id than
      * expectedId (when set): fallback is stored and replied instead. uploaded: what the upload reported (none for a
-     * MKCOL); the reply has shouldFetchContent when changedSinceUpload(). A MKCOL's folder (fallback.isDir) gets
+     * MKCOL); the reply has shouldFetchContent when changedSinceUpload(). A create whose upload named no item (expectedId
+     * empty) and whose listing isn't what was uploaded (sameAsUploaded(), without a usable value: size and mtime) takes the
+     * collision path (ruling 6a): the local bytes under a conflict name, the other item revealed. A MKCOL's folder (fallback.isDir) gets
      * fallback.etag, the MKCOL's, as children_etag (none: a mark no etag equals).
      */
     void replyWithServerRow(const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId,
         const std::optional<Uploaded> &uploaded, const StoredItem &fallback);
-    /** Whether the server's item is not what the upload sent: its etag differs from the upload's; without an etag, its
-     * oc:checksums has another value of the type sent; true when neither can tell (safe: the system fetches).
+    /** Whether the server's item is what the upload sent: its etag is the upload's; without an etag, its oc:checksums has the
+     * value of the type sent; nullopt when neither can tell.
      */
+    static std::optional<bool> sameAsUploaded(const Uploaded &uploaded, const RemoteItem &server);
+    /// Not sameAsUploaded(), or that can't be told (safe for an edit: the system fetches).
     static bool changedSinceUpload(const Uploaded &uploaded, const RemoteItem &server);
     /// The checksum header of the write's contents, of the type serverChecksumHeader has (computed on a pool thread); empty when not comparable.
     void checksumOfContents(const WriteRef &write, const QByteArray &serverChecksumHeader, std::function<void(const QByteArray &checksumHeader)> done);
