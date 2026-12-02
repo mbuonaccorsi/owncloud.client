@@ -11,7 +11,9 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
+#include <chrono>
 #include <functional>
 #include <map>
 
@@ -51,7 +53,11 @@ class TransferManager;
  * - requestScan(): one RemoteChangeScanner pass at a time; a trigger during a pass, before
  *   start() succeeded or while not Online queues exactly one follow-up, as does a pass whose
  *   commit skipped what changed while it walked (RemoteChangeScanner::followUpNeeded()). A pass
- *   that took a change_seq signals the working set. stateChanged(): Busy when a pass walks, then Idle,
+ *   that took a change_seq signals the working set. A pass that failed (any error but
+ *   NotAuthenticated, which waits for the host state) schedules a retry scan with backoff
+ *   (retryBackoff(): 30 s, doubling, capped at 300 s), since nothing else would trigger one on a
+ *   quiet Space; any pass starting cancels the pending retry, a complete pass resets the backoff,
+ *   stop() cancels it. stateChanged(): Busy when a pass walks, then Idle,
  *   Offline (ServerUnreachable) or Error, emitted on transitions only.
  * - setHostState(): while not Online every new request fails with ServerUnreachable
  *   (NotAuthenticated when SignedOut) and scans wait; SignedOut also ends running transfers.
@@ -90,6 +96,13 @@ public:
      * For the client's "not synced" list. A directory's entries are replaced each time it is listed.
      */
     QStringList withheldNames() const;
+
+    /// The delay of the first retry scan after a failed pass, doubling up to max (for tests).
+    void setRetryBackoff(std::chrono::milliseconds first, std::chrono::milliseconds max);
+    static constexpr std::chrono::milliseconds DefaultFirstRetry = std::chrono::seconds(30);
+    static constexpr std::chrono::milliseconds DefaultMaxRetry = std::chrono::seconds(300);
+    /// Whether a retry scan is scheduled.
+    bool isRetryScheduled() const;
 
     /// Items per enumerateItems page; at least 1.
     void setPageSize(int pageSize);
@@ -135,6 +148,11 @@ private:
     QPointer<FileProviderHost> _host;
     TransferManager *_transfers;
     RemoteChangeScanner *_scanner;
+    /// the retry scan after a failed pass
+    QTimer *_retryTimer;
+    std::chrono::milliseconds _firstRetry = DefaultFirstRetry;
+    std::chrono::milliseconds _maxRetry = DefaultMaxRetry;
+    std::chrono::milliseconds _nextRetry = DefaultFirstRetry;
 
     Vfs::HostState _hostState = Vfs::HostState::Online;
     Vfs::BackendState _state = Vfs::BackendState::Idle;

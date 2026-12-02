@@ -508,6 +508,14 @@ void RemoteChangeScanner::listNext()
 
 void RemoteChangeScanner::commit()
 {
+    // the walk ended early (NotAuthenticated): what is still queued wasn't listed, which is a
+    // failure too, so that it and the path to it stay unlisted-looking and a later pass reaches it
+    for (const auto &queued : std::as_const(_queue)) {
+        _parentOf.insert(queued.dirId, queued.parentDirId);
+        _failures.append({queued.dirId, _failures.isEmpty() ? Error{ErrorCode::Cancelled, tr("The scan ended early"), {}} : _failures.constLast().second});
+    }
+    _queue.clear();
+
     const bool failed = !_failures.isEmpty();
     if (failed) {
         ++_failedPasses;

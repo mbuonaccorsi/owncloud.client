@@ -579,6 +579,48 @@ private Q_SLOTS:
         QVERIFY(space.store().item(a1Id));
     }
 
+    void testNotAuthenticatedKeepsQueuedDirectoriesReachable()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/Q"));
+        remote.insert(QStringLiteral("A/Q/q1"), 4_B);
+        remote.insert(QStringLiteral("A/a1"), 4_B);
+        remote.mkdir(QStringLiteral("C"));
+        remote.insert(QStringLiteral("C/c1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/Q"), QStringLiteral("C")}));
+        QVERIFY(space.row(QStringLiteral("A/Q/q1")));
+        // three failing passes: deletions and children_etag are applied from now on
+        space.remote().setContents(QStringLiteral("C/c1"), 5_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 500);
+        for (int i = 0; i < RemoteChangeScanner::FailedPassesBeforeTombstones; ++i) {
+            QVERIFY(space.scan());
+        }
+
+        // a change below A/Q; the token expires as the walk reaches C, before A/Q is listed
+        space.remote().setContents(QStringLiteral("A/Q/q1"), 99_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 401);
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QCOMPARE(space.lastError.code, ErrorCode::NotAuthenticated);
+        // distinct paths: the network layer re-sends a 401 request while it refreshes credentials
+        auto listed = propfindPaths(space.requests);
+        listed.removeDuplicates();
+        QCOMPARE(listed, QStringList({QString(), QStringLiteral("A"), QStringLiteral("C")}));
+        // A/Q was queued, not listed: A keeps its old children_etag, so a later pass gets there
+        QVERIFY(space.row(QStringLiteral("A"))->childrenEtag != QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+
+        fakeAm(space.account())->errorPaths().clear();
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(propfindPaths(space.requests).contains(QStringLiteral("A/Q")));
+        QCOMPARE(space.row(QStringLiteral("A/Q/q1"))->size, 99);
+        QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+    }
+
     void testForbiddenDirectoryBecomesUnlisted()
     {
         Space space(FileInfo::A12_B12_C12_S12());

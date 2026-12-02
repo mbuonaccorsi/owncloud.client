@@ -1231,6 +1231,106 @@ private Q_SLOTS:
         QCOMPARE(space.store.space(spaceId)->lastRootEtag, QString::fromUtf8(space.remote().etag));
     }
 
+    void testFailedPassIsRetriedWithBackoff()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("C"))).size(), 2);
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.backend->isRetryScheduled());
+        space.backend->setRetryBackoff(50ms, 200ms);
+
+        QElapsedTimer clock;
+        clock.start();
+        QList<qint64> finishedAt;
+        QObject::connect(space.backend.get(), &SpaceService::scanFinished, [&] { finishedAt.append(clock.elapsed()); });
+
+        // a quiet Space: one change trigger, and the changed folder answers 503 for a while
+        const QString a2 = space.idOf(QStringLiteral("A/a2"));
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().setContents(QStringLiteral("C/c1"), 7_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 503);
+        space.backend->requestScan();
+
+        // retried without any further trigger, with growing delays: 50, 100, 200, 200 ms
+        QTRY_VERIFY_WITH_TIMEOUT(finishedAt.size() >= 5, 10000);
+        for (qsizetype i = 0; i < finishedAt.size(); ++i) {
+            QCOMPARE(space.scans.at(space.scans.size() - finishedAt.size() + i).code, ErrorCode::ServerUnreachable);
+        }
+        const QList<qint64> minimumGaps{45, 90, 180, 180};
+        for (qsizetype i = 0; i < minimumGaps.size(); ++i) {
+            QVERIFY2(finishedAt.at(i + 1) - finishedAt.at(i) >= minimumGaps.at(i), qPrintable(QString::number(finishedAt.at(i + 1) - finishedAt.at(i))));
+        }
+        // the retries reach the escalation: the deletion elsewhere is delivered
+        QVERIFY(!space.store.item(a2));
+        QVERIFY(space.backend->isRetryScheduled());
+
+        // recovered: the next retry completes, and nothing more is scheduled
+        fakeAm(space.account())->errorPaths().clear();
+        QTRY_VERIFY_WITH_TIMEOUT(!space.scans.last(), 5000);
+        QCOMPARE(space.store.item(space.idOf(QStringLiteral("C/c1")))->size, 7);
+        QCOMPARE(space.store.space(spaceId)->lastRootEtag, QString::fromUtf8(space.remote().etag));
+        QVERIFY(!space.backend->isRetryScheduled());
+        const auto scans = space.scans.size();
+        QTest::qWait(400);
+        QCOMPARE(space.scans.size(), scans);
+    }
+
+    void testRetryCoalescesAndStopCancelsIt()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        space.backend->setRetryBackoff(10s, 10s);
+
+        space.remote().insert(QStringLiteral("new"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        QVERIFY(space.scan());
+        QCOMPARE(space.scans.last().code, ErrorCode::ServerUnreachable);
+        QVERIFY(space.backend->isRetryScheduled());
+
+        // a real trigger runs at once, not after the backoff; its failure schedules the next retry
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY(space.scan());
+        QVERIFY(clock.elapsed() < 5000);
+        QVERIFY(space.backend->isRetryScheduled());
+
+        // ... and its success cancels it
+        fakeAm(space.account())->errorPaths().clear();
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.backend->isRetryScheduled());
+
+        // stop() cancels a scheduled retry
+        space.remote().insert(QStringLiteral("newer"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        QVERIFY(space.scan());
+        QVERIFY(space.backend->isRetryScheduled());
+        space.backend->stop();
+        QVERIFY(!space.backend->isRetryScheduled());
+    }
+
+    void testNotAuthenticatedIsNotRetried()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        space.backend->setRetryBackoff(20ms, 20ms);
+        fakeAm(space.account())->errorPaths().insert(QString(), 401);
+        QVERIFY(space.scan());
+        QCOMPARE(space.scans.last().code, ErrorCode::NotAuthenticated);
+        QVERIFY(!space.backend->isRetryScheduled());
+        const auto scans = space.scans.size();
+        QTest::qWait(100);
+        QCOMPARE(space.scans.size(), scans);
+    }
+
     void testQueuedFollowUpScanRunsOnce()
     {
         Space space(FileInfo::A12_B12_C12_S12());

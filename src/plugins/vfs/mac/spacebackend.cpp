@@ -56,7 +56,13 @@ SpaceBackend::SpaceBackend(Account *account, const SpaceRow &space, ItemStore *s
     , _host(host)
     , _transfers(new TransferManager(this))
     , _scanner(new RemoteChangeScanner(account, space.spaceId, store, this))
+    , _retryTimer(new QTimer(this))
 {
+    _retryTimer->setSingleShot(true);
+    connect(_retryTimer, &QTimer::timeout, this, [this] {
+        qCInfo(lcFpSpace) << "Retrying the scan of Space" << _space.spaceId;
+        requestScan();
+    });
     connect(_transfers, &TransferManager::progress, this, [this](const QString &transferId, qint64 done, qint64 total) {
         if (_host && !_stopped) {
             _host->reportTransferProgress(transferId, done, total);
@@ -75,6 +81,18 @@ SpaceBackend::~SpaceBackend()
 QString SpaceBackend::spaceId() const
 {
     return _space.spaceId;
+}
+
+void SpaceBackend::setRetryBackoff(std::chrono::milliseconds first, std::chrono::milliseconds max)
+{
+    _firstRetry = first;
+    _maxRetry = std::max(first, max);
+    _nextRetry = _firstRetry;
+}
+
+bool SpaceBackend::isRetryScheduled() const
+{
+    return _retryTimer->isActive();
 }
 
 void SpaceBackend::setPageSize(int pageSize)
@@ -199,6 +217,7 @@ void SpaceBackend::stop()
     qCInfo(lcFpSpace) << "Stopping Space" << _space.spaceId << "with" << _pending.size() << "pending requests";
     _stopped = true;
     _scanQueued = false;
+    _retryTimer->stop();
     _scanner->abort();
 
     // silence everything first; the completions may do anything, also destroy us
@@ -248,6 +267,8 @@ void SpaceBackend::requestScan()
 
 void SpaceBackend::runScan()
 {
+    // this pass is the retry; it schedules the next one if it fails too
+    _retryTimer->stop();
     _scanQueued = false;
     _scanner->start();
 }
@@ -264,6 +285,14 @@ void SpaceBackend::onScanFinished(const Error &error, bool changed)
     }
     if (changed) {
         signalWorkingSet();
+    }
+    if (error && error.code != ErrorCode::NotAuthenticated) {
+        // nothing else rescans a quiet Space: SpacesManager only reports a new drive etag
+        qCInfo(lcFpSpace) << "Scan of Space" << _space.spaceId << "incomplete, retrying in" << _nextRetry.count() << "ms";
+        _retryTimer->start(_nextRetry);
+        _nextRetry = std::min(2 * _nextRetry, _maxRetry);
+    } else if (!error && !_scanner->followUpNeeded()) {
+        _nextRetry = _firstRetry;
     }
     if (!error) {
         setState(Vfs::BackendState::Idle);

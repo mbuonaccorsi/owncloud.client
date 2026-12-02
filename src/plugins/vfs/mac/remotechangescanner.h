@@ -144,7 +144,8 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
  * - 404 on a directory its parent just listed is a failure; the third consecutive pass with
  *   it makes the directory unlisted like a 403.
  * - 5xx and timeouts are failures, never make a directory unlisted.
- * - NotAuthenticated ends the walk (every further listing would fail too).
+ * - NotAuthenticated ends the walk (every further listing would fail too); the directories
+ *   still queued count as failed.
  * A failed root listing ends the pass with nothing applied and doesn't count.
  *
  * Staleness: the listings are applied at the end of the walk, so the commit guards against
