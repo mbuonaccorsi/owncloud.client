@@ -869,10 +869,16 @@ private Q_SLOTS:
 
         for (const auto &line : {QStringLiteral("edit alpha docs"), QStringLiteral("edit alpha docs/notes.txt abc"), QStringLiteral("edit alpha docs/notes.txt 5 x y"),
                  QStringLiteral("add alpha docs/notes.txt"), QStringLiteral("add alpha x.txt 1073741825"), QStringLiteral("add alpha x.txt 99999999999999999999"),
-                 QStringLiteral("add alpha x.txt -5"), QStringLiteral("rename alpha docs/notes.txt report.txt"), QStringLiteral("move alpha docs docs/x")}) {
+                 QStringLiteral("add alpha x.txt -5"), QStringLiteral("rename alpha docs/notes.txt report.txt"), QStringLiteral("move alpha docs docs/x"),
+                 // above 64 MiB: hashing it would stall the main thread the gate measures
+                 QStringLiteral("add alpha x.txt 67108865"), QStringLiteral("edit alpha docs/notes.txt 67108865")}) {
             QVERIFY2(command(line).startsWith(QStringLiteral("ERROR command ")), qPrintable(line));
             QVERIFY2(digest() == before, qPrintable(line));
         }
+        // 64 MiB itself is accepted
+        QCOMPARE(command(QStringLiteral("add alpha x.txt 67108864")), QStringLiteral("CHANGED add alpha/x.txt"));
+        QCOMPARE(command(QStringLiteral("edit alpha x.txt 67108864 y")), QStringLiteral("CHANGED edit alpha/x.txt"));
+        QCOMPARE(_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/x.txt"))->contentSize, 67108864);
     }
 
     void testCommands_fuzzedLinesNeverCrashAndAnErrorChangesNothing()
@@ -1133,10 +1139,7 @@ private Q_SLOTS:
         QTest::qWait(60);
         const auto late = stallLine.match(command(QStringLiteral("stall")));
         QVERIFY(late.hasMatch());
-        // DEFECT (reported, not fixed): stall() resets the maximum but not the tick it measures from, so the
-        // first tick after the reset records the block it has just reported again, in the new window. A stall
-        // that ends right at a "stall" command is counted in two windows.
-        QEXPECT_FAIL("", "stall() reports the block that ended at its command a second time in the next window", Continue);
+        // stall() resets the tick it measures from too: the block it has just reported doesn't count again
         QVERIFY2(late.captured(1).toInt() < 400, qPrintable(late.captured(1)));
 
         // reset: a window after that knows nothing of it

@@ -33,7 +33,8 @@ namespace {
 
 /// 2026-01-01T00:00:00Z, the mtime of every seeded item
 constexpr qint64 seedMtime = 1767225600;
-constexpr quint64 maxFileSize = 1024ull * 1024 * 1024;
+/// the largest add/edit: its checksum is computed on the main thread, which the gate measures for stalls
+constexpr quint64 maxFileSize = 64ull * 1024 * 1024;
 /// a stall worth a log line of its own
 constexpr qint64 stallWarningMs = 1000;
 
@@ -513,7 +514,7 @@ void FakeServerProbe::add(const QStringList &args)
         bool ok = false;
         size = args.at(2).toULongLong(&ok);
         if (!ok || size > maxFileSize || isDir) {
-            commandError(verb, isDir ? QStringLiteral("a directory has no size") : QStringLiteral("not a size: %1").arg(args.at(2)));
+            commandError(verb, isDir ? QStringLiteral("a directory has no size") : QStringLiteral("not a size of at most %1 bytes: %2").arg(maxFileSize).arg(args.at(2)));
             return;
         }
     }
@@ -561,7 +562,7 @@ void FakeServerProbe::edit(const QStringList &args)
         bool ok = false;
         size = args.at(2).toULongLong(&ok);
         if (!ok || size > maxFileSize) {
-            commandError(verb, QStringLiteral("not a size: %1").arg(args.at(2)));
+            commandError(verb, QStringLiteral("not a size of at most %1 bytes: %2").arg(maxFileSize).arg(args.at(2)));
             return;
         }
     }
@@ -746,4 +747,6 @@ void FakeServerProbe::stall()
     _maxGapMs = 0;
     _ticks = 0;
     _window.restart();
+    // the gap just reported must not count again in the next window
+    _sinceTick.restart();
 }

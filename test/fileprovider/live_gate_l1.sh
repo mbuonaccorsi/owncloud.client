@@ -159,6 +159,9 @@ probe_group="$("$PB" -c 'Print :com.apple.security.application-groups:0' /dev/st
 team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
 [ "$team" != "not set" ] || team=""
 
+# before the dry-run exit, so that a dry run reports it too
+pgrep -f "/Contents/MacOS/$PROBE_NAME" >/dev/null 2>&1 && die "an $PROBE_NAME is already running (pgrep -fl $PROBE_NAME); stop it first"
+
 interactive=0
 if [ "$no_prompt" = 0 ] && [ -t 0 ] && [ -t 1 ]; then interactive=1; fi
 
@@ -170,7 +173,6 @@ if [ "$dry_run" = 1 ]; then
     exit 0
 fi
 
-pgrep -f "/Contents/MacOS/$PROBE_NAME" >/dev/null 2>&1 && die "an $PROBE_NAME is already running (pgrep -fl $PROBE_NAME); stop it first"
 
 # ---------------------------------------------------------------------------------------------
 # report
@@ -426,6 +428,10 @@ pending_adds() {
     done
 }
 
+# remove_domain <label>: owncloud-fpprobe --fake-server --remove, until DOMAIN_REMOVED, at most 3 tries.
+# Sets removal and domain_removed (1 for removed or absent); status 0 when the domain is confirmed
+# gone: DOMAIN_REMOVED, or absent (never found, and no addDomain can still be pending). Unlike L0,
+# where only DOMAIN_REMOVED counts, an absent domain is a success here, as it is for the cleanup.
 remove_domain() {
     local label="$1" try=0 last="" pause pending
     for pause in 0 $REMOVE_RETRY_WAITS; do
@@ -452,6 +458,7 @@ remove_domain() {
             if [ -z "$pending" ]; then
                 removal=absent; domain_removed=1
                 note "not found in $try tries; every addDomain had reported, so none is pending: the domain is absent"
+                return 0
             else
                 removal=uncertain
                 note "not found in $try tries, but the addDomain of $pending never reported: it may still register the domain"
@@ -598,6 +605,9 @@ if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROO
         note "Space starts: $(grep -E '^(ATTACHED|SPACE_STARTED|SPACE_START_FAILED|SPACE_STATE) ' "$probe_out" | tr '\n' ';')"
         result FAIL "not READY within ${T_READY}s: ${LINE:-$(tail -1 "$probe_out" 2>/dev/null)}$(running || echo ' (the probe exited)')"
     fi
+elif [ "${LINE#ERROR adding the domain}" != "$LINE" ]; then
+    result FAIL "the domain could not be added after $((SECONDS - probe_started))s: $LINE"
+    root=""
 else
     result FAIL "no ROOT_PATH within ${T_ROOT_PATH}s: ${LINE:-$(tail -1 "$probe_out" 2>/dev/null)}$(running || echo ' (the probe exited)')"
     root=""
@@ -1129,7 +1139,7 @@ fi # the probe was ready
 begin 14 "stop the probe, remove the domain, the CloudStorage dir is gone"
 step_ok=1
 if [ -n "$probe_pid" ]; then quit_probe; check "the probe exits 0 on quit" $?; fi
-remove_domain remove; check "$PROBE_NAME --fake-server --remove reports DOMAIN_REMOVED (${removal})" $?
+remove_domain remove; check "$PROBE_NAME --fake-server --remove: the domain is confirmed gone (${removal}: DOMAIN_REMOVED, or absent with no addDomain pending)" $?
 if [ -n "$root" ]; then
     deadline=$((SECONDS + T_GONE))
     while [ -e "$root" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done

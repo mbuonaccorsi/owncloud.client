@@ -51,7 +51,8 @@ class ProbeSpaceBackend;
  * Commands (one per line; <space> is alpha or beta; paths are Space-relative, without spaces;
  * a reply line for every command, ERROR command <verb>: <reason> when it can't be done):
  *   add <space> <path> [<size> [<char>]]   a file (default 16 bytes of 'n'); a path ending in / adds a directory
- *   edit <space> <path> [<size> [<char>]]  new contents (default: one byte more of the next letter), mtime now
+ *   edit <space> <path> [<size> [<char>]]  new contents (default: one byte more of the next letter), mtime now;
+ *                                          sizes up to 64 MiB (the checksum is computed on the main thread)
  *   rename <space> <path> <new name>       in the same directory
  *   move <space> <path> <dir>              same name, into dir ("/" is the Space root)
  *   delete <space> <path>                  a file or a directory

@@ -233,7 +233,9 @@ ATTACHED space=alpha id=fpprobe-alpha path=\$root/Alpha/" exit-now
     assert_line "no ROOT_PATH: steps are skipped" "-- Step 2: SKIP - the probe is not ready"
 
     step1 adderror "ERROR adding the domain: boom" coop
-    assert_contains "ERROR adding the domain: FAIL with the probe's text" "$OUT" "-- Step 1: FAIL - no ROOT_PATH within 3s: ERROR adding the domain: boom"
+    assert_contains "ERROR adding the domain: FAIL saying so, with the probe's text" "$OUT" "-- Step 1: FAIL - the domain could not be added after"
+    assert_contains "ERROR adding the domain: the probe's text" "$OUT" ": ERROR adding the domain: boom"
+    assert_no_line "ERROR adding the domain: not reported as a ROOT_PATH timeout" "-- Step 1: FAIL - no ROOT_PATH within 3s: ERROR adding the domain: boom"
 
     step1 disabled 'ROOT_PATH=$root/
 DOMAIN_USER_DISABLED' coop
@@ -407,9 +409,9 @@ test_remove_domain() {
     remove_case errorsthenok "error timeout removed" 1
     assert_line "errors, a timeout, then removed" "REMOVE_RC=0 removal=removed domain_removed=1 attempted=1 tries=3"
 
-    # as in L0: the status is 0 only for DOMAIN_REMOVED (step 14 then fails), but the domain counts as gone
+    # unlike L0 (status 0 only for DOMAIN_REMOVED): a confirmed-absent domain is gone, step 14 passes
     remove_case absent "notfound" 1
-    assert_line "never found, every addDomain reported: absent, confirmed (status 1: not DOMAIN_REMOVED)" "REMOVE_RC=1 removal=absent domain_removed=1 attempted=1 tries=3"
+    assert_line "never found, every addDomain reported: absent, confirmed (status 0)" "REMOVE_RC=0 removal=absent domain_removed=1 attempted=1 tries=3"
     assert_contains "absent: says why" "$OUT" "every addDomain had reported, so none is pending"
 
     remove_case pending "notfound" 0
@@ -641,13 +643,12 @@ $line
 echo "NOT REFUSED"
 EOF
     assert_line "no probe running: not refused" "NOT REFUSED"
-    # the check is after the dry-run exit: --dry-run doesn't see a running probe (reported, see the test report)
+    # the check comes before the dry-run exit: --dry-run reports a running probe too
     local dry_exit running_check
     dry_exit="$(grep -n '^if \[ "\$dry_run" = 1 \]; then' "$gate" | head -1 | cut -d: -f1)"
     running_check="$(grep -nE 'pgrep -f "/Contents/MacOS/\$PROBE_NAME"' "$gate" | head -1 | cut -d: -f1)"
-    if [ "$running_check" -gt "$dry_exit" ]; then
-        echo "NOTE: the running-probe check (line $running_check) comes after the --dry-run exit (line $dry_exit): a dry run does not report a running probe"
-    fi
+    assert_eq "the running-probe check (line $running_check) comes before the --dry-run exit (line $dry_exit)" "before" \
+        "$([ -n "$running_check" ] && [ -n "$dry_exit" ] && [ "$running_check" -lt "$dry_exit" ] && echo before || echo after)"
 }
 
 test_step1
