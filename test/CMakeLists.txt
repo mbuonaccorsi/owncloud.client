@@ -87,6 +87,13 @@ if(BUILD_FILE_PROVIDER)
     add_dependencies(FileProviderOptInTest vfs_macfileprovider)
     target_compile_definitions(FileProviderOptInTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
 endif()
+# the account's virtual files switch: classic <-> File Provider folders; skips its File Provider cases without the plugin
+owncloud_add_test(FileProviderModeSwitch)
+if(BUILD_FILE_PROVIDER)
+    # with the option the File Provider cases must run, not skip
+    add_dependencies(FileProviderModeSwitchTest vfs_macfileprovider)
+    target_compile_definitions(FileProviderModeSwitchTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
+endif()
 
 add_subdirectory(modeltests)
 
