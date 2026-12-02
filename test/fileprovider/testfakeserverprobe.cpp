@@ -290,6 +290,12 @@ private Q_SLOTS:
         // more than one hashing chunk
         QCOMPARE(FakeServerProbe::contentSha1(200000, 'L'), QCryptographicHash::hash(QByteArray(200000, 'L'), QCryptographicHash::Sha1).toHex());
         QVERIFY(first.find(QStringLiteral("beta/shared"))->isShared);
+
+        // live_gate_l1.sh checks convergence after a relaunch against the seed's size of notes.txt
+        QCOMPARE(first.find(QStringLiteral("alpha/docs/notes.txt"))->contentSize, 300);
+        QFile script(QStringLiteral(SOURCEDIR "/test/fileprovider/live_gate_l1.sh"));
+        QVERIFY(script.open(QIODevice::ReadOnly));
+        QVERIFY2(script.readAll().contains("seed_notes_size=300 "), "live_gate_l1.sh's seed_notes_size differs from the seed");
     }
 
     void testStart_attachesBothSpacesInTheProbeDomain()

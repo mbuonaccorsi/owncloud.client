@@ -42,11 +42,12 @@
 #    7  (Q10) ls Alpha/clash: one name of each clashing pair, two withheld, no error
 #    8  (Q9) touch, rm, mkdir, append, mv in the read-only domain: all refused, nothing changed or
 #       retried after 15 s; Finder's pending state is a manual observation
-#    9  (Q8) an xattr and a Finder tag on a downloaded file: kept? modifyItem calls (retry loop?)
+#    9  (Q8) an xattr and a Finder tag on a downloaded file: kept? a retry loop (item lookups of the file)?
 #   10  (Q7) evict a downloaded file (fileproviderctl evict, else by hand), then cat: fetched again
 #   11  offline Alpha: an unlisted folder fails fast; online: it lists (reconnect, error resolved)
 #   12  (Q5) quit the probe: the disconnect reason, listed and downloaded content without the
-#       probe, relaunch on the same state: reconnects and converges without action
+#       probe, relaunch on the same state: reconnects, and converges without action on the restarted
+#       (seeded) server: Alpha/l1-offline (step 11) gone, Alpha/docs/notes.txt back to 300 bytes (step 5)
 #   13  (Q6) registration without manual steps (the probe's log), the provider's name in System
 #       Settings (manual)
 #   14  remove the domain (owncloud-fpprobe --fake-server --remove): the CloudStorage dir is gone
@@ -813,21 +814,32 @@ in_watch=$((after - before))
 grep -E '^CHANGES ' "$probe_out" | grep -v " container=$WS " > "$out/q3-folder-changes.txt"
 attach "enumerateChanges of folder containers (all so far)" "$out/q3-folder-changes.txt"
 containers="$(sed -n 's/^CHANGES container=\([^ ]*\) .*/\1/p' "$out/q3-folder-changes.txt" | sort | uniq -c | sort -rn | head -5 | sed 's/^ *//' | tr '\n' ';')"
-reenumerated=""
-for c in $(sed -n 's/^CHANGES container=\([^ ]*\) .* error=SyncAnchorExpired .*/\1/p' "$out/q3-folder-changes.txt" | sort -u | head -5); do
-    reenumerated="$reenumerated $c: $(grep -c "^ENUMERATE container=$c page=first$" "$probe_out" | tr -d ' ') first-page enumerations;"
+# per container: a loop is one container answered SyncAnchorExpired again and again
+max_in_watch=0; loop_container=""; per_container=""; all_reenumerated=1
+for c in $(sed -n 's/^CHANGES container=\([^ ]*\) .* error=SyncAnchorExpired .*/\1/p' "$out/q3-folder-changes.txt" | sort -u); do
+    expired_c="$(grep -F "CHANGES container=$c " "$probe_out" | grep -c ' error=SyncAnchorExpired ' | tr -d ' ')"
+    watch_c="$(since "$mark6" '^CHANGES ' | grep -F "CHANGES container=$c " | grep -c ' error=SyncAnchorExpired ' | tr -d ' ')"
+    first_c="$(grep -nF "CHANGES container=$c " "$probe_out" | grep ' error=SyncAnchorExpired ' | head -1 | cut -d: -f1)"
+    # first-page enumerations of the container after its first expired reply
+    enum_c="$(tail -n +"$first_c" "$probe_out" | grep -cxF "ENUMERATE container=$c page=first" | tr -d ' ')"
+    per_container="$per_container $c: $expired_c expired ($watch_c while idle), $enum_c re-enumerations after;"
+    [ "$enum_c" -ge "$expired_c" ] || all_reenumerated=0
+    if [ "$watch_c" -gt "$max_in_watch" ]; then max_in_watch="$watch_c"; loop_container="$c"; fi
 done
-note "folder-container enumerateChanges: $after in all, $in_watch during the idle watch; per container: ${containers:-none}"
-[ -z "$reenumerated" ] || note "re-enumerations of those containers:$reenumerated"
+note "folder-container enumerateChanges: $after expired replies in all, $in_watch during the idle watch; calls per container: ${containers:-none}"
+[ -z "$per_container" ] || note "per container:$per_container"
 if [ "$after" = 0 ]; then
-    answer Q3 "never asked: fileproviderd made no enumerateChanges call for a folder container (working set only), so no loop"
-    result INFO "no folder-container enumerateChanges at all"
-elif [ "$in_watch" -gt "$LOOP_THRESHOLD" ]; then
-    answer Q3 "LOOP: $in_watch SyncAnchorExpired replies for folder containers in ${T_ANCHOR_WATCH}s while idle ($containers)"
-    result FAIL "a SyncAnchorExpired loop on folder containers"
+    answer Q3 "never asked: fileproviderd made no enumerateChanges call for a folder container that was answered SyncAnchorExpired (working set only), so no loop"
+    result INFO "no SyncAnchorExpired for a folder container"
+elif [ "$max_in_watch" -gt "$LOOP_THRESHOLD" ]; then
+    answer Q3 "LOOP: container $loop_container answered SyncAnchorExpired $max_in_watch times in ${T_ANCHOR_WATCH}s while idle ($per_container)"
+    result FAIL "a SyncAnchorExpired loop on folder container $loop_container"
+elif [ "$all_reenumerated" = 1 ]; then
+    answer Q3 "no loop, one re-enumeration per expiry:$per_container"
+    result INFO "$after expired replies, at most $max_in_watch per container while idle, each followed by a re-enumeration"
 else
-    answer Q3 "no loop: $after folder-container enumerateChanges, each followed by a re-enumeration ($reenumerated)"
-    result INFO "$after folder-container replies, $in_watch while idle"
+    answer Q3 "no loop, but NOT re-enumerated after every expiry:$per_container"
+    result INFO "$after expired replies, at most $max_in_watch per container while idle, fewer re-enumerations than expiries"
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -900,10 +912,10 @@ fi
 # step 9: Finder tags and xattrs (Q8)
 # ---------------------------------------------------------------------------------------------
 
-begin 9 "(Q8) an xattr and a Finder tag on a downloaded file: kept? modifyItem retries?"
+begin 9 "(Q8) an xattr and a Finder tag on a downloaded file: kept? a retry loop?"
 step_ok=1
 target="$docs/report.txt"
-server_info alpha docs/report.txt; report_sha="$(field "$LINE" sha1)"
+server_info alpha docs/report.txt; report_sha="$(field "$LINE" sha1)"; report_id="$(field "$LINE" id)"
 cat_check "$target" "$report_sha" q8-cat-report
 check "cat docs/report.txt (downloaded first; exit $RC)" $?
 mark9="$(lines_of "$probe_out")"
@@ -927,13 +939,20 @@ xattr -l "$target" > "$out/q8-xattr-after.txt" 2>&1
 attach "xattr -l docs/report.txt ${T_SETTLE}s later" "$out/q8-xattr-after.txt"
 kept_x=no; grep -q 'org.owncloud.l1' "$out/q8-xattr-after.txt" && kept_x=yes
 kept_t=no; grep -q '_kMDItemUserTags' "$out/q8-xattr-after.txt" && kept_t=yes
-modifies="$(count_since "$mark9" '^MODIFY ')"
-note "modifyItem calls since the xattrs: $modifies ($(since "$mark9" '^MODIFY ' | sort | uniq -c | sed 's/^ *//' | head -5 | tr '\n' ';'))"
+# The extension answers a tag- or xattr-only modifyItem itself (those fields are discarded) and
+# reads the item back with item(for:): a retry loop shows as repeated ITEM calls for the file,
+# not as MODIFY. Counted in the settle window after the writes and in an idle window after it.
+items_settle="$(since "$mark9" '^ITEM ' | grep -cF "ITEM id=$report_id " | tr -d ' ')"
+mark9b="$(lines_of "$probe_out")"
 sleep "$T_SETTLE"
-modifies_later="$(count_since "$mark9" '^MODIFY ')"
-check "no retry loop: $modifies modifyItem calls, $modifies_later after another ${T_SETTLE}s" "$([ "$modifies_later" -le "$LOOP_THRESHOLD" ]; echo $?)"
-answer Q8 "xattr set: exit $xattr_rc, kept: $kept_x; Finder tag set: exit $tag_rc, kept: $kept_t; modifyItem calls: $modifies_later in $((2 * T_SETTLE))s ($([ "$modifies_later" -le "$LOOP_THRESHOLD" ] && echo 'no retry loop' || echo 'RETRY LOOP'))"
-if [ "$step_ok" = 1 ]; then result INFO "xattr kept: $kept_x, tag kept: $kept_t, $modifies_later modifyItem calls"; else result FAIL; fi
+items_idle="$(since "$mark9b" '^ITEM ' | grep -cF "ITEM id=$report_id " | tr -d ' ')"
+modifies="$(count_since "$mark9" '^MODIFY ')"
+note "item(for:) of docs/report.txt (id ${report_id:-unknown}): $items_settle in the ${T_SETTLE}s after the writes, $items_idle in the next ${T_SETTLE}s"
+note "modifyItem calls that reached the backend (info only): $modifies ($(since "$mark9" '^MODIFY ' | sort | uniq -c | sed 's/^ *//' | head -5 | tr '\n' ';'))"
+loop=0; [ "$items_idle" -le "$LOOP_THRESHOLD" ] || loop=1
+check "no retry loop: at most $LOOP_THRESHOLD item(for:) calls for the file while idle ($items_idle)" "$loop"
+answer Q8 "xattr set: exit $xattr_rc, kept: $kept_x; Finder tag set: exit $tag_rc, kept: $kept_t; item(for:) of the file: $items_settle after the writes, $items_idle while idle ($([ "$loop" = 0 ] && echo 'no retry loop' || echo 'RETRY LOOP')); modifyItem calls: $modifies"
+if [ "$step_ok" = 1 ]; then result INFO "xattr kept: $kept_x, tag kept: $kept_t, no retry loop ($items_idle item(for:) calls while idle)"; else result FAIL; fi
 
 # ---------------------------------------------------------------------------------------------
 # step 10: eviction and re-fetch (Q7)
@@ -1047,7 +1066,8 @@ start_probe
 t0=$SECONDS
 wait_line "$probe_out" '^CONNECTED$' "$T_CONNECT"; check "relaunch: CONNECTED within ${T_CONNECT}s (about $((SECONDS - t0))s)" $?
 wait_line "$probe_out" '^(READY$|ERROR attaching)' "$T_READY"; check "relaunch: READY (${LINE:-none})" "$([ "$LINE" = READY ]; echo $?)"
-check "relaunch: the domain was reconnected (RECONNECT_DOMAIN)" "$(grep -q '^RECONNECT_DOMAIN$' "$probe_out"; echo $?)"
+# every domain setup reconnects: information, not evidence of recovery
+note "relaunch: RECONNECT_DOMAIN $(grep -q '^RECONNECT_DOMAIN$' "$probe_out" && echo sent || echo 'not sent')"
 note "relaunch: ROOT_PATH $(grep -m1 '^ROOT_PATH=' "$probe_out" | sed 's/^ROOT_PATH=//') (before: $root/)"
 run_timed "$T_LS" q5-ls-root-relaunch ls -1A "$root"
 check "relaunch: ls root lists Alpha and Beta (exit $RC)" "$([ "$RC" = 0 ] && grep -qx Alpha "$out/q5-ls-root-relaunch.txt" && grep -qx Beta "$out/q5-ls-root-relaunch.txt"; echo $?)"
@@ -1055,11 +1075,20 @@ if server_info beta welcome.txt; then
     cat_check "$beta/welcome.txt" "$(field "$LINE" sha1)" q5-cat-relaunch
     check "relaunch: cat Beta/welcome.txt fetches the bytes (exit $RC)" $?
 fi
-# the restarted fake server is the seeded one again: readme.txt, deleted in step 5, is back after the scan
-if wait_ls "$alpha" q5-converged "$T_VISIBLE" +readme.txt; then
-    check "relaunch: the domain converges on the restarted server (Alpha/readme.txt back, ${WAITED_MS}ms)" 0
+# the restarted fake server is the seeded one again: what steps 5 and 11 changed must be undone
+# in the domain by the scan after the start, without any action
+if wait_ls "$alpha" q5-converged "$T_VISIBLE" -l1-offline; then
+    check "relaunch: Alpha/l1-offline (added in step 11) is gone, ${WAITED_MS}ms" 0
 else
-    check "relaunch: the domain converges on the restarted server (Alpha/readme.txt back within ${T_VISIBLE}s)" 1
+    check "relaunch: Alpha/l1-offline (added in step 11) is gone within ${T_VISIBLE}s" 1
+fi
+seed_notes_size=300   # FakeServerProbe::seedTree(), alpha/docs/notes.txt
+server_info alpha docs/notes.txt
+note "the restarted server: docs/notes.txt is $(field "$LINE" size) bytes"
+if edited_visible "$seed_notes_size"; then
+    check "relaunch: Alpha/docs/notes.txt is back to $seed_notes_size bytes (edited in step 5), ${WAITED_MS}ms" 0
+else
+    check "relaunch: Alpha/docs/notes.txt is back to $seed_notes_size bytes within ${T_VISIBLE}s (it is $(stat -f %z "$alpha/docs/notes.txt" 2>&1))" 1
 fi
 if [ "$step_ok" = 1 ]; then
     answer Q5 "clean quit: disconnected temporarily with \"$reason\"; downloaded files readable without the app; relaunch reconnected and converged without action"
