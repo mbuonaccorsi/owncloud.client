@@ -2671,6 +2671,8 @@ private Q_SLOTS:
         QVERIFY(!QFileInfo::exists(domainRoot(account->uuid())));
     }
 
+    // Folder::backendState() keeps it (FolderMan keeps no copy), and each change reaches FolderMan's listeners as the folder's
+    // sync state change
     void testDisabledByUserIsTracked()
     {
         if (preferredMode() != Vfs::MacFileProvider) {
@@ -2683,30 +2685,30 @@ private Q_SLOTS:
             return;
         }
         Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
-        QVERIFY(!folderMan->isBackendDisabledByUser(folder));
-        QSignalSpy changed(folderMan, &FolderMan::backendDisabledByUserChanged);
+        QVERIFY(folder->backendState() != Vfs::BackendState::DisabledByUser);
+        QSignalSpy changed(folderMan, &FolderMan::folderSyncStateChange);
+        const auto changesOf = [&changed](Folder *f) {
+            return std::count_if(changed.cbegin(), changed.cend(), [f](const QList<QVariant> &args) { return args.at(0).value<Folder *>() == f; });
+        };
 
         // checked right after each emission: the backend may report its own state once events are processed
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
-        QVERIFY(folderMan->isBackendDisabledByUser(folder));
-        QCOMPARE(changed.count(), 1);
-        QCOMPARE(changed.last().at(0).value<Folder *>(), folder);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::DisabledByUser);
+        QCOMPARE(changesOf(folder), 1);
         // the same state again is no change
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
-        QCOMPARE(changed.count(), 1);
+        QCOMPARE(changesOf(folder), 1);
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Idle);
-        QVERIFY(!folderMan->isBackendDisabledByUser(folder));
-        QCOMPARE(changed.count(), 2);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Idle);
+        QCOMPARE(changesOf(folder), 2);
+        // a change of the backend state alone, the sync state stays Success
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Busy);
-        QCOMPARE(changed.count(), 2);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Busy);
+        QCOMPARE(changesOf(folder), 3);
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
-        QVERIFY(folderMan->isBackendDisabledByUser(folder));
-        QCOMPARE(changed.count(), 3);
-
-        // a removed folder isn't tracked any more, which is a change, too
+        QCOMPARE(folder->backendState(), Vfs::BackendState::DisabledByUser);
+        QCOMPARE(changesOf(folder), 4);
         folderMan->removeFolderFromGui(folder);
-        QVERIFY(!folderMan->isBackendDisabledByUser(folder));
-        QCOMPARE(changed.count(), 4);
 
         // a classic folder never is
         auto classicAccount = createDummyAccount();
@@ -2716,8 +2718,7 @@ private Q_SLOTS:
         QVERIFY(classic);
         QTRY_VERIFY(classic->isReady());
         Q_EMIT classic->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
-        QVERIFY(!folderMan->isBackendDisabledByUser(classic));
-        QCOMPARE(changed.count(), 4);
+        QCOMPARE(classic->backendState(), Vfs::BackendState::Idle);
         folderMan->removeFolderFromGui(classic);
     }
     void testRandomisedClassicToFileProvider_data()

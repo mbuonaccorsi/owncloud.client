@@ -118,6 +118,8 @@ FolderMan::FolderMan()
     }
 
     connect(AccountManager::instance(), &AccountManager::accountRemoved, this, &FolderMan::slotRemoveFoldersForAccount);
+    // a removal of File Provider data ends asynchronously, often after the folders that asked for it are gone
+    connect(FileProviderPreservedData::notifier(), &FileProviderPreservedDataNotifier::changed, this, &FolderMan::preservedUserDataChanged);
 
     connect(_lockWatcher.data(), &LockWatcher::fileUnlocked, this, [this](const QString &path, FileSystem::LockMode) {
         if (Folder *f = folderForPath(path)) {
@@ -199,7 +201,6 @@ void FolderMan::shutdown()
     _folders.clear();
     _unsyncedSpaces.clear();
     _keptFileProviderSpaces.clear();
-    _backendDisabledByUserFolders.clear();
     // their folders are gone: no switch, and no callback either
     _pendingFileProviderSwitches.clear();
     Q_ASSERT(_folders.isEmpty());
@@ -243,6 +244,8 @@ std::optional<qsizetype> FolderMan::setupFoldersFromConfig()
         }
     }
     settings.endGroup(); // "Accounts"
+
+    resumeInterruptedFileProviderRemovals();
 
     if (!_folders.empty()) {
         // couldn't this be "schedule new folders"?
@@ -905,18 +908,9 @@ void FolderMan::connectFolder(Folder *folder)
 
             registerFolderWithSocketApi(folder);
         } else {
-            connect(&folder->vfs(), &Vfs::backendStateChanged, this, [folder, this](Vfs::BackendState state) {
-                const bool wasDisabled = _backendDisabledByUserFolders.contains(folder);
-                const bool disabled = state == Vfs::BackendState::DisabledByUser;
-                if (disabled) {
-                    _backendDisabledByUserFolders.insert(folder);
-                } else {
-                    _backendDisabledByUserFolders.remove(folder);
-                }
-                if (disabled != wasDisabled) {
-                    Q_EMIT backendDisabledByUserChanged(folder);
-                }
-            });
+            // its backend state reaches the GUI with the folder's syncStateChange(); what "free up space" could not remove, here
+            connect(&folder->vfs(), &Vfs::evictionsFailed, this,
+                [folder, this](const QString &relFilePath, int count) { Q_EMIT evictionsFailed(folder, relFilePath, count); });
         }
     }
 }
@@ -945,7 +939,7 @@ void FolderMan::disconnectFolder(Folder *folder)
             disconnect(
                 folder->syncEngine(), &SyncEngine::fileStatusChanged, _socketApi.get(), &SocketApi::broadcastStatusPushMessage);
         } else {
-            disconnect(&folder->vfs(), &Vfs::backendStateChanged, this, nullptr);
+            disconnect(&folder->vfs(), &Vfs::evictionsFailed, this, nullptr);
         }
         disconnect(folder, nullptr, folder->syncEngine(), nullptr);
     }
@@ -1061,9 +1055,6 @@ void FolderMan::deleteFolderSync(Folder *f)
     _folders[f->accountState()->account()->uuid()].remove(f->spaceId());
 
     disconnectFolder(f);
-    if (_backendDisabledByUserFolders.remove(f)) {
-        Q_EMIT backendDisabledByUserChanged(f);
-    }
 
     f->deleteLater();
 }
@@ -1900,11 +1891,54 @@ QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountStat
     return failed;
 }
 
-bool FolderMan::isBackendDisabledByUser(Folder *folder) const
+void FolderMan::resumeInterruptedFileProviderRemovals()
 {
-    // TODO W4-B: once Folder exposes its mapped backend state (DisabledByUser), read it here and drop
-    // _backendDisabledByUserFolders and its tracking in connectFolder()/disconnectFolder()/deleteFolderSync()
-    return _backendDisabledByUserFolders.contains(folder);
+    if (!VfsPluginManager::instance().isVfsPluginAvailable(Vfs::MacFileProvider)) {
+        return;
+    }
+    for (AccountState *accountState : AccountManager::instance()->accounts()) {
+        if (!accountState->account()) {
+            continue;
+        }
+        const auto folders = foldersForAccount(accountState->account()->uuid());
+        if (std::any_of(folders.cbegin(), folders.cend(), [](Folder *f) { return f->definition().virtualFilesMode() == Vfs::MacFileProvider; })) {
+            continue;
+        }
+        // cheap when there is nothing to finish; the work goes on without the instance
+        std::unique_ptr<Vfs> vfs(VfsPluginManager::instance().createVfsFromPlugin(Vfs::MacFileProvider, nullptr));
+        if (vfs) {
+            vfs->resumeInterruptedRemovals(accountState->account());
+        }
+    }
+}
+
+QList<FileProviderPreservedData::Entry> FolderMan::preservedUserData(const QUuid &accountId) const
+{
+    auto settings = ConfigFile::makeQSettings();
+    return FileProviderPreservedData::list(settings, accountId);
+}
+
+QList<QUuid> FolderMan::accountsWithPreservedUserData() const
+{
+    auto settings = ConfigFile::makeQSettings();
+    settings.beginGroup(QStringLiteral("FileProvider"));
+    const QStringList groups = settings.childGroups();
+    settings.endGroup();
+    QList<QUuid> accountIds;
+    for (const QString &group : groups) {
+        const QUuid accountId = QUuid::fromString(group);
+        if (!accountId.isNull() && !FileProviderPreservedData::list(settings, accountId).isEmpty()) {
+            accountIds.append(accountId);
+        }
+    }
+    return accountIds;
+}
+
+void FolderMan::dismissPreservedUserData(const QUuid &accountId, const QString &path)
+{
+    qCInfo(lcFolderMan) << "The user dismissed the files of account" << accountId << "the system kept at" << path;
+    auto settings = ConfigFile::makeQSettings();
+    FileProviderPreservedData::dismiss(settings, accountId, path);
 }
 
 Folder *FolderMan::addFolderFromScratch(AccountState *accountState, FolderDefinition &&folderDefinition, bool useVfs)

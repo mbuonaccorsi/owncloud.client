@@ -16,7 +16,9 @@
 
 #include "folder.h"
 #include "folderman.h"
+#include "gui/owncloudguilib.h"
 
+#include <QMessageBox>
 #include <QObject>
 #include <QPointer>
 #include <QUuid>
@@ -31,7 +33,20 @@ class FolderModelController;
 class AccountModalWidget;
 class ColorManager;
 
-class AccountFoldersController : public QObject
+/**
+ * The account's list of folders (Spaces) and what goes with it in AccountFoldersView.
+ *
+ * File Provider folders (Vfs::MacFileProvider) get, besides the common actions:
+ * - the notice and the action "Open System Settings" while the user has switched the account's provider off
+ *   (Folder::backendState() is Vfs::BackendState::DisabledByUser);
+ * - "Always keep downloaded" and "Free up space" for the Space's root (Vfs::setPinState()), with its availability
+ *   (Vfs::availability()); a refusal, and downloads that could not be removed (Vfs::evictionsFailed()), are reported
+ *   in a message;
+ * - a notice for each place the system kept unsynced files when File Provider data was removed
+ *   (FolderMan::preservedUserData()): this account's, and those of accounts that were removed, until dismissed.
+ * The messages of the pin actions are opened without blocking (QMessageBox::open()) on the view.
+ */
+class OWNCLOUDGUI_EXPORT AccountFoldersController : public QObject
 {
     Q_OBJECT
 public:
@@ -62,6 +77,19 @@ private:
     void showVirtualFilesSwitchResult(FolderMan::VirtualFilesSwitch direction, const FolderMan::VirtualFilesSwitchResult &result);
     void updateProviderSettingsNotice();
     Folder *firstFolderDisabledByUser() const;
+    bool isAccountFolder(Folder *folder) const;
+
+    void updatePreservedDataNotices();
+    void onShowPreservedData(const QString &path);
+    void onDismissPreservedData(const QUuid &accountId, const QString &path);
+
+    void onEvictionsFailed(OCC::Folder *folder, const QString &relFilePath, int count);
+    void showEvictionsFailed(Folder *folder, const QString &relFilePath, int count);
+    /// Non-blocking: the pin actions' results may arrive from the plugin's callbacks
+    void showMessage(QMessageBox::Icon icon, const QString &title, const QString &text, const QString &objectName);
+    // set while onFreeUpSpace() waits for Vfs::setPinState(): evictions failing meanwhile are reported with its result
+    QPointer<Folder> _freeingUpSpace;
+    int _evictionsFailedWhileFreeingUp = 0;
 
     // menu actions:
     QAction *_showInSystemFolder = nullptr;
@@ -72,6 +100,10 @@ private:
     QAction *_chooseSync = nullptr;
     QAction *_enableVfs = nullptr;
     QAction *_openProviderSettings = nullptr;
+    QAction *_pinSeparator = nullptr;
+    QAction *_availability = nullptr;
+    QAction *_keepDownloaded = nullptr;
+    QAction *_freeUpSpace = nullptr;
 
     void onFolderChanged(OCC::Folder *folder);
 
@@ -84,5 +116,7 @@ private:
     void onEnableVfs();
     void onOpenProviderSettings();
     void onOpenProviderSettingsFromNotice();
+    void onKeepDownloaded();
+    void onFreeUpSpace();
 };
 }

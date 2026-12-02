@@ -342,6 +342,12 @@ Q_SIGNALS:
      */
     void preservedUserDataLocation(const QString &path);
 
+    /** Freeing up space (setPinState() with OnlineOnly) could not remove count of the downloaded files at or below relFilePath
+     * from this computer. Emitted once the removals of that call ended, which may be after setPinState() returned (also when it
+     * returned false for them). Only from plugins that don't use the sync engine.
+     */
+    void evictionsFailed(const QString &relFilePath, int count);
+
 protected:
     /** Update placeholder metadata during discovery.
      *

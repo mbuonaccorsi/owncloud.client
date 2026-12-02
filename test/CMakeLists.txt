@@ -96,6 +96,16 @@ if(APPLE AND BUILD_FILE_PROVIDER)
     target_compile_definitions(FileProviderModeSwitchTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
 endif()
 
+# the account's folder list (AccountFoldersController and its view); skips its File Provider cases without the plugin
+owncloud_add_test(AccountFoldersController)
+# it shows widgets and message boxes: never on the screen
+set_property(TEST AccountFoldersControllerTest APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+if(APPLE AND BUILD_FILE_PROVIDER)
+    # with the option the File Provider cases must run, not skip
+    add_dependencies(AccountFoldersControllerTest vfs_macfileprovider)
+    target_compile_definitions(AccountFoldersControllerTest PRIVATE OC_TEST_EXPECTS_FILE_PROVIDER)
+endif()
+
 add_subdirectory(modeltests)
 
 if(WIN32)
