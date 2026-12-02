@@ -437,3 +437,130 @@ Owns `test/fileprovider/**`. `owncloud-fpprobe --fake-server`: real DomainContro
 ### Orchestrator decisions (Wave 3)
 - conflictpolicy: two directories with the same name adopt the server item (merge) with or without mayAlreadyExist; files keep §4.7; a type mismatch stays a collision.
 - Test hygiene: `OWNCLOUD_DISABLE_FAVLINKS` (set by testutilsloader) makes Utility::setupFavLink a no-op so unit tests never touch the user's Finder sidebar.
+
+## Live Gate L1 result and Wave 4 final briefs
+
+Tip at the time of writing: `fb7a0a23c` (Wave 3 fully merged). L1 report: `scratchpad/fp/l1-run1/report.txt`.
+`MAC` = `src/plugins/vfs/mac`, `EXT` = `shell_integration/MacOSX/OwnCloudFileProvider`. BUILD / TEST / OFF / XCT shorthand as in the Wave 2 briefs.
+
+### L1 verdicts that touch a design decision
+
+| L1 answer | Verdict |
+|---|---|
+| Q2: `currentSyncAnchor` is asked before the working-set enumeration | Closes the residual risk of the keyset-paging ruling. No change to `currentSyncAnchor`; the `startSeq` signal on the last page stays as a cheap safety net. |
+| Q3: fileproviderd never called `enumerateChanges` on a folder container | The "non-working-set container replies SyncAnchorExpired" rule stays; it is unreachable in practice and harmless. Signalling the working set only is confirmed as sufficient. |
+| Q4: dial and hello work with `isRestricted = true` | Stays `true`. The URL route is gone for good. |
+| Q1: 5,000 entries, backend 300 ms, worst main-thread stall 279 ms | Backend stays on the GUI thread (plan risk 4 accepted). Re-measure at the final gate with writes and pinning active. |
+| Q5: quit, offline reads, relaunch | Lifecycle design confirmed. |
+| Q6: self-registration | Confirmed. `install_dev.sh --register` remains a convenience only. |
+| Q8, Q9: read-only domain refuses xattr, tag and write attempts cleanly | Nothing to change now. The stored-versus-discarded field rule (`remainingFields` always 0, unstored fields discarded) is kept for Wave 4 and must be re-tested once writable (L2 question 6). |
+| Q7: eviction not tested (`fileproviderctl` has no `evict` here) | Open. W4-D adds a probe `evict` command; L2 answers it. |
+| Settings entry shows "owncloud-dev" | Cosmetic. L2 records the name after the `CFBundleName` change. |
+
+No transport, schema or protocol change follows from L1.
+
+### Wave 4: five packages, all can start now
+
+Ownership is disjoint. Nothing in this wave depends on another package of this wave at compile time.
+Common rules as before: read the binding rulings above; never launch a stock-identity app; report unplanned file names.
+
+#### W4-A Backend writes
+
+Owns: `MAC/spacebackend.{h,cpp}`, `MAC/remotechangescanner.{h,cpp}`, `MAC/itemconversion.{h,cpp}`, `MAC/test/testspacebackend.cpp`, `MAC/test/testremotechangescanner.cpp`, `MAC/test/testitemconversion.cpp`, `MAC/test/testfpintegration.cpp`.
+Read: plan §4.5, §4.7; `conflictpolicy.h`, `transfermanager.h` (upload); the W3-C review rulings; ruling 12 (depth-0 PROPFIND after upload).
+
+- `writable()` returns true. Capabilities come from `perms` through the existing `toItem`.
+- `createItem`, folder: `MkColJob`, then a depth-0 listing, upsert, reply `toItem`. Same-name directory already on the server: adopt it (orchestrator decision, Wave 3).
+- `createItem`, file: `isExcludedName` → `ExcludedFromSync`. Otherwise `TransferManager::upload` without `If-Match`, then depth-0 listing, upsert, reply. Name collision: the conflictpolicy decision (adopt when `mayAlreadyExist` or size and checksum match, else `FilenameCollision` carrying the server item).
+- `createItem` with `mayAlreadyExist`, no contents, non-directory, and no server item of that name: complete with no error and an `Item` with an empty id ("not matched").
+- `modifyItem`, contents: upload with `If-Match: <stored etag>`. On 412: with `failOnConflict` reply `VersionConflict`; otherwise upload the local content as a sibling named by `conflictFileName`, then reply with the server's current item for the original id and `shouldFetchContent = true`. On 404 or 409: re-create under the parent if it exists, else `NoSuchItem` with `missingId` = the parent.
+- `modifyItem`, rename or reparent: `MoveJob` (destination = full URL path, see recon). Cross-Space moves never arrive (DomainController refuses them). Combined rename plus content change: move first, then upload.
+- `modifyItem`, `contentModificationDate` only: store `mtime`, no server call. All other unstored fields are accepted and discarded; `remainingFields` is 0.
+- `deleteItem`: `DeleteJob`; 404 is success. File whose stored etag differs from `baseVersion`: reply `DeletionRejected` with the current item. Directory without the recursive option and with live stored children: `DirectoryNotEmpty`. Tombstone on success.
+- After every successful write: upsert the server's row from a depth-0 listing (ruling 12). If that listing fails, reply from the reply headers with an empty checksum.
+- Quota 507 → `InsufficientQuota`; 403 → `NotPermitted`.
+- Going not-Online aborts in-flight listings and transfers of the Space (completions get `ServerUnreachable`, or `NotAuthenticated` for SignedOut).
+- A request for a Space whose `start()` has not finished keeps replying `ServerUnreachable`; the system retries (accepted).
+- Update `testRequestsWaitForTheStart` and any other test pinning `NotPermitted` writes.
+
+Exit: `TEST -R "SpaceBackend|RemoteChangeScanner|FpIntegration|ItemConversion"`, full TEST, OFF.
+Test-engineer (FakeAM with `setHonourIfMatch(true)`): every row of plan §4.5 and §4.7; headers (`If-Match` on edits only, `X-OC-Mtime`, `OC-Checksum`); upload then scan yields zero change events; unmatched `mayAlreadyExist`; delete 404; `DeletionRejected`; `DirectoryNotEmpty`; excluded names; 507; rename plus edit in one call; descriptors closed on every path; abort on Offline; invariant "never two live rows with the same (parent, name)" after every scenario.
+
+#### W4-B Status and lifecycle
+
+Owns: `MAC/domaincontroller.{h,cpp}`, `MAC/vfs_mac.{h,cpp}`, `src/gui/folder.{h,cpp}`, `MAC/test/testdomaincontroller.cpp`, `MAC/test/testvfsmac.cpp`, `test/testfoldermanfileprovider.cpp`.
+Read: plan §2.1 "App not running", §4.8; `fileproviderhost.h` (`domainUserEnabled`, `domainUserEnabledChanged`, `openProviderSettings`); `vfs.h` (`HostState`, `BackendState::DisabledByUser`).
+
+- `Folder` pushes `Vfs::setHostState`: Paused when the folder is paused; SignedOut when the account state is signed out or needs credentials; Offline when the account is not connected; Online otherwise. Push on every change of account state or pause, and once after `started()`. Nothing calls `setHostState` today.
+- `Folder` maps `backendStateChanged` into its engine-less sync state: Idle and Busy → Success; Offline → the closest existing offline or unavailable status with a message; Error → Error with the message; DisabledByUser → Error with "Switched off in System Settings". Pause and unavailability keep precedence (extend `updateEngineLessSyncState`). Report which `SyncResult` statuses you used.
+- `VfsMac::openProviderSettings()` forwards to the host.
+- `DomainController`: call `domainUserEnabled` after every successful `addDomain`; on disabled emit `spaceStateChanged(…, DisabledByUser, …)` for every Space; on `domainUserEnabledChanged(true)`: `reconnectDomain()`, signal the working set, `requestScan()` on every Space.
+- SignedOut: every Space gets the state (requests reply `NotAuthenticated`), then `disconnectDomain("Signed out of <host>", temporary = true)`. Back to Online: `reconnectDomain()`, `signalErrorResolved(NotAuthenticated)` and `(ServerUnreachable)`, forced scan.
+- Paused: per Space only; the domain stays connected.
+- Retry a pending `start()` also on `SpacesManager::spaceAdded` and `ready`, not only on the 30 s timer.
+- Quit and relaunch sequences stay as merged; add no second disconnect.
+
+Exit: `TEST -R "DomainController|VfsMac|FolderManFileProvider"`, full TEST, OFF.
+Test-engineer: each row of plan §4.8 against loopback-host call logs; the HostState pushed for each account and pause combination; state mapping with precedence; disabled then enabled; sign-out then sign-in order of host calls; a paused Space does not disconnect the domain; start retried on `spaceAdded`; classic folders never receive `setHostState` side effects.
+
+#### W4-C TUS extraction (libsync)
+
+Owns: `src/libsync/tusuploadjob.{h,cpp}` (new), `src/libsync/propagateuploadtus.{h,cpp}`, `src/libsync/CMakeLists.txt`, `test/testtusuploadjob.cpp` (new), `test/CMakeLists.txt`, `test/testutils/syncenginetestutils.{h,cpp}` (only if the fake lacks TUS verbs).
+Read: plan Phase 5; recon-macos TUS note; `propagateuploadtus.cpp`.
+
+- `TusUploadJob(Account*, const QUrl &davUrl, const QString &relPath, std::unique_ptr<QIODevice>, qint64 size, qint64 mtime, const QByteArray &checksumHeader, QObject *parent)`, exported. Creation-with-upload POST, PATCH chunks limited by `tusSupport().max_chunk_size`, HEAD to resume from a given `Location` (`setResumeUrl(QUrl)`, `uploadUrl()`, `offset()`), signals `progress(qint64, qint64)` and `finished`, accessors for etag, file id and HTTP status, `abort()`.
+- `PropagateUploadFileTUS` uses it; one implementation only.
+
+Exit: full TEST and OFF with the existing upload tests unchanged; `TEST -R TusUploadJob`.
+Test-engineer: create plus chunked upload; resume from a stored URL and offset after a dropped PATCH; server-reported offset mismatch; abort; headers and metadata identical to the old implementation (golden comparison against the pre-refactor requests).
+
+#### W4-D Extension pinning, eviction probe, L2 gate script
+
+Owns: `EXT/FileProviderExt/**`, `EXT/FileProviderExtTests/**`, `test/fileprovider/**`.
+Read: plan §2.6, §4.6; L1 answers Q7 to Q9.
+
+- Extension: `NSFileProviderCustomAction` ("Always Keep Downloaded" and its inverse, forwarded with `performActionWithIdentifier:onItemsWithIdentifiers:`), `NSFileProviderItemDecorating` badge for `pinned`, `Info.plist` action and decoration entries (activation rules on the item's pinned state), `contentPolicy` from the dictionary, `materializedItemsDidChange` enumerating `enumeratorForMaterializedItems()` and sending ids in batches of 500 with `isLastBatch`.
+- The backend replies `Unsupported` to `performAction` until Wave 5; the extension must surface that as a clean error.
+- Probe: control commands `evict <path>` (`evictItem`), `download <path>` (`requestDownload`), `pin <path>` and `unpin <path>` (direct `performAction` on the backend), `materialized` (dump the store's materialised ids).
+- `live_gate_l2.sh`: the write and lifecycle matrix below, same guards and timeouts as L1. Keep `test_live_gate_l1_logic.sh` style checks for its parsing logic.
+
+Exit: XCT; BUILD; `test_dev_packaging.sh`; `live_gate_l2.sh --dry-run`.
+Test-engineer: action identifiers and forwarding; decoration only when pinned; policy mapping; materialised batching (0, 1, 500, 501 items); `Unsupported` handling.
+
+#### W4-E Mode switching and provider-settings button
+
+Owns: `src/gui/folderman.{h,cpp}`, `src/gui/FoldersGui/**`, `src/gui/folderwizard/**`, `src/gui/newaccountwizard/**` (only if needed), a new `test/testfileprovidermodeswitch.cpp` registered by handing the CMake line to the orchestrator (W4-C owns `test/CMakeLists.txt`).
+Read: plan §2.7; the W2-D ruling (per-account key, no mixed accounts); `Folder::userVisiblePath()`.
+
+- Account-level switch only. "Use virtual files for this account" (classic → File Provider): every folder idle and fully synced, else refuse with a message; confirm; remove each classic folder keeping its files on disk; `setAccountUsesFileProvider(true)`; add a File Provider folder per Space; tell the user the old directory is now an unsynced copy.
+- "Stop using virtual files" (File Provider → classic): confirm with the warning that downloads are removed and unsynced edits are preserved by the system; remove every File Provider folder (the last one removes the domain); `setAccountUsesFileProvider(false)`; create classic folders under the default sync root through the existing initial-folder path; show the preserved-data location if the plugin logged one.
+- Offered only when `preferredVfsModeForNewFolders() == MacFileProvider` (or the account already uses it).
+- Folder row: when the folder's `Vfs::backendStateChanged` reports `DisabledByUser`, show a button "Open System Settings" calling `folder->vfs().openProviderSettings()`. Track the state by connecting to the signal; do not depend on W4-B's Folder changes.
+
+Exit: BUILD, TEST, OFF.
+Test-engineer (loopback host): both directions end with the right folder modes, key state and no leftover stub or domain; refusal when a classic folder is busy or has errors; classic files untouched after switching; a failure halfway (one Space fails to add) leaves a consistent account and is reported; nothing offered when the plugin is absent; no mixed account reachable.
+
+### Live Gate L2 (after Wave 4 merges; branded build from /Applications)
+
+Run with the fake-server probe, then once by hand against local oCIS for the items marked (oCIS).
+
+1. Create, edit, rename, move and delete from the shell reach the server; each ends with no pending item after 15 s.
+2. Conflict: remote edit plus local edit yields a conflict copy on the server, the original converges to the server version, and no data is lost.
+3. Safe-save by a real application (TextEdit via `osascript`, and one Office or iWork document if installed) round-trips without temp files left on the server (oCIS).
+4. Name collision on create; excluded names (`.DS_Store`) stay local; quota error surfaces.
+5. Delete of a remotely changed file is rejected and the server version reappears.
+6. xattr and Finder-tag writes on a writable item: do they stick locally, do they loop, how many `modifyItem` calls arrive? This decides whether any unstored field must be persisted.
+7. Eviction through the probe `evict` command, then re-fetch (closes L1 Q7); `materialized` reflects both.
+8. Pin action appears in the Finder menu definition (plist check) and replies cleanly while the backend is still unsupported.
+9. Sign-out and sign-in (probe `offline` / `online` plus a SignedOut command): Finder-visible state, requests fail fast, recovery without action.
+10. Pause of one Space leaves the other usable.
+11. Provider switched off in System Settings: state reported as DisabledByUser; switching on recovers. (Manual toggle by the user.)
+12. Mode switch both ways on a real account (oCIS): classic files kept, domain removed with the preserved-data location reported.
+13. Main-thread stall and wall time for the 5,000-entry folder and for 200 small uploads.
+14. Settings entry name and the "not running" text in Finder (manual observation).
+
+### Notes carried to Wave 5
+
+- W5-A backend pinning and materialised tracking; W5-B TUS in `TransferManager` using `TusUploadJob`, upload-resume rows in the store (schema v2).
+- W5-C CI: a job variant with a dummy team id so `skipPeerRequirement` regressions are caught; macOS-only guards for the live-gate logic test; `AppConfigTest::testConfigPath` made branding-independent or skipped in branded builds.
+- Deliberately not doing, added: package upload; per-Space (mixed) virtual-files accounts; progress display for backend Busy state.
