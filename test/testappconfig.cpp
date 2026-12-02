@@ -3,8 +3,11 @@
 #include <QtTest>
 
 #include "common/utility.h"
+#include "config.h"
 #include "libsync/config/appconfig.h"
 #include "libsync/owncloudtheme.h"
+
+#include <string_view>
 
 static const std::string_view iniData{
     "[Setup]\n"
@@ -54,6 +57,19 @@ class TestAppConfig : public QObject
 private Q_SLOTS:
     void testConfigPath()
     {
+        // the names come from the build's branding (OWNCLOUD.cmake, or an OEM.cmake), so a branded build passes too
+        auto t = OCC::ownCloudTheme();
+        QCOMPARE(OCC::AppConfig::configPath(QOperatingSystemVersion::Windows, t),
+            QStringLiteral("HKEY_LOCAL_MACHINE\\Software\\Policies\\" APPLICATION_VENDOR "\\" APPLICATION_NAME));
+        QCOMPARE(OCC::AppConfig::configPath(QOperatingSystemVersion::MacOS, t), QStringLiteral("/Library/Preferences/" APPLICATION_REV_DOMAIN "/" APPLICATION_SHORTNAME ".ini"));
+        QCOMPARE(OCC::AppConfig::configPath(QOperatingSystemVersion::Unknown, t), QStringLiteral("/etc/" APPLICATION_SHORTNAME "/" APPLICATION_SHORTNAME ".ini"));
+    }
+
+    void testConfigPathStock()
+    {
+        if (std::string_view(APPLICATION_REV_DOMAIN) != "com.owncloud.desktopclient") {
+            QSKIP("A branded build: the stock ownCloud paths don't apply");
+        }
         auto t = OCC::ownCloudTheme();
         QCOMPARE(OCC::AppConfig::configPath(QOperatingSystemVersion::Windows, t), QString("HKEY_LOCAL_MACHINE\\Software\\Policies\\ownCloud\\ownCloud"));
         QCOMPARE(OCC::AppConfig::configPath(QOperatingSystemVersion::MacOS, t), QString("/Library/Preferences/com.owncloud.desktopclient/ownCloud.ini"));
