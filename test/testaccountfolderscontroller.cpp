@@ -1886,6 +1886,122 @@ private Q_SLOTS:
         accounts.clear();
         QTest::qWait(20);
     }
+
+    // The availability shown is reused for availabilityCacheTime, but not past the end of a "Free up space" that failed for some
+    // of the files: others were removed, so what is downloaded changed (the cache time is far longer than the test)
+    void testEvictionFailureRefreshesAvailability()
+    {
+#ifndef OC_TEST_EXPECTS_FILE_PROVIDER
+        QSKIP("the test needs the macOS File Provider plugin's classes (BUILD_FILE_PROVIDER)");
+#else
+        FolderMan *folderMan = TestUtils::folderMan();
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeFileProviderAccount(accountState, {QStringLiteral("space-a")}, /*refuseSpaces=*/false, /*connect=*/true,
+            {QStringLiteral("space-a/a.txt"), QStringLiteral("space-a/b.txt")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
+        QTRY_VERIFY(folder->vfs().availability(QString()));
+        const auto cacheTime = AccountFoldersController::availabilityCacheTime;
+        AccountFoldersController::availabilityCacheTime = std::chrono::hours(1);
+        auto restoreCacheTime = qScopeGuard([cacheTime] { AccountFoldersController::availabilityCacheTime = cacheTime; });
+
+        const QStringList files = materializeSpaceFiles(folder);
+        QCOMPARE(files.size(), 2);
+        Page page(accountState.get());
+        QVERIFY(page.select(folder));
+        auto *availability = page.action(QStringLiteral("availabilityAction"));
+        const QString downloaded = Utility::enumToDisplayName(*folder->vfs().availability(QString()));
+        QVERIFY(downloaded != Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
+        QCOMPARE(availability->text(), downloaded);
+
+        // the files go from this computer (the system tells the extension) and some removal fails (the plugin reports it): the
+        // text is the same until it does
+        auto *backend = domainControllerOf(folder);
+        QVERIFY(backend);
+        backend->materializedItemsChanged({}, /*isLastBatch=*/true, [] { });
+        const QString nothing = Utility::enumToDisplayName(*folder->vfs().availability(QString()));
+        QVERIFY(nothing != downloaded);
+        Q_EMIT page.menu()->aboutToShow();
+        QCOMPARE(availability->text(), downloaded);
+
+        QVERIFY(reportEvictionsFailed(folder, folder->spaceId(), QString(), 1));
+        QCOMPARE(page.view.findChildren<QMessageBox *>().size(), 1);
+        Q_EMIT page.menu()->aboutToShow();
+        QCOMPARE(availability->text(), nothing);
+
+        for (auto *box : page.view.findChildren<QMessageBox *>()) {
+            box->close();
+        }
+        QTRY_VERIFY(page.view.findChildren<QMessageBox *>().isEmpty());
+        folderMan->removeFolderFromGui(folder);
+#endif
+    }
+
+    // The edges of availabilityCacheTime: not cached at 0, reused within the time, read again once it is over
+    void testAvailabilityCacheTime()
+    {
+#ifndef OC_TEST_EXPECTS_FILE_PROVIDER
+        QSKIP("the test needs the macOS File Provider plugin's classes (BUILD_FILE_PROVIDER)");
+#else
+        FolderMan *folderMan = TestUtils::folderMan();
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeFileProviderAccount(accountState, {QStringLiteral("space-a")}, /*refuseSpaces=*/false, /*connect=*/true,
+            {QStringLiteral("space-a/a.txt"), QStringLiteral("space-a/b.txt")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
+        QTRY_VERIFY(folder->vfs().availability(QString()));
+        const auto cacheTime = AccountFoldersController::availabilityCacheTime;
+        auto restoreCacheTime = qScopeGuard([cacheTime] { AccountFoldersController::availabilityCacheTime = cacheTime; });
+        const auto text = [&] { return Utility::enumToDisplayName(*folder->vfs().availability(QString())); };
+        auto *backend = domainControllerOf(folder);
+        QVERIFY(backend);
+        const QString dehydrated = text();
+
+        // read when the menu is built: only the page's own cache is under test, the folder's states stay as they are
+        const auto shown = [](Page &page) {
+            Q_EMIT page.menu()->aboutToShow();
+            return page.action(QStringLiteral("availabilityAction"))->text();
+        };
+
+        // 0: never reused
+        AccountFoldersController::availabilityCacheTime = std::chrono::milliseconds(0);
+        {
+            Page page(accountState.get());
+            QVERIFY(page.select(folder));
+            QCOMPARE(shown(page), dehydrated);
+            QCOMPARE(materializeSpaceFiles(folder).size(), 2);
+            QVERIFY(text() != dehydrated);
+            QCOMPARE(shown(page), text());
+            backend->materializedItemsChanged({}, /*isLastBatch=*/true, [] { });
+            QCOMPARE(shown(page), dehydrated);
+        }
+
+        // 300 ms: reused within it, read again after it
+        AccountFoldersController::availabilityCacheTime = std::chrono::milliseconds(300);
+        {
+            Page page(accountState.get());
+            QVERIFY(page.select(folder));
+            QCOMPARE(shown(page), dehydrated);
+            QCOMPARE(materializeSpaceFiles(folder).size(), 2);
+            const QString downloaded = text();
+            QVERIFY(downloaded != dehydrated);
+            // well inside the time (the changes above take a few ms)
+            QCOMPARE(shown(page), dehydrated);
+            QTest::qWait(500);
+            QCOMPARE(shown(page), downloaded);
+            // and the new reading is cached again
+            backend->materializedItemsChanged({}, /*isLastBatch=*/true, [] { });
+            QCOMPARE(shown(page), downloaded);
+            QTest::qWait(500);
+            QCOMPARE(shown(page), dehydrated);
+        }
+        folderMan->removeFolderFromGui(folder);
+#endif
+    }
 };
 
 QTEST_MAIN(TestAccountFoldersController)
