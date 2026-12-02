@@ -505,6 +505,9 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
   anything, and where, has not been verified live. Removing one Space while others stay drains
   it for at most `DomainController::drainTimeout()` (2 minutes) and otherwise falls back to
   removing and setting up the whole domain again, which makes the staying Spaces enumerate afresh.
+  The one 2-minute budget covers both the check of the Space's local folder (on a worker thread,
+  never the GUI thread; a folder it can't read counts as holding local-only items) and the wait
+  for the system to hand over the local changes; a check still running at the end falls back too.
 - Preserved-data notices of a removed account are shown on every other account's page; with no
   account left they appear once one is added. Nothing removes the list's entries but "Dismiss"
   (also not removing an account).

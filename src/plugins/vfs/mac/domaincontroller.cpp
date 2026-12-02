@@ -28,8 +28,12 @@
 #include <algorithm>
 #include <limits>
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
 
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -61,6 +65,12 @@ DomainController::HostFactory &hostFactory()
 DomainController::LocalCheckHook &localCheckHook()
 {
     static DomainController::LocalCheckHook hook;
+    return hook;
+}
+
+DomainController::LocalCheckDoneHook &localCheckDoneHook()
+{
+    static DomainController::LocalCheckDoneHook hook;
     return hook;
 }
 
@@ -141,19 +151,58 @@ bool isPackage(const QString &path)
     return package;
 }
 
-/** Why the folder at root (ending with '/') holds something the backend never had, or can't be checked cheaply; empty when nothing
+/// The names in the folder at path ("." and ".." left out); false, with the error, when it can't be opened or read to the end.
+bool folderNames(const QString &path, QStringList *names, QString *error)
+{
+    DIR *dir = ::opendir(QFile::encodeName(path).constData());
+    if (!dir) {
+        *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    while (true) {
+        errno = 0;
+        const dirent *entry = ::readdir(dir);
+        if (!entry) {
+            const int readError = errno;
+            ::closedir(dir);
+            if (readError != 0) {
+                *error = QString::fromLocal8Bit(std::strerror(readError));
+                return false;
+            }
+            return true;
+        }
+        const char *name = entry->d_name;
+        if (std::strcmp(name, ".") != 0 && std::strcmp(name, "..") != 0) {
+            names->append(QFile::decodeName(name));
+        }
+    }
+}
+
+/** Why the folder at root (ending with '/') holds something the backend never had, or can't be checked; empty when nothing
  * (see DomainController's "Removing a Space" (b)).
  *
  * Runs on a worker thread, never on the main thread: looking a name up in a folder of the domain the system hasn't listed makes it
  * ask the extension, which asks the app on its main thread. Metadata only (lstat, the package flag): no file is read, no link
  * followed and no dataless folder entered (dataless: the st_flags bit, SF_DATALESS), so that nothing is downloaded; a dataless
- * root holds nothing that was made here.
+ * root holds nothing that was made here, nor does a root that isn't there (ENOENT, ENOTDIR). Anything that can't be looked at
+ * (another error of the root's lstat, a root that is no folder, a folder that can't be opened or read, an entry whose lstat
+ * fails other than with ENOENT) is a reason: what can't be checked may hold something only this computer has. rootErrno, when
+ * not 0, stands in for the error of the root's lstat (DomainController::setLocalCheckHook()).
  */
-QString localOnlyContentAt(const QString &root, const ExcludedFiles &excludes, int limit, quint32 dataless)
+QString localOnlyContentAt(const QString &root, const ExcludedFiles &excludes, int limit, quint32 dataless, int rootErrno)
 {
     struct stat rootInfo = {};
-    if (::lstat(QFile::encodeName(root.endsWith(QLatin1Char('/')) ? root.chopped(1) : root).constData(), &rootInfo) != 0 || !S_ISDIR(rootInfo.st_mode)) {
-        return {};
+    const int rootStatus = rootErrno ? -1 : ::lstat(QFile::encodeName(root.endsWith(QLatin1Char('/')) ? root.chopped(1) : root).constData(), &rootInfo);
+    if (rootStatus != 0) {
+        const int error = rootErrno ? rootErrno : errno;
+        if (error == ENOENT || error == ENOTDIR) {
+            // not there: nothing was made in it
+            return {};
+        }
+        return QStringLiteral("a Space folder that can't be looked at (%1)").arg(QString::fromLocal8Bit(std::strerror(error)));
+    }
+    if (!S_ISDIR(rootInfo.st_mode)) {
+        return QStringLiteral("a Space folder that is no folder");
     }
     if (rootInfo.st_flags & dataless) {
         // never opened: nothing in it was made here (entering it would make the system list it)
@@ -164,8 +213,12 @@ QString localOnlyContentAt(const QString &root, const ExcludedFiles &excludes, i
     while (!folders.isEmpty()) {
         const QString folder = folders.takeLast();
         // names only, then lstat: no file is read, no link followed
-        const QStringList names = QDir(root + folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::NoSort);
-        for (const auto &name : names) {
+        QStringList names;
+        QString error;
+        if (!folderNames(root + folder, &names, &error)) {
+            return QStringLiteral("the folder %1, which can't be read (%2)").arg(folder.isEmpty() ? QStringLiteral("/") : folder, error);
+        }
+        for (const auto &name : std::as_const(names)) {
             if (++entries > limit) {
                 return QStringLiteral("more than %1 local entries to check").arg(limit);
             }
@@ -173,7 +226,11 @@ QString localOnlyContentAt(const QString &root, const ExcludedFiles &excludes, i
             const QString path = root + relPath;
             struct stat info = {};
             if (::lstat(QFile::encodeName(path).constData(), &info) != 0) {
-                continue;
+                if (errno == ENOENT) {
+                    // gone since it was listed
+                    continue;
+                }
+                return QStringLiteral("%1, which can't be looked at (%2)").arg(relPath, QString::fromLocal8Bit(std::strerror(errno)));
             }
             if (S_ISLNK(info.st_mode)) {
                 return QStringLiteral("the symbolic link %1").arg(relPath);
@@ -353,6 +410,11 @@ void DomainController::setLocalCheckLimit(int entries)
 void DomainController::setLocalCheckHook(LocalCheckHook hook)
 {
     localCheckHook() = std::move(hook);
+}
+
+void DomainController::setLocalCheckDoneHook(LocalCheckDoneHook hook)
+{
+    localCheckDoneHook() = std::move(hook);
 }
 
 void DomainController::setDatalessFlag(quint32 flag)
@@ -1041,12 +1103,14 @@ void DomainController::checkLocalContent(const QString &spaceId, quint64 serial,
     const int limit = _localCheckLimit;
     const quint32 dataless = datalessFlag();
     const LocalCheckHook hook = localCheckHook();
+    const LocalCheckDoneHook doneHook = localCheckDoneHook();
     auto localOnly = std::make_shared<QString>();
-    QThread *worker = QThread::create([root, excludes, limit, dataless, hook, localOnly] {
-        if (hook) {
-            hook(root);
+    QThread *worker = QThread::create([root, excludes, limit, dataless, hook, doneHook, localOnly] {
+        const int rootErrno = hook ? hook(root) : 0;
+        *localOnly = localOnlyContentAt(root, *excludes, limit, dataless, rootErrno);
+        if (doneHook) {
+            doneHook(root, *localOnly);
         }
-        *localOnly = localOnlyContentAt(root, *excludes, limit, dataless);
     });
     worker->setObjectName(QStringLiteral("FileProvider local check"));
     // the thread object lives on this thread: both run here once the worker is done; the second not when this controller is gone

@@ -1369,7 +1369,9 @@ private Q_SLOTS:
         folderMan->removeFolderFromGui(folder);
     }
 
-    /// The same at the source: no line of the controller that names userVisiblePath looks at the file system (F1).
+    /** The same at the source: a line of the controller that names userVisiblePath looks at the file system only for a classic folder,
+     * after "isFileProviderFolder ||" (F1).
+     */
     void testNoFileSystemCallOnTheUserVisiblePath()
     {
         QFile source(QStringLiteral(SOURCEDIR "/src/gui/FoldersGui/accountfolderscontroller.cpp"));
@@ -1377,15 +1379,49 @@ private Q_SLOTS:
         const QStringList lines = QString::fromUtf8(source.readAll()).split(QLatin1Char('\n'));
         static const QRegularExpression fileSystemCall(QStringLiteral(R"(QFileInfo|QDir\b|QFile\b|::exists\(|\.exists\(|isDir\(|::l?stat\()"));
         int named = 0;
+        int guarded = 0;
         for (int i = 0; i < lines.size(); ++i) {
-            if (!lines.at(i).contains(QLatin1String("userVisiblePath"))) {
+            const QString &line = lines.at(i);
+            if (!line.contains(QLatin1String("userVisiblePath"))) {
                 continue;
             }
             ++named;
-            QVERIFY2(!fileSystemCall.match(lines.at(i)).hasMatch(), qPrintable(QStringLiteral("line %1: %2").arg(i + 1).arg(lines.at(i).trimmed())));
+            const auto call = fileSystemCall.match(line);
+            if (!call.hasMatch()) {
+                continue;
+            }
+            const qsizetype guard = line.indexOf(QLatin1String("isFileProviderFolder || "));
+            QVERIFY2(guard >= 0 && guard < call.capturedStart(), qPrintable(QStringLiteral("line %1: %2").arg(i + 1).arg(line.trimmed())));
+            ++guarded;
         }
-        // the check looks at something: updateActions() and onShowInSystemFolder() use it
+        // the check looks at something: updateActions() and onShowInSystemFolder() use it, each with the classic folders' look
         QVERIFY(named >= 4);
+        QCOMPARE(guarded, 2);
+    }
+
+    /// A classic folder's "Show in file manager" still wants the folder on disk: a folder that is gone isn't offered.
+    void testShowInFileManagerOfAClassicFolderWantsItOnDisk()
+    {
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto accountState = createDummyAccount();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        Folder *classic = folderMan->addFolder(accountState.get(), TestUtils::createDummyFolderDefinition(accountState->account(), dir.path()));
+        QVERIFY(classic);
+        QTRY_VERIFY(classic->isReady());
+
+        Page page(accountState.get());
+        QVERIFY(page.select(classic));
+        auto *show = page.action(QStringLiteral("showInFileSystemAction"));
+        QVERIFY(show);
+        QVERIFY(show->isEnabled());
+
+        QVERIFY(dir.remove());
+        QVERIFY(!QFileInfo::exists(classic->userVisiblePath()));
+        QVERIFY(page.select(classic));
+        QVERIFY(!show->isEnabled());
+
+        folderMan->removeFolderFromGui(classic);
     }
 
     // "Always keep downloaded" and "Free up space" on the Space's root, with its availability

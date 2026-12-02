@@ -596,12 +596,13 @@ void AccountFoldersController::updateActions()
     // furthermore, we do need to disable if the current folder selection
     // is empty so it's actually a key part of the evaluation for action state here
     // so doing a general if(!_curentFolder) return; handling is not correct
-    // the user visible path of a File Provider folder is empty until its vfs has started. Never look at it on disk here: it is in the
-    // File Provider domain, and a name the system hasn't listed yet makes it ask the extension, which asks this app on this thread
-    const QString userVisiblePath = _currentFolder ? _currentFolder->userVisiblePath() : QString();
-    _showInSystemFolder->setEnabled(!userVisiblePath.isEmpty());
     // a File Provider folder has no subfolder sync, and can't be switched to another vfs mode in place
     const bool isFileProviderFolder = _currentFolder && _currentFolder->definition().virtualFilesMode() == Vfs::MacFileProvider;
+    // the user visible path of a File Provider folder is empty until its vfs has started. Never look at it on disk here: it is in the
+    // File Provider domain, and a name the system hasn't listed yet makes it ask the extension, which asks this app on this thread.
+    // A classic folder's path is an ordinary folder
+    const QString userVisiblePath = _currentFolder ? _currentFolder->userVisiblePath() : QString();
+    _showInSystemFolder->setEnabled(!userVisiblePath.isEmpty() && (isFileProviderFolder || QFileInfo::exists(userVisiblePath)));
 
     const bool disabledByUser = isFileProviderFolder && _currentFolder->backendState() == Vfs::BackendState::DisabledByUser;
     _openProviderSettings->setVisible(disabledByUser);
@@ -671,9 +672,10 @@ void OCC::AccountFoldersController::onShowInSystemFolder()
     if (!_currentFolder)
         return;
 
-    // not looked at on disk (see updateActions()): the file manager runs in a process of its own
+    // a File Provider folder's path is not looked at on disk (see updateActions()): the file manager runs in a process of its own
+    const bool isFileProviderFolder = _currentFolder->definition().virtualFilesMode() == Vfs::MacFileProvider;
     const QString userVisiblePath = _currentFolder->userVisiblePath();
-    if (!userVisiblePath.isEmpty())
+    if (!userVisiblePath.isEmpty() && (isFileProviderFolder || QFileInfo::exists(userVisiblePath)))
         showInFileManager(userVisiblePath);
 }
 

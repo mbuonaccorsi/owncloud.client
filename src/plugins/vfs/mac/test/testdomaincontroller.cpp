@@ -487,6 +487,7 @@ struct HeldLocalCheck
             if (hold) {
                 state->release.acquire();
             }
+            return 0;
         });
     }
     ~HeldLocalCheck()
@@ -511,6 +512,13 @@ struct HeldLocalCheck
 
     std::shared_ptr<State> state;
 };
+
+/// The line calls name (a call, not the function's definition or a comment).
+bool lineCalls(const QString &line, const QString &name)
+{
+    const QString code = line.section(QStringLiteral("//"), 0, 0);
+    return code.contains(name) && !code.trimmed().startsWith(QLatin1Char('*'));
+}
 
 /// The lines of a source file of the plugin.
 QStringList sourceLines(const QString &relPath)
@@ -659,6 +667,7 @@ private Q_SLOTS:
         DomainController::setHostFactory({});
         DomainController::setSpaceServiceFactory({});
         DomainController::setLocalCheckHook({});
+        DomainController::setLocalCheckDoneHook({});
         DomainController::setDatalessFlag(0);
         processDeferredDeletes();
     }
@@ -1289,7 +1298,8 @@ private Q_SLOTS:
         QVERIFY(!lines.isEmpty());
         const auto walk = functionLines(lines, QStringLiteral("QString localOnlyContentAt("));
         const auto package = functionLines(lines, QStringLiteral("bool isPackage("));
-        QVERIFY(walk.first >= 0 && package.first >= 0);
+        const auto names = functionLines(lines, QStringLiteral("bool folderNames("));
+        QVERIFY(walk.first >= 0 && package.first >= 0 && names.first >= 0);
         static const QRegularExpression fileSystem(
             QStringLiteral(R"(QFileInfo|QDir\b|QFile\b|QDirIterator|::exists\(|\.exists\(|isDir\(|::l?stat\(|entryList|isPackage\(|CFURL|::open\(|opendir|getattrlist)"));
         // the controller's own files: the item store's directory and files, the extension in the app bundle
@@ -1298,9 +1308,12 @@ private Q_SLOTS:
             QStringLiteral("QDir().mkpath(dir)"), QStringLiteral("QFile file(path + suffix)"), QStringLiteral("file.exists() && !file.remove()")};
         int walkCalls = 0;
         for (int i = 0; i < lines.size(); ++i) {
-            if ((i >= walk.first && i <= walk.second) || (i >= package.first && i <= package.second)) {
+            if ((i >= walk.first && i <= walk.second) || (i >= package.first && i <= package.second) || (i >= names.first && i <= names.second)) {
                 continue;
             }
+            // the walk's helpers are called only by the walk
+            QVERIFY2(!lineCalls(lines.at(i), QStringLiteral("folderNames(")),
+                qPrintable(QStringLiteral("line %1 lists a folder outside the walk: %2").arg(i + 1).arg(lines.at(i).trimmed())));
             const QString &line = lines.at(i);
             if (line.contains(QLatin1String("localOnlyContentAt("))) {
                 ++walkCalls;
@@ -1363,6 +1376,88 @@ private Q_SLOTS:
         controller->removeSpace(QStringLiteral("space-a"), {});
         QVERIFY(localCheckEnds(controller));
         QCOMPARE(check.roots().size(), 1);
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+    }
+
+    void testWhatCantBeCheckedTakesRuleA_data()
+    {
+        QTest::addColumn<QString>("case_");
+        QTest::addColumn<bool>("drains");
+        QTest::newRow("the Space folder is absent (ENOENT)") << QStringLiteral("ENOENT") << true;
+        QTest::newRow("a path component is no folder (ENOTDIR)") << QStringLiteral("ENOTDIR") << true;
+        QTest::newRow("the Space folder's lstat fails (EIO)") << QStringLiteral("EIO") << false;
+        QTest::newRow("the Space folder's lstat is refused (EACCES)") << QStringLiteral("EACCES") << false;
+        QTest::newRow("the domain root can't be searched (chmod 000)") << QStringLiteral("root-000") << false;
+        QTest::newRow("the Space folder is a file") << QStringLiteral("file") << false;
+        QTest::newRow("the Space folder can't be read (chmod 000)") << QStringLiteral("space-000") << false;
+        QTest::newRow("a subfolder can't be read (chmod 000)") << QStringLiteral("sub-000") << false;
+        QTest::newRow("everything readable") << QStringLiteral("readable") << true;
+    }
+
+    /** Rule (b) only when the check could look at everything: an absent Space folder holds nothing, but any other error of its lstat,
+     * a Space folder that is no folder, or a folder that can't be read may hide what only this computer has → rule (a). The errors
+     * of the lstat are stood in for through the hook (setLocalCheckHook()), the unreadable folders are real (chmod 000).
+     */
+    void testWhatCantBeCheckedTakesRuleA()
+    {
+        QFETCH(QString, case_);
+        QFETCH(bool, drains);
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QDir local(root.path());
+        QString locked;
+        if (case_ == QLatin1String("file")) {
+            QFile file(root.filePath(QStringLiteral("A")));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        } else {
+            QVERIFY(local.mkpath(QStringLiteral("A/sub/deeper")));
+            QFile file(root.filePath(QStringLiteral("A/sub/deeper/report.txt")));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        if (case_ == QLatin1String("root-000")) {
+            locked = root.path();
+        } else if (case_ == QLatin1String("space-000")) {
+            locked = root.filePath(QStringLiteral("A"));
+        } else if (case_ == QLatin1String("sub-000")) {
+            locked = root.filePath(QStringLiteral("A/sub"));
+        }
+        // the permissions come back whatever happens, so that the directory can go
+        const auto restore = qScopeGuard([&] {
+            if (!locked.isEmpty()) {
+                ::chmod(QFile::encodeName(locked).constData(), 0700);
+            }
+        });
+        if (!locked.isEmpty()) {
+            QCOMPARE(::chmod(QFile::encodeName(locked).constData(), 0), 0);
+        }
+        const int injected = case_ == QLatin1String("ENOENT") ? ENOENT
+            : case_ == QLatin1String("ENOTDIR")                ? ENOTDIR
+            : case_ == QLatin1String("EIO")                    ? EIO
+            : case_ == QLatin1String("EACCES")                 ? EACCES
+                                                               : 0;
+        auto answers = std::make_shared<QStringList>();
+        auto mutex = std::make_shared<QMutex>();
+        DomainController::setLocalCheckHook([injected](const QString &) { return injected; });
+        DomainController::setLocalCheckDoneHook([answers, mutex](const QString &, const QString &localOnly) {
+            QMutexLocker lock(mutex.get());
+            answers->append(localOnly);
+        });
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
+        {
+            QMutexLocker lock(mutex.get());
+            QCOMPARE(answers->size(), 1);
+            QCOMPARE(answers->first().isEmpty(), drains);
+        }
         QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
         QVERIFY(controller->store()->space(QStringLiteral("space-b")));

@@ -108,12 +108,13 @@ class FileProviderHost;
  *     drains in flight are covered.
  * (b) When one Space goes and others stay, and its local folder holds nothing the backend never had: the domain stays. The
  *     local folder (under the domain root) is checked first, from metadata only (lstat, the package flag; no file is read or
- *     downloaded, a dataless folder isn't entered, a dataless Space folder holds nothing local): a package, a symbolic link, a
- *     name the backend excludes (.DS_Store aside, which is Finder's own and of no worth), more than setLocalCheckLimit()
- *     entries, or an ExcludedFromSync the Space replied since the app started → (a) for it, as such items exist only on this
- *     computer. The check runs on a worker thread of its own and never on the main thread: a name looked up in a folder the
- *     system hasn't listed makes it ask the extension, which asks this controller, on the main thread. The drain's timeout
- *     runs from the start of the check; a check still running then counts as "can't be checked" → (a). Meanwhile the Space
+ *     downloaded, a dataless folder isn't entered, a dataless or absent Space folder holds nothing local): a package, a symbolic
+ *     link, a name the backend excludes (.DS_Store aside, which is Finder's own and of no worth), more than setLocalCheckLimit()
+ *     entries, anything that can't be looked at (a folder that can't be read, an lstat failing other than for an absent item), or
+ *     an ExcludedFromSync the Space replied since the app started → (a) for it, as such items exist only on this computer. The check runs on a worker thread of its own and never on the main thread: a name looked up in a folder the
+ *     system hasn't listed makes it ask the extension, which asks this controller, on the main thread. One drainTimeout() covers
+ *     the check and the barrier together: it runs from the start of the check, and a check still running then counts as "can't
+ *     be checked" → (a). Meanwhile the Space
  *     counts as draining (removeSpace(), detachSpace() and attachSpace() treat it so). Then the Space drains: its service is
  *     started again from its
  *     SpaceRow (the folder's was stopped), so that what waits for it is uploaded, and the host's barrier
@@ -163,8 +164,10 @@ class DomainController : public QObject, public BackendService
 public:
     using AttachCompletion = std::function<void(const QString &error, const QString &filesystemRoot)>;
     using HostFactory = std::function<FileProviderHost *(const QString &domainId, QObject *parent)>;
-    /// See setLocalCheckHook().
-    using LocalCheckHook = std::function<void(const QString &root)>;
+    /// See setLocalCheckHook(): returns an errno the lstat of root then fails with, 0 for none.
+    using LocalCheckHook = std::function<int(const QString &root)>;
+    /// See setLocalCheckDoneHook().
+    using LocalCheckDoneHook = std::function<void(const QString &root, const QString &localOnly)>;
 
     /// OCFP_PROTOCOL_VERSION (OCFileProviderKeys.h), checked by hello().
     static constexpr qint64 protocolVersion = 1;
@@ -234,7 +237,7 @@ public:
      */
     void setHostState(const QString &spaceId, Vfs::HostState state);
 
-    /// How long a removed Space may drain before the domain is removed for it (see "Removing a Space" (b)); at least 1 ms.
+    /// How long a removed Space may drain, its local check included, before the domain is removed for it (see "Removing a Space" (b)); at least 1 ms.
     std::chrono::milliseconds drainTimeout() const;
     void setDrainTimeout(std::chrono::milliseconds timeout);
     static constexpr std::chrono::milliseconds defaultDrainTimeout = std::chrono::minutes(2);
@@ -259,9 +262,12 @@ public:
     static constexpr int defaultLocalCheckLimit = 20000;
 
     /** For tests: called on the worker thread of each local check of a removed Space (see "Removing a Space" (b)) with the Space's
-     * folder, before the folder is looked at. It may block: the drain's timeout runs meanwhile. Null (the default): nothing.
+     * folder, before the folder is looked at. It may block: the drain's timeout runs meanwhile. An errno it returns stands in for
+     * the error of the folder's lstat (0: the folder is looked at). Null (the default): nothing.
      */
     static void setLocalCheckHook(LocalCheckHook hook);
+    /// For tests: called on the worker thread when a local check is done, with its answer (empty: nothing local). Null: nothing.
+    static void setLocalCheckDoneHook(LocalCheckDoneHook hook);
     /** For tests: the st_flags bit the local check takes for "dataless" (SF_DATALESS by default), so that a test can mark a folder
      * with a flag it may set itself (UF_NODUMP); 0 restores the default.
      */
