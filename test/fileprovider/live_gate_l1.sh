@@ -949,9 +949,15 @@ items_idle="$(since "$mark9b" '^ITEM ' | grep -cF "ITEM id=$report_id " | tr -d 
 modifies="$(count_since "$mark9" '^MODIFY ')"
 note "item(for:) of docs/report.txt (id ${report_id:-unknown}): $items_settle in the ${T_SETTLE}s after the writes, $items_idle in the next ${T_SETTLE}s"
 note "modifyItem calls that reached the backend (info only): $modifies ($(since "$mark9" '^MODIFY ' | sort | uniq -c | sed 's/^ *//' | head -5 | tr '\n' ';'))"
-loop=0; [ "$items_idle" -le "$LOOP_THRESHOLD" ] || loop=1
-check "no retry loop: at most $LOOP_THRESHOLD item(for:) calls for the file while idle ($items_idle)" "$loop"
-answer Q8 "xattr set: exit $xattr_rc, kept: $kept_x; Finder tag set: exit $tag_rc, kept: $kept_t; item(for:) of the file: $items_settle after the writes, $items_idle while idle ($([ "$loop" = 0 ] && echo 'no retry loop' || echo 'RETRY LOOP')); modifyItem calls: $modifies"
+if [ -z "$report_id" ]; then
+    # without the file's id nothing was counted: no claim either way
+    check "retry loop: unknown, the probe gave no id for docs/report.txt (${LINE:-no INFO reply})" 1
+    answer Q8 "xattr set: exit $xattr_rc, kept: $kept_x; Finder tag set: exit $tag_rc, kept: $kept_t; retry loop: unknown (no id for report.txt); modifyItem calls: $modifies"
+else
+    loop=0; [ "$items_idle" -le "$LOOP_THRESHOLD" ] || loop=1
+    check "no retry loop: at most $LOOP_THRESHOLD item(for:) calls for the file while idle ($items_idle)" "$loop"
+    answer Q8 "xattr set: exit $xattr_rc, kept: $kept_x; Finder tag set: exit $tag_rc, kept: $kept_t; item(for:) of the file: $items_settle after the writes, $items_idle while idle ($([ "$loop" = 0 ] && echo 'no retry loop' || echo 'RETRY LOOP')); modifyItem calls: $modifies"
+fi
 if [ "$step_ok" = 1 ]; then result INFO "xattr kept: $kept_x, tag kept: $kept_t, no retry loop ($items_idle item(for:) calls while idle)"; else result FAIL; fi
 
 # ---------------------------------------------------------------------------------------------
