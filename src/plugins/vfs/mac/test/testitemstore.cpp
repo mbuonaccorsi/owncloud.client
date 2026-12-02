@@ -609,6 +609,85 @@ private Q_SLOTS:
         QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
     }
 
+    // A store written by the merged tip (b2eb49f54: schema v1, before the uploads table), as `sqlite3 .dump` printed it: written by
+    // that build's own ItemStore (four items of which one tombstone and one pinned, a Space, change_seq up to 6), not simulated by dropping
+    // the table of a v2 store.
+    void testMigratesAStoreWrittenByTheMergedTip()
+    {
+        static const QByteArray v1Dump[] = {
+            "CREATE TABLE meta (store_uuid TEXT NOT NULL,next_seq INTEGER NOT NULL,schema_version INTEGER NOT NULL,pruned_seq INTEGER NOT NULL DEFAULT 0)",
+            "INSERT INTO meta VALUES('dde4099a-e4df-45de-a72b-d93ed9a88c35',7,1,0)",
+            "CREATE TABLE items (id TEXT PRIMARY KEY NOT NULL,space_id TEXT,parent_id TEXT,name TEXT,is_dir INTEGER NOT NULL DEFAULT 0,size INTEGER NOT NULL "
+            "DEFAULT 0,mtime INTEGER NOT NULL DEFAULT 0,etag TEXT,checksum TEXT,perms TEXT,shared INTEGER NOT NULL DEFAULT 0,children_etag TEXT,materialized "
+            "INTEGER NOT NULL DEFAULT 0,pin INTEGER NOT NULL DEFAULT 0,meta_rev INTEGER NOT NULL DEFAULT 0,change_seq INTEGER NOT NULL DEFAULT 0,deleted "
+            "INTEGER NOT NULL DEFAULT 0)",
+            "INSERT INTO items VALUES('root','space','rootContainer','Personal',1,0,0,'e-root','','RDNVCK',0,NULL,0,0,0,1,0)",
+            "INSERT INTO items VALUES('docs','space','root','docs',1,0,0,'e-docs','','RDNVCK',0,NULL,0,0,0,2,0)",
+            "INSERT INTO items VALUES('big','space','docs','big.bin',0,123456,1700000000,'e-big','SHA1:abc','RDNVW',0,NULL,0,1,1,5,0)",
+            "INSERT INTO items VALUES('gone','space','docs','gone.txt',0,123456,1700000000,'e-big','SHA1:abc','RDNVW',0,NULL,0,0,0,6,1)",
+            "CREATE TABLE spaces (space_id TEXT PRIMARY KEY NOT NULL,root_item_id TEXT,dav_url TEXT,folder_name TEXT,last_root_etag TEXT)",
+            "INSERT INTO spaces VALUES('space','root','https://cloud.example/dav/spaces/space','Personal','e-root')",
+            "CREATE INDEX items_parent_name ON items (parent_id, name)",
+            "CREATE INDEX items_parent_id ON items (parent_id, id)",
+            "CREATE INDEX items_change_seq ON items (change_seq)",
+            "CREATE INDEX items_space ON items (space_id)",
+        };
+        const QString uuid = QStringLiteral("dde4099a-e4df-45de-a72b-d93ed9a88c35");
+        // the schema a fresh store of this build has, to compare the migrated one with
+        const auto schemaOf = [this] { return rawQuery(dbPath(), "SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master ORDER BY name)"); };
+        const QString fresh = schemaOf();
+        _store->close();
+        for (const char *suffix : {"", "-wal", "-shm"}) {
+            QFile::remove(dbPath() + QLatin1String(suffix));
+        }
+        for (const auto &sql : v1Dump) {
+            QCOMPARE(rawQuery(dbPath(), sql), QString());
+        }
+        QCOMPARE(rawQuery(dbPath(), "SELECT COUNT(*) FROM sqlite_master WHERE name = 'uploads'"), QStringLiteral("0"));
+
+        const auto opened = _store->open(dbPath());
+        QVERIFY2(opened, opened ? "" : qPrintable(opened.error()));
+        QVERIFY(!_store->isFresh());
+        QCOMPARE(_store->storeUuid(), uuid);
+        // nothing wire-visible changed: the sequence goes on from where the old build left it
+        QCOMPARE(_store->currentSeq(), 6);
+        QCOMPARE(_store->currentAnchor(), uuid.toUtf8() + "|6");
+        QVERIFY(!_store->changesSince(uuid.toUtf8() + "|2", 10).expired);
+        QCOMPARE(rawQuery(dbPath(), "SELECT schema_version FROM meta"), QStringLiteral("2"));
+
+        const auto big = _store->item(QStringLiteral("big"));
+        QVERIFY(big);
+        QCOMPARE(big->size, 123456);
+        QCOMPARE(big->mtime, 1700000000);
+        QCOMPARE(big->checksum, QByteArrayLiteral("SHA1:abc"));
+        QCOMPARE(big->pin, PinState::AlwaysLocal);
+        QCOMPARE(big->changeSeq, 5);
+        QVERIFY(!_store->item(QStringLiteral("gone")));
+        const auto gone = _store->item(QStringLiteral("gone"), /*includeDeleted=*/true);
+        QVERIFY(gone && gone->deleted);
+        const auto space = _store->space(QStringLiteral("space"));
+        QVERIFY(space);
+        QCOMPARE(space->lastRootEtag, QStringLiteral("e-root"));
+        QCOMPARE(space->davUrl.toString(), QStringLiteral("https://cloud.example/dav/spaces/space"));
+        QCOMPARE(_store->childByName(QStringLiteral("docs"), QStringLiteral("big.bin"))->id, QStringLiteral("big"));
+
+        // the schema is the one a fresh store has: the migration and createSchema() agree
+        QCOMPARE(schemaOf(), fresh);
+
+        // the new table works, a new change takes the next number, and the next open changes nothing
+        auto upload = makeUpload(QStringLiteral("space"), QStringLiteral("docs"), QStringLiteral("big.bin"));
+        QVERIFY(_store->saveUpload(upload));
+        StoredItem item = makeItem(QStringLiteral("new"), QStringLiteral("docs"), QStringLiteral("new.txt"), false, QStringLiteral("space"));
+        QCOMPARE(_store->upsert(item), 7);
+        _store->close();
+        QVERIFY(_store->open(dbPath()));
+        QVERIFY(!_store->isFresh());
+        QCOMPARE(_store->storeUuid(), uuid);
+        QCOMPARE(_store->currentSeq(), 7);
+        QVERIFY(_store->upload(QStringLiteral("space"), QStringLiteral("docs"), QStringLiteral("big.bin")));
+        QCOMPARE(schemaOf(), fresh);
+    }
+
     // a migration that fails is an error that deletes nothing and leaves the version alone
     void testFailedMigrationDeletesNothing()
     {
