@@ -43,6 +43,8 @@ namespace {
 const char testRootEnv[] = "OWNCLOUD_FILEPROVIDER_TEST_ROOT";
 /// Set for the child process of testHostTeardownRace(): TestXpcAdapter::initMain() runs the teardown rounds instead of the tests.
 const char teardownChildEnv[] = "OCFP_TEST_TEARDOWN_CHILD";
+/// Set for the child process of testPostToMainThreadRacesApplicationDestruction().
+const char postRaceChildEnv[] = "OCFP_TEST_POST_RACE_CHILD";
 
 /// Records every call and whether it arrived on the main thread; replies with error/item, or holds the replies.
 class FakeBackend : public BackendService
@@ -503,6 +505,51 @@ void postDomainDidChange()
     [[NSNotificationCenter defaultCenter] postNotificationName:NSFileProviderDomainDidChange object:nil];
 }
 
+/// A bundle with Info.plist (CFBundleIdentifier id) and, with extension, Contents/PlugIns/FileProviderExt.appex.
+void makeBundle(const QString &path, const QString &id, bool extension)
+{
+    QDir().mkpath(path + QStringLiteral("/Contents"));
+    const QString plistPath = path + QStringLiteral("/Contents/Info.plist");
+    NSURL *plist = [NSURL fileURLWithPath:plistPath.toNSString()];
+    [@{@"CFBundleIdentifier" : id.toNSString()} writeToURL:plist error:nil];
+    if (extension) {
+        QDir().mkpath(path + QStringLiteral("/Contents/PlugIns/FileProviderExt.appex/Contents"));
+    }
+}
+
+/// What the child of testPostToMainThreadRacesApplicationDestruction() counts.
+struct PostRaceCounts
+{
+    std::atomic<long> posted{0};
+    std::atomic<long> delivered{0};
+    std::atomic<long> dropped{0};
+    /// posts made after the application's destructor returned
+    std::atomic<long> late{0};
+    /// late posts whose call was still alive when postToMainThread() returned
+    std::atomic<long> lateKept{0};
+    /// late posts that ran anyway
+    std::atomic<long> lateDelivered{0};
+};
+
+PostRaceCounts &postRaceCounts()
+{
+    static PostRaceCounts counts;
+    return counts;
+}
+
+/// A posted call's token: counts as dropped when destroyed without having run.
+struct PostProbe
+{
+    bool ran = false;
+    bool late = false;
+    ~PostProbe()
+    {
+        if (!ran) {
+            ++postRaceCounts().dropped;
+        }
+    }
+};
+
 class TestXpcAdapter : public QObject
 {
     Q_OBJECT
@@ -530,6 +577,9 @@ public:
     {
         if (qEnvironmentVariableIsSet(teardownChildEnv)) {
             std::exit(teardownChild());
+        }
+        if (qEnvironmentVariableIsSet(postRaceChildEnv)) {
+            std::exit(postRaceChild());
         }
     }
 
@@ -589,6 +639,69 @@ public:
         const long whileHeld = state.token.use_count();
         app.reset();
         std::printf("TEARDOWN held=%ld after=%ld\n", whileHeld, state.useCountAfterReply);
+        std::fflush(stdout);
+        return 0;
+    }
+
+
+    /** GCD threads post to the main thread without pause while the application is destroyed under
+     * them, after the number of milliseconds in the environment variable. Nothing may crash; what is
+     * posted after the destructor returned must be dropped at once (the call destroyed before
+     * postToMainThread() returns, never run). Prints the counts. One application per process: the test
+     * utilities' startup function doesn't survive a second one.
+     */
+    static int postRaceChild()
+    {
+        constexpr int threads = 4;
+        auto &counts = postRaceCounts();
+        {
+            int argc = 1;
+            char name[] = "postrace";
+            char *argv[] = {name, nullptr};
+            auto app = std::make_unique<QCoreApplication>(argc, argv);
+
+            auto gone = std::make_shared<std::atomic<bool>>(false);
+            auto stop = std::make_shared<std::atomic<bool>>(false);
+            dispatch_group_t group = dispatch_group_create();
+            for (int i = 0; i < threads; ++i) {
+                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    while (!stop->load()) {
+                        const bool wasGone = gone->load();
+                        auto probe = std::make_shared<PostProbe>();
+                        probe->late = wasGone;
+                        std::weak_ptr<PostProbe> watch = probe;
+                        ++counts.posted;
+                        postToMainThread([probe = std::move(probe)] {
+                            probe->ran = true;
+                            ++postRaceCounts().delivered;
+                            if (probe->late) {
+                                ++postRaceCounts().lateDelivered;
+                            }
+                        });
+                        if (wasGone) {
+                            ++counts.late;
+                            if (!watch.expired()) {
+                                ++counts.lateKept;
+                            }
+                        }
+                    }
+                });
+            }
+            // deliver for a while, then pull the application away
+            QElapsedTimer timer;
+            timer.start();
+            const int busyMs = qEnvironmentVariableIntValue(postRaceChildEnv) - 1;
+            while (timer.elapsed() < busyMs) {
+                app->processEvents();
+            }
+            app.reset();
+            *gone = true;
+            usleep(1000);
+            *stop = true;
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        }
+        std::printf("POSTRACE posted=%ld delivered=%ld dropped=%ld late=%ld lateKept=%ld lateDelivered=%ld\n", counts.posted.load(), counts.delivered.load(),
+            counts.dropped.load(), counts.late.load(), counts.lateKept.load(), counts.lateDelivered.load());
         std::fflush(stdout);
         return 0;
     }
@@ -2429,6 +2542,287 @@ private Q_SLOTS:
         QVERIFY(olderOn->enabled);
         QTest::qWait(100);
         QCOMPARE(changed.count(), 1);
+    }
+
+    void testHostRegistrationMatrix_data()
+    {
+        QTest::addColumn<QString>("bundleId");
+        QTest::addColumn<QString>("location");
+        QTest::addColumn<bool>("appex");
+        QTest::addColumn<QString>("error");
+        const QStringList ids = {QStringLiteral("com.owncloud.desktopclient"), QStringLiteral("com.example.dev")};
+        const QStringList locations = {QStringLiteral("Applications"), QStringLiteral("home Applications"), QStringLiteral("build dir"),
+            QStringLiteral("translocated"), QStringLiteral("symlink in Applications to build dir"), QStringLiteral("sibling with the name prefix")};
+        const QStringList errors = {QStringLiteral("none"), QStringLiteral("-2001"), QStringLiteral("-2014"), QStringLiteral("-2014 underlying"),
+            QStringLiteral("-2002"), QStringLiteral("-2014 in another domain"), QStringLiteral("other")};
+        for (const QString &id : ids) {
+            for (const QString &location : locations) {
+                for (const bool appex : {true, false}) {
+                    for (const QString &error : errors) {
+                        QTest::newRow(qPrintable(QStringLiteral("%1 | %2 | %3 | %4").arg(id.endsWith(QLatin1String("desktopclient")) ? QStringLiteral("stock") : QStringLiteral("dev"),
+                                                  location, appex ? QStringLiteral("appex") : QStringLiteral("no appex"), error)))
+                            << id << location << appex << error;
+                    }
+                }
+            }
+        }
+    }
+
+    /** Which commands run and how often addDomain is called, from the bundle id, where the app lies,
+     * whether it has the extension, and how addDomain fails. The oracle is the host's documentation:
+     * pluginkit -a once before the first addDomain, unless there is no extension or it is a stock-id
+     * app that isn't installed; lsregister -f -R, pluginkit -a and one retry only for -2001/-2014
+     * (also underlying) of the File Provider error domain, for an installed app with the extension.
+     */
+    void testHostRegistrationMatrix()
+    {
+        QFETCH(QString, bundleId);
+        QFETCH(QString, location);
+        QFETCH(bool, appex);
+        QFETCH(QString, error);
+
+        SystemFixture system;
+        const QString root = system.bundleDir.path();
+        const QString applications = root + QStringLiteral("/Applications");
+        const QString home = root + QStringLiteral("/home/Applications");
+        QDir().mkpath(applications);
+        QDir().mkpath(home);
+        const QString build = root + QStringLiteral("/build/App.app");
+
+        QString bundle;
+        bool installed = false;
+        if (location == QLatin1String("Applications")) {
+            bundle = applications + QStringLiteral("/App.app");
+            installed = true;
+        } else if (location == QLatin1String("home Applications")) {
+            bundle = home + QStringLiteral("/App.app");
+            installed = true;
+        } else if (location == QLatin1String("build dir")) {
+            bundle = build;
+        } else if (location == QLatin1String("translocated")) {
+            bundle = root + QStringLiteral("/AppTranslocation/0A1B2C3D/d/App.app");
+        } else if (location == QLatin1String("symlink in Applications to build dir")) {
+            makeBundle(build, bundleId, appex);
+            bundle = applications + QStringLiteral("/App.app");
+            QVERIFY(QFile::link(build, bundle));
+        } else {
+            QCOMPARE(location, QStringLiteral("sibling with the name prefix"));
+            bundle = root + QStringLiteral("/Applications-extra/App.app");
+        }
+        if (!QFileInfo(bundle).exists()) {
+            makeBundle(bundle, bundleId, appex);
+        }
+
+        const QString extension = bundle + QStringLiteral("/Contents/PlugIns/FileProviderExt.appex");
+        QCOMPARE(QFileInfo(extension).isDir(), appex);
+        NSError *failure = nil;
+        bool notFound = false;
+        if (error == QLatin1String("-2001")) {
+            failure = fileProviderError(-2001);
+            notFound = true;
+        } else if (error == QLatin1String("-2014")) {
+            failure = fileProviderError(-2014);
+            notFound = true;
+        } else if (error == QLatin1String("-2014 underlying")) {
+            failure = [NSError errorWithDomain:@"SomeOtherDomain" code:1 userInfo:@{NSUnderlyingErrorKey : fileProviderError(-2014)}];
+            notFound = true;
+        } else if (error == QLatin1String("-2002")) {
+            failure = fileProviderError(-2002);
+        } else if (error == QLatin1String("-2014 in another domain")) {
+            failure = [NSError errorWithDomain:NSCocoaErrorDomain code:-2014 userInfo:nil];
+        } else if (error == QLatin1String("other")) {
+            failure = [NSError errorWithDomain:@"SomeOtherDomain" code:42 userInfo:nil];
+        }
+        if (failure) {
+            // only the first add fails: a retry succeeds
+            [system.addErrors addObject:failure];
+        }
+
+        MacFileProviderHostSeam seam = system.seam();
+        seam.appBundlePath = bundle;
+        seam.applicationDirs = {applications, home};
+        setMacFileProviderHostSeam(seam);
+        MacFileProviderHost host(QStringLiteral("domain-uuid"), nullptr);
+
+        const bool stock = bundleId == QLatin1String("com.owncloud.desktopclient");
+        const bool registers = appex && !(stock && !installed);
+        const bool repairs = appex && installed && notFound;
+        QStringList expected;
+        if (registers) {
+            expected.append(QStringLiteral("/usr/bin/pluginkit -a ") + extension);
+        }
+        if (repairs) {
+            expected.append(QStringLiteral("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R ") + bundle);
+            expected.append(QStringLiteral("/usr/bin/pluginkit -a ") + extension);
+        }
+
+        const QString result = addDomainAndWait(host, QStringLiteral("Name"));
+        QCOMPARE(system.commands, expected);
+        QCOMPARE(system.addedDomains.size(), repairs ? 2 : 1);
+        // a failure stands unless the repair retried successfully
+        QCOMPARE(result.isEmpty(), !failure || repairs);
+        QTest::qWait(30);
+        QCOMPARE(system.commands, expected);
+        QCOMPARE(system.addedDomains.size(), repairs ? 2 : 1);
+    }
+
+    void testHostDestroyedDuringSharedRegistrationLeavesTheOtherAnswered_data()
+    {
+        QTest::addColumn<bool>("destroyFirst");
+        QTest::addColumn<bool>("duringRepair");
+        QTest::newRow("registration, the starter goes") << true << false;
+        QTest::newRow("registration, the waiter goes") << false << false;
+        QTest::newRow("repair, the starter goes") << true << true;
+        QTest::newRow("repair, the waiter goes") << false << true;
+    }
+
+    /// Two accounts add at once and share one run of the commands; one is destroyed meanwhile: it adds nothing and
+    /// is answered once with an error, the other still gets its own answer and its domain.
+    void testHostDestroyedDuringSharedRegistrationLeavesTheOtherAnswered()
+    {
+        QFETCH(bool, destroyFirst);
+        QFETCH(bool, duringRepair);
+
+        SystemFixture system;
+        if (duringRepair) {
+            [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+            [system.addErrors addObject:fileProviderError(NSFileProviderErrorProviderNotFound)];
+        }
+        system.holdCommands = true;
+        setMacFileProviderHostSeam(system.seam());
+        auto first = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-one"), nullptr);
+        auto second = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-two"), nullptr);
+        QStringList firstErrors;
+        QStringList secondErrors;
+        first->addDomain(QStringLiteral("One"), [&](const QString &error) { firstErrors.append(error); });
+        second->addDomain(QStringLiteral("Two"), [&](const QString &error) { secondErrors.append(error); });
+        // one registration for both
+        QCOMPARE(system.commands, QStringList{system.pluginkit()});
+
+        if (duringRepair) {
+            system.finishCommands();
+            QTRY_COMPARE(system.heldCommands.size(), size_t(1));
+            QCOMPARE(system.commands, (QStringList{system.pluginkit(), system.lsregister()}));
+            QCOMPARE(system.addedDomains.size(), 2);
+            // both failures have arrived (the second one's repair joins the held one)
+            QTest::qWait(100);
+            QCOMPARE(system.heldCommands.size(), size_t(1));
+        }
+        auto &gone = destroyFirst ? first : second;
+        auto &stays = destroyFirst ? second : first;
+        const QString goneId = destroyFirst ? QStringLiteral("domain-one") : QStringLiteral("domain-two");
+        const QString staysId = destroyFirst ? QStringLiteral("domain-two") : QStringLiteral("domain-one");
+        auto &goneErrors = destroyFirst ? firstErrors : secondErrors;
+        auto &staysErrors = destroyFirst ? secondErrors : firstErrors;
+        gone.reset();
+        QVERIFY(stays);
+        system.finishCommands();
+
+        QTRY_COMPARE(staysErrors.size(), 1);
+        QCOMPARE(staysErrors, QStringList{QString()});
+        QCOMPARE(goneErrors.size(), 1);
+        QVERIFY(!goneErrors.first().isEmpty());
+        QTest::qWait(100);
+        QCOMPARE(staysErrors.size(), 1);
+        QCOMPARE(goneErrors.size(), 1);
+        if (duringRepair) {
+            // the two adds, then the retry of the one that is still there
+            QCOMPARE(system.addedDomains.size(), 3);
+            QCOMPARE(system.addedDomains.last(), staysId);
+            QCOMPARE(system.commands, (QStringList{system.pluginkit(), system.lsregister(), system.pluginkit()}));
+        } else {
+            QCOMPARE(system.addedDomains, QStringList{staysId});
+            QCOMPARE(system.commands, QStringList{system.pluginkit()});
+        }
+        QVERIFY(!system.addedDomains.mid(duringRepair ? 2 : 0).contains(goneId));
+    }
+
+    /** A reading in flight when the host is destroyed neither crashes nor reaches a later host as a change:
+     * the caller's completion is still answered, the destroyed host emits nothing more, and a newcomer starts
+     * from its own silent baseline.
+     */
+    void testHostDestroyedWithReadingInFlightEmitsNothing()
+    {
+        SystemFixture system;
+        setMacFileProviderHostSeam(system.seam());
+        auto host = std::make_unique<MacFileProviderHost>(QStringLiteral("domain-uuid"), nullptr);
+        QCOMPARE(addDomainAndWait(*host, QStringLiteral("Name")), QString());
+        QTRY_COMPARE(system.reads->load(), 1);
+        QTest::qWait(100);
+        auto emitted = std::make_shared<int>(0);
+        connect(host.get(), &FileProviderHost::domainUserEnabledChanged, this, [emitted] { ++*emitted; });
+
+        // a notification-driven reading and a caller's, both seeing "off" and both held
+        system.holdReads = true;
+        system.userEnabled->store(false);
+        postDomainDidChange();
+        QTRY_COMPARE(system.heldReads.size(), size_t(1));
+        int completions = 0;
+        bool enabled = true;
+        host->domainUserEnabled([&](const QString &, bool value) {
+            ++completions;
+            enabled = value;
+        });
+        QCOMPARE(system.heldReads.size(), size_t(2));
+
+        host.reset();
+        system.releaseReading(0);
+        system.releaseReading(1);
+        QTRY_COMPARE(completions, 1);
+        QVERIFY(!enabled);
+        QTest::qWait(100);
+        QCOMPARE(*emitted, 0);
+        QCOMPARE(completions, 1);
+
+        // the next host's first reading is a baseline, not a change
+        system.holdReads = false;
+        MacFileProviderHost next(QStringLiteral("domain-uuid"), nullptr);
+        QSignalSpy changed(&next, &FileProviderHost::domainUserEnabledChanged);
+        QCOMPARE(addDomainAndWait(next, QStringLiteral("Name")), QString());
+        QTest::qWait(100);
+        QCOMPARE(changed.count(), 0);
+    }
+
+    /** postToMainThread() from GCD threads while the application is destroyed, in a child process (it
+     * destroys its application many times): no crash, and a post after the destructor is dropped on the spot.
+     */
+    void testPostToMainThreadRacesApplicationDestruction()
+    {
+        long posted = 0;
+        long delivered = 0;
+        long dropped = 0;
+        long late = 0;
+        constexpr int runs = 24;
+        for (int run = 0; run < runs; ++run) {
+            QProcess child;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            // the child lets the posts through for 0 to 3 ms before it destroys its application
+            environment.insert(QString::fromLatin1(postRaceChildEnv), QString::number(1 + run % 4));
+            child.setProcessEnvironment(environment);
+            child.start(QCoreApplication::applicationFilePath(), {});
+            QVERIFY(child.waitForFinished(60000));
+            const QByteArray output = child.readAllStandardOutput();
+            QVERIFY2(child.exitStatus() == QProcess::NormalExit, child.readAllStandardError().right(2000).constData());
+            QCOMPARE(child.exitCode(), 0);
+            const QRegularExpression counts(QStringLiteral(
+                "POSTRACE posted=(\\d+) delivered=(\\d+) dropped=(\\d+) late=(\\d+) lateKept=(\\d+) lateDelivered=(\\d+)"));
+            const auto match = counts.match(QString::fromUtf8(output));
+            QVERIFY2(match.hasMatch(), output.right(2000).constData());
+            posted += match.captured(1).toLong();
+            delivered += match.captured(2).toLong();
+            dropped += match.captured(3).toLong();
+            late += match.captured(4).toLong();
+            // a post after the destructor returned is gone before postToMainThread() returns, and never runs
+            QCOMPARE(match.captured(5).toLong(), 0L);
+            QCOMPARE(match.captured(6).toLong(), 0L);
+        }
+        qInfo() << "posted" << posted << "delivered" << delivered << "dropped" << dropped << "late" << late;
+        // both outcomes happen: posts before the destruction are delivered, posts after are dropped
+        QVERIFY(delivered > 0);
+        QVERIFY(late > 0);
+        QVERIFY(dropped >= late);
+        // nothing is invented
+        QVERIFY(delivered + dropped <= posted);
     }
 
     void testFactoryWithoutTestRoot()
