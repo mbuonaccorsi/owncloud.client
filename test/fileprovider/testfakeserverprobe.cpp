@@ -1285,6 +1285,256 @@ private Q_SLOTS:
         QCOMPARE(names(enumerate(rootContainerId())->items), (QStringList{QStringLiteral("Alpha"), QStringLiteral("Beta")}));
     }
 
+    // --- W4-D test-engineer additions: the L2 commands at their edges ---
+
+    void testIfMatch_everyKindOfHeaderOnPutAndDelete()
+    {
+        startProbe();
+        FileInfo &state = _probe->fakeAm()->currentRemoteState();
+        const auto etagOf = [&](const QString &path) { return "\"" + state.find(path)->etag + "\""; };
+        const QString notes = QStringLiteral("alpha/docs/notes.txt");
+        const QByteArray bytes(5, 'p');
+
+        // no header: an unconditional overwrite, which changes the etag
+        const QByteArray original = etagOf(notes);
+        QCOMPARE(http("PUT", notes, bytes).status, 200);
+        const QByteArray current = etagOf(notes);
+        QVERIFY2(current != original, "a PUT changes the etag");
+
+        // an old etag: refused, and the file, its etag and its upload record stay as they were
+        const QString before = command(QStringLiteral("info alpha docs/notes.txt"));
+        QCOMPARE(http("PUT", notes, QByteArray(9, 'z'), original).status, 412);
+        QCOMPARE(etagOf(notes), current);
+        QCOMPARE(command(QStringLiteral("info alpha docs/notes.txt")), before);
+        QCOMPARE(http("PUT", notes, QByteArray(9, 'z'), "\"\"").status, 412);
+
+        // "*": any existing item, no missing one
+        QCOMPARE(http("PUT", notes, QByteArray(6, 'q'), "*").status, 200);
+        QCOMPARE(http("PUT", QStringLiteral("alpha/docs/none.txt"), bytes, "*").status, 412);
+        QVERIFY(!state.find(QStringLiteral("alpha/docs/none.txt")));
+
+        // the current etag, quoted or not
+        QCOMPARE(http("PUT", notes, bytes, etagOf(notes)).status, 200);
+        QByteArray bare = etagOf(notes);
+        bare.remove(0, 1).chop(1);
+        QCOMPARE(http("PUT", notes, bytes, bare).status, 200);
+
+        // DELETE: a directory with an old etag keeps its children; "*" deletes an existing item only
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs"), {}, "\"stale\"").status, 412);
+        QVERIFY(state.find(QStringLiteral("alpha/docs/report.txt")));
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs/none.txt"), {}, "*").status, 412);
+        QCOMPARE(http("DELETE", notes, {}, "*").status, 204);
+        QVERIFY(!state.find(notes));
+        // gone: any etag is old now
+        QCOMPARE(http("DELETE", notes, {}, current).status, 412);
+        QCOMPARE(http("DELETE", QStringLiteral("alpha/docs"), {}, "*").status, 204);
+        QVERIFY(!state.find(QStringLiteral("alpha/docs/report.txt")));
+    }
+
+    void testFail_aLaterFailOfTheSamePathReplacesTheEarlierOne()
+    {
+        startProbe();
+        const QByteArray bytes(4, 'f');
+        const QString path = QStringLiteral("alpha/quota.bin");
+        const QString plain = QStringLiteral("alpha/free.bin");
+
+        // a verb failure, then one for every verb: the second replaces the first
+        command(QStringLiteral("fail alpha quota.bin 507 PUT"));
+        command(QStringLiteral("fail alpha quota.bin 403"));
+        QCOMPARE(http("PUT", path, bytes).status, 403);
+        QCOMPARE(http("PROPFIND", path).status, 403);
+        // and back: PUT only again
+        command(QStringLiteral("fail alpha quota.bin 507 put"));
+        QCOMPARE(http("PUT", path, bytes).status, 507);
+        QVERIFY(http("PROPFIND", path).status != 403);
+        // another verb of the same path is untouched, another path too, and so is the same path in the other Space
+        QVERIFY(http("DELETE", path).status != 507);
+        QCOMPARE(http("PUT", plain, bytes).status, 200);
+        QCOMPARE(http("PUT", QStringLiteral("beta/quota.bin"), bytes).status, 200);
+        // stateless: it fails every time, and a refused PUT creates nothing
+        QCOMPARE(http("PUT", path, bytes).status, 507);
+        QVERIFY(!_probe->fakeAm()->currentRemoteState().find(path));
+
+        // off ends the verb failure, whichever way it is spelled
+        QCOMPARE(command(QStringLiteral("fail alpha quota.bin off put")), QStringLiteral("FAIL space=alpha path=quota.bin status=off verb=*"));
+        QCOMPARE(http("PUT", path, bytes).status, 200);
+        QCOMPARE(command(QStringLiteral("fail alpha quota.bin off")), QStringLiteral("FAIL space=alpha path=quota.bin status=off verb=*"));
+        QCOMPARE(command(QStringLiteral("fail alpha never-failed.bin off")), QStringLiteral("FAIL space=alpha path=never-failed.bin status=off verb=*"));
+
+        // the status range: 400 and 599 are errors, 399 and 600 are not
+        QCOMPARE(command(QStringLiteral("fail alpha edge.bin 400")), QStringLiteral("FAIL space=alpha path=edge.bin status=400 verb=*"));
+        QCOMPARE(command(QStringLiteral("fail alpha edge.bin 599 PUT")), QStringLiteral("FAIL space=alpha path=edge.bin status=599 verb=PUT"));
+        QCOMPARE(http("PUT", QStringLiteral("alpha/edge.bin"), bytes).status, 599);
+        for (const auto &bad : {QStringLiteral("fail alpha edge.bin 399"), QStringLiteral("fail alpha edge.bin 600"), QStringLiteral("fail alpha edge.bin 507 PUT2"),
+                 QStringLiteral("fail alpha edge.bin 507 4"), QStringLiteral("fail alpha edge.bin 5 0 7"), QStringLiteral("fail alpha"), QStringLiteral("fail"),
+                 QStringLiteral("fail gamma x 507"), QStringLiteral("fail alpha edge.bin 5.5")}) {
+            QVERIFY2(command(bad).startsWith(QStringLiteral("ERROR command fail: ")), qPrintable(bad));
+        }
+        // a rejected line changed nothing: the earlier failure still holds
+        QCOMPARE(http("PUT", QStringLiteral("alpha/edge.bin"), bytes).status, 599);
+    }
+
+    void testMaterialized_evictAndDownloadDoNotChangeWhatTheExtensionReported()
+    {
+        startProbe();
+        const Item alpha = spaceRoot(QStringLiteral("Alpha"));
+        const QList<Item> top = enumerate(alpha.id)->items;
+        const Item docs = *named(top, QStringLiteral("docs"));
+        const Item readme = *named(top, QStringLiteral("readme.txt"));
+        const Item report = *named(enumerate(docs.id)->items, QStringLiteral("report.txt"));
+        const auto replied = [this] { return command(QStringLiteral("materialized alpha")); };
+
+        // downloading asks the system; the set is what the extension reports, nothing else
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=0 paths="));
+        QVERIFY(command(QStringLiteral("download alpha docs/report.txt")).startsWith(QStringLiteral("DOWNLOAD ")));
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=0 paths="));
+
+        extensionSide()->materializedItemsChanged({report.id, readme.id}, true, [] {});
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=2 paths=docs/report.txt|readme.txt"));
+        // evicting asks the system too: the set goes on until the extension says the item left it
+        QVERIFY(command(QStringLiteral("evict alpha docs/report.txt")).startsWith(QStringLiteral("EVICT ")));
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=2 paths=docs/report.txt|readme.txt"));
+        extensionSide()->materializedItemsChanged({readme.id}, true, [] {});
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=1 paths=readme.txt"));
+
+        // a set of several batches replaces the old one only at the last
+        extensionSide()->materializedItemsChanged({report.id}, false, [] {});
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=1 paths=readme.txt"));
+        extensionSide()->materializedItemsChanged({docs.id}, true, [] {});
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=2 paths=docs|docs/report.txt"));
+        // identifiers of no item and of the other Space are not this Space's
+        extensionSide()->materializedItemsChanged({QStringLiteral("nonsense"), QStringLiteral("")}, true, [] {});
+        QCOMPARE(replied(), QStringLiteral("MATERIALIZED_SET space=alpha count=0 paths="));
+        QCOMPARE(command(QStringLiteral("materialized beta")), QStringLiteral("MATERIALIZED_SET space=beta count=0 paths="));
+        QCOMPARE(command(QStringLiteral("materialized")).section(QLatin1Char(' '), 0, 1), QStringLiteral("MATERIALIZED_SET space=alpha"));
+    }
+
+    void testHold_timingOfEachKindAndOfACallAlreadyHeld()
+    {
+        startProbe();
+        const Item report = listedReport();
+        QVERIFY(!report.id.isEmpty());
+
+        // modify: held for the time, reported at the call and again when it goes through
+        QCOMPARE(command(QStringLiteral("HOLD Modify 250")), QStringLiteral("HOLD call=modify ms=250"));
+        QElapsedTimer timer;
+        timer.start();
+        auto modified = std::make_shared<bool>(false);
+        Item item = report;
+        extensionSide()->modifyItem(item, {}, 0, -1, 0, QStringLiteral("m1"), [modified](const Error &, const Item &, quint64, bool) { *modified = true; });
+        QVERIFY(waitEvent(QStringLiteral("^HELD call=modify id=%1 ms=250$").arg(QRegularExpression::escape(report.id))) >= 0);
+        QVERIFY(!*modified);
+        QCOMPARE(count(QStringLiteral("^MODIFY ")), 0);
+        QVERIFY(QTest::qWaitFor([modified] { return *modified; }, 10s));
+        QVERIFY2(timer.elapsed() >= 240, qPrintable(QString::number(timer.elapsed())));
+        QVERIFY2(timer.elapsed() < 5000, qPrintable(QString::number(timer.elapsed())));
+        QCOMPARE(command(QStringLiteral("hold modify 0")), QStringLiteral("HOLD call=modify ms=0"));
+
+        // a call already held keeps its delay when the hold is lifted; later calls go at once; a new hold applies to later calls only
+        QCOMPARE(command(QStringLiteral("hold delete 500")), QStringLiteral("HOLD call=delete ms=500"));
+        timer.restart();
+        auto first = std::make_shared<qint64>(-1);
+        auto second = std::make_shared<qint64>(-1);
+        extensionSide()->deleteItem(report.id, {}, 0, [first, &timer](const Error &) { *first = timer.elapsed(); });
+        QCOMPARE(count(QStringLiteral("^HELD call=delete ")), 1);
+        QCOMPARE(command(QStringLiteral("hold delete 0")), QStringLiteral("HOLD call=delete ms=0"));
+        extensionSide()->deleteItem(QStringLiteral("no-such-id"), {}, 0, [second, &timer](const Error &) { *second = timer.elapsed(); });
+        QVERIFY(QTest::qWaitFor([second] { return *second >= 0; }, 10s));
+        QVERIFY2(*second < 250, qPrintable(QString::number(*second)));
+        QCOMPARE(*first, qint64(-1));
+        QVERIFY(QTest::qWaitFor([first] { return *first >= 0; }, 10s));
+        QVERIFY2(*first >= 480, qPrintable(QString::number(*first)));
+        QCOMPARE(count(QStringLiteral("^HELD call=delete ")), 1);
+
+        // the longest hold is accepted, a hold of one kind does not hold another
+        QCOMPARE(command(QStringLiteral("hold create 120000")), QStringLiteral("HOLD call=create ms=120000"));
+        QCOMPARE(command(QStringLiteral("hold create 0")), QStringLiteral("HOLD call=create ms=0"));
+        QVERIFY(command(QStringLiteral("hold create 120000 extra")).startsWith(QStringLiteral("ERROR command hold: ")));
+    }
+
+    void testCommands_fuzzedFailHoldAndItemCommandsAnswerOnceAndChangeNoServerState()
+    {
+        startProbe();
+        listedReport();
+        QRandomGenerator rng(20260202);
+        const auto pick = [&rng](const QStringList &from) { return from.at(static_cast<int>(rng.bounded(static_cast<quint32>(from.size())))); };
+        const QStringList verbs = {QStringLiteral("fail"), QStringLiteral("FAIL"), QStringLiteral("hold"), QStringLiteral("Hold"), QStringLiteral("evict"),
+            QStringLiteral("download"), QStringLiteral("pin"), QStringLiteral("unpin"), QStringLiteral("materialized"), QStringLiteral("signout"),
+            QStringLiteral("pause"), QStringLiteral("online")};
+        const QStringList spaces = {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("gamma"), QStringLiteral("create"), QStringLiteral("delete"),
+            QStringLiteral("modify"), QStringLiteral("rename"), QStringLiteral("120000"), QStringLiteral("120001"), QStringLiteral("-5"), QStringLiteral(""),
+            QStringLiteral("off")};
+        const QStringList paths = {QStringLiteral("docs/report.txt"), QStringLiteral("docs"), QStringLiteral("none.txt"), QStringLiteral("/"), QStringLiteral("//"),
+            QStringLiteral("../beta/welcome.txt"), QStringLiteral("welcome.txt"), QStringLiteral("docs/report.txt/"), QStringLiteral("日本語")};
+        const QStringList third = {QStringLiteral("507"), QStringLiteral("400"), QStringLiteral("599"), QStringLiteral("399"), QStringLiteral("600"), QStringLiteral("off"),
+            QStringLiteral("OFF"), QStringLiteral("abc"), QStringLiteral("1e3"), QStringLiteral("0x1ff"), QStringLiteral("-507"), QStringLiteral("99999999999999999999"),
+            QStringLiteral("5 07")};
+        const QStringList fourth = {QStringLiteral("PUT"), QStringLiteral("put"), QStringLiteral("DELETE"), QStringLiteral("P-UT"), QStringLiteral("PUT PUT"),
+            QStringLiteral("*"), QStringLiteral("é"), QStringLiteral("PROPFIND")};
+        // the verbs below ask the system or change the host's state: only the shape of their reply is checked
+        const QStringList replyPrefixes = {QStringLiteral("ERROR command "), QStringLiteral("FAIL "), QStringLiteral("HOLD "), QStringLiteral("EVICT "),
+            QStringLiteral("DOWNLOAD "), QStringLiteral("PIN "), QStringLiteral("UNPIN "), QStringLiteral("MATERIALIZED_SET "), QStringLiteral("HOST_STATE ")};
+        int errors = 0;
+        int accepted = 0;
+        for (int i = 0; i < 300; ++i) {
+            const QString verb = pick(verbs);
+            const QString lower = verb.toLower();
+            // two thirds well-formed in the verb's shape (one token possibly wrong), the rest anything
+            const bool wellFormed = rng.bounded(3u) != 0;
+            const QStringList goodSpaces = {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("ALPHA")};
+            QString line = verb;
+            if (lower == QLatin1String("hold")) {
+                line += QLatin1Char(' ') + pick(wellFormed ? QStringList{QStringLiteral("create"), QStringLiteral("Modify"), QStringLiteral("DELETE")} : spaces)
+                    + QLatin1Char(' ') + pick(wellFormed ? QStringList{QStringLiteral("0"), QStringLiteral("20"), QStringLiteral("120000")} : third);
+            } else if (lower == QLatin1String("fail")) {
+                line += QLatin1Char(' ') + pick(wellFormed ? goodSpaces : spaces) + QLatin1Char(' ') + pick(paths) + QLatin1Char(' ')
+                    + pick(wellFormed ? QStringList{QStringLiteral("507"), QStringLiteral("403"), QStringLiteral("off")} : third);
+                if (rng.bounded(2u) == 0) {
+                    line += QLatin1Char(' ') + pick(wellFormed ? QStringList{QStringLiteral("PUT"), QStringLiteral("delete")} : fourth);
+                }
+            } else {
+                line += QLatin1Char(' ') + pick(wellFormed ? goodSpaces : spaces);
+                if (lower != QLatin1String("materialized") && lower != QLatin1String("signout") && lower != QLatin1String("pause") && lower != QLatin1String("online")) {
+                    line += QLatin1Char(' ') + pick(paths);
+                }
+                if (!wellFormed && rng.bounded(2u) == 0) {
+                    line += QLatin1Char(' ') + pick(third);
+                }
+            }
+            const quint64 before = digest();
+            const int mark = _events.size();
+            _probe->handleCommand(line);
+            // an item command's reply may come later; the first event of the command is the reply of fail, hold and the errors
+            if (_events.size() == mark && (verb.toLower() == QLatin1String("pin") || verb.toLower() == QLatin1String("unpin"))) {
+                // an accepted pin is answered by the backend, later
+                ++accepted;
+                continue;
+            }
+            QVERIFY2(_events.size() > mark, qPrintable(line));
+            const QString first = _events.at(mark);
+            bool known = false;
+            for (const auto &prefix : replyPrefixes) {
+                known = known || first.startsWith(prefix);
+            }
+            QVERIFY2(known, qPrintable(line + QStringLiteral(" -> ") + first.left(200)));
+            QVERIFY2(digest() == before, qPrintable(line + QStringLiteral(" changed the fake server")));
+            (first.startsWith(QStringLiteral("ERROR command ")) ? errors : accepted) += 1;
+        }
+        QVERIFY2(errors > 50, qPrintable(QString::number(errors)));
+        QVERIFY2(accepted > 10, qPrintable(QString::number(accepted)));
+
+        // back to normal: no failure left on what a gate uses, the host online, the probe answering
+        for (const auto &space : {QStringLiteral("alpha"), QStringLiteral("beta")}) {
+            for (const auto &path : paths) {
+                _probe->handleCommand(QStringLiteral("fail %1 %2 off").arg(space, path));
+            }
+        }
+        _probe->handleCommand(QStringLiteral("online"));
+        QVERIFY(_probe->fakeAm()->errorPaths().isEmpty());
+        QCOMPARE(http("PUT", QStringLiteral("alpha/after-fuzz.bin"), QByteArray(2, 'a')).status, 200);
+        QCOMPARE(command(QStringLiteral("hold delete 0")), QStringLiteral("HOLD call=delete ms=0"));
+    }
+
     void testControlChannel_randomBytesInRandomChunksYieldTheLinesOfTheStream()
     {
         QRandomGenerator rng(7);
