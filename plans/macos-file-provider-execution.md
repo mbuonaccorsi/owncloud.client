@@ -564,3 +564,172 @@ Run with the fake-server probe, then once by hand against local oCIS for the ite
 - W5-A backend pinning and materialised tracking; W5-B TUS in `TransferManager` using `TusUploadJob`, upload-resume rows in the store (schema v2).
 - W5-C CI: a job variant with a dummy team id so `skipPeerRequirement` regressions are caught; macOS-only guards for the live-gate logic test; `AppConfigTest::testConfigPath` made branding-independent or skipped in branded builds.
 - Deliberately not doing, added: package upload; per-Space (mixed) virtual-files accounts; progress display for backend Busy state.
+
+## Wave 4 rulings (as built)
+
+Recorded from the orchestrator's tracker at tip `4836f4820`. These describe merged behaviour and are binding for Wave 5.
+
+**Create and edit**
+- `createItem` with `mayAlreadyExist` and contents: compare with the server item (checksum, else size plus mtime). Equal: adopt. Different: conflict copy, reply with `shouldFetchContent = true`.
+- Every PUT that must not overwrite sends `If-None-Match: *` (already in `TransferManager`).
+- 409, or a parent that is live in the store but refused by the server: `CannotSynchronize`.
+- A row with an empty etag is listed first, before any conditional request.
+- Edit of a tombstoned file with contents is routed to `onEditOfDeleted` (new file, adopt, or copy), and the kept old row is re-announced. Edits whose row is tombstoned while the upload is in flight are saved the same way.
+
+**Move**
+- MOVE sends `Overwrite: F` and checks the source and target ids.
+- On 404 or 412 the backend runs `findMoved` to locate the item before deciding.
+
+**Delete**
+- Delete 404 goes to `onDeleteNotFound`, which lists the folder first.
+- Recursive folder delete: the backend walks the subtree unless `children_etag` is current and the whole subtree is listed. Every entry must be known (id, parent, name, type, version). Limits: 200 directories, 5,000 entries. The DELETE carries `If-Match` with the walked etag. Anything else replies `DeletionRejected` and requests a scan.
+- A recursive delete of a never-opened (unlisted) folder is rejected until it has been opened. Wave 5 lifts this (W5-A).
+- Open item for W5-A: the anchor check ("deliver before delete").
+
+**Lifecycle**
+- An interrupted `start()` while the host is not Online is not reported as an error.
+- The materialised set is cleared on every accepted hello.
+- Account state Connecting maps to host state Offline.
+- The sign-out disconnect is cleared when no Space is signed out any more, including on detach.
+- `reconnectDomain` and `signalErrorResolved` run once per domain-level change, not per Space.
+- Resolutions are deferred while the provider is switched off, and dropped if their cause has returned.
+
+**Mode switch**
+- Classic to File Provider: a final full-discovery sync, a quiet period, a watcher flush and a queued-work check precede the switch. A Problem state blocks it only when it comes from ignored or conflict files; those are reported, with conflict copies named. Dialogs never say "delete".
+- File Provider to classic: only for Spaces that existed before; refused when the plugin is missing.
+
+**TusUploadJob (libsync)**
+- A `DeviceFactory` supplies a fresh device per request.
+- On timeout the job sends HEAD to the upload URL.
+- A bad offset is a `ProtocolFailure` and resets the journal entry.
+- Queued-abort safety in shared libsync code: `addChildJob` handles a destroyed child, `abortNetworkJobs` is queued, a retry guard was added, and aborting a job held for retry deletes it.
+
+**Known residue**
+- A stale-version convergence miss was seen about once in 120 runs of the write model before W4-I and has not been reproduced since. Watch for it in the acceptance run.
+
+## Live Gate L2 result and Wave 5 final briefs
+
+L2 automated run: all steps pass except step 6. Report: `scratchpad/fp/l2-run1/report.txt`.
+
+### L2 verdicts
+
+| L2 answer | Verdict |
+|---|---|
+| Q6: xattr and Finder tags kept locally with 0 `modifyItem` | The "discard unstored fields" rule is final. Nothing to persist. |
+| Q7: evict and re-fetch work | Closes L1 Q7. |
+| Q13: 5,000-entry `ls` 8.75 s (L1: 3.74 s), stall still 279 ms | Not blocking, but it more than doubled. W5-A measures where the time goes (suspect: writable capabilities make the system ask per item) and reports; no speculative fix. |
+| Step 6a: create collision makes fileproviderd rename the server's existing file | Ruled below; fixed by W4-J before the interactive run. |
+| Step 6b: four `InsufficientQuota` replies | Ruled below; gate change only. |
+
+### Ruling 6a: the backend never replies FilenameCollision
+
+Observed: on `FilenameCollision` the system renamed the item we reported as colliding, which is the server's file, possibly another user's. So the collision must be resolved on our side, on the new item only.
+
+- **File create, same name, different content, no `mayAlreadyExist`:** upload the local bytes under the conflict name (`conflictFileName`, `If-None-Match: *`, next name on a further clash, at most 5 tries) and reply with that item. Its filename differs from the template, so the system renames the local file. Signal the working set so the server's original appears.
+- **Same content:** adopt (unchanged).
+- **Folder on folder:** adopt (unchanged).
+- **Type mismatch (file on folder, folder on file):** create under the conflict name as well (MKCOL or PUT), reply with that item.
+- **Rename or move onto an existing name (`MOVE` answers 412 with `Overwrite: F`):** move to the conflict name in the target directory and reply with that item.
+- `FilenameCollision` stays in the protocol and the extension mapping but no backend path emits it. A test asserts that.
+
+Unverified until re-run: that the system accepts a `createItem` reply whose filename differs from the template without a follow-up rename of anything on the server. The L2 re-run of step 6 is the proof.
+
+### Ruling 6b: quota retries
+
+Four calls with the upload succeeding 20 s after the quota was lifted is consistent with the system's own retry backoff, not a loop; but the gate cannot tell. No backend change. The gate records a timestamp per `createItem` and passes when there are at most 6 calls per minute and the intervals do not shrink. If the re-run shows a tight loop, come back to me.
+
+### W4-J Collision fix (immediate, before the user's interactive L2 run)
+
+Owns: `MAC/spacebackend.{h,cpp}`, `MAC/conflictpolicy.{h,cpp}`, `MAC/test/testspacebackend.cpp`, `MAC/test/testconflictpolicy.cpp`, `MAC/test/testfpintegration.cpp`, `test/fileprovider/live_gate_l2.sh` and its logic test.
+Do: ruling 6a; the gate's quota timing (6b); step 6 of the gate asserts that no server-side item other than the new one changed name or id.
+Exit: `TEST -R "SpaceBackend|ConflictPolicy|FpIntegration"`, full TEST, OFF; then the orchestrator re-runs L2 step 6 from /Applications.
+Test-engineer: each bullet of ruling 6a; the server's original keeps its id, name and bytes in every case; five clashing conflict names in a row end in `CannotSynchronize`, not a loop; no code path returns `FilenameCollision`.
+
+### Wave 5
+
+W5-A, W5-B, W5-C and W5-E start in parallel once W4-J is merged (W5-A and W4-J share `spacebackend.*`). W5-D starts after W5-A merges.
+
+#### W5-A Pinning backend, delete follow-ups, action ids
+
+Owns: `MAC/spacebackend.*`, `MAC/domaincontroller.*`, `MAC/vfs_mac.*`, `MAC/remotechangescanner.*`, `MAC/itemconversion.*`, `src/common/vfs.{h,cpp}`, `EXT/**`, and the tests of those classes including `testfpintegration.cpp`. Uses the `ItemStore` API as it is (W5-B owns `itemstore.*`); report a missing query instead of adding it.
+Read: plan §2.6, §4.6; the "Delete" block of the Wave 4 rulings.
+
+- `performAction` pin and unpin: `setPin`, signal the working set, `requestDownload` on pin. Action identifiers move to `EXT/Shared/OCFileProviderKeys.h`, used by Swift, `Info.plist` and the backend.
+- `VfsMac::setPinState` / `pinState` / `availability`: resolve the relative path to an id by name through the store. AlwaysLocal as pin. OnlineOnly: evict the item, or each materialised descendant; then `pin = Inherited`; return false if any eviction failed and log the count.
+- Anchor check ("deliver before delete"): `DomainController` tracks the highest seq it has delivered through `enumerateChanges`. A delete or recursive delete of a subtree containing rows with a higher seq replies `DeletionRejected` and signals the working set.
+- Never-opened folder delete: list inside the delete (the same walk and limits) instead of rejecting.
+- Safety net for plan risk 6: one forced full pass (etags ignored, listed directories only) every 6 hours per Space.
+- New signal `Vfs::preservedUserDataLocation(const QString &path)`, emitted by `VfsMac` when domain removal preserved data.
+- Measure the 5,000-entry listing (L2 Q13): log per-phase times and report the cause of the slowdown.
+
+Exit: `TEST -R "SpaceBackend|DomainController|VfsMac|RemoteChangeScanner|FpIntegration"`, XCT, full TEST, OFF.
+Test-engineer: pin and unpin (policy, `meta_rev`, signal, download request); pin survives a remote change; OnlineOnly with one failing eviction; availability for hydrated, mixed and dehydrated subtrees; anchor check accepts after delivery and rejects before; never-opened folder delete within and beyond the limits; forced pass finds a change whose etag did not propagate; action ids identical in plist, Swift and backend.
+
+#### W5-B Resumable uploads in TransferManager
+
+Owns: `MAC/transfermanager.*`, `MAC/itemstore.*`, `MAC/test/testtransfermanager.cpp`, `MAC/test/testitemstore.cpp`.
+Read: plan Phase 5; the TusUploadJob block of the Wave 4 rulings.
+
+- Use `TusUploadJob` when the server's capabilities offer TUS and the file is larger than one chunk; otherwise the existing PUT. `If-None-Match` and `If-Match` semantics must be identical on both paths; if TUS cannot express one, that upload stays on PUT. Say which.
+- Schema v2: table `uploads` (fingerprint = Space, parent id, name, size, mtime, checksum; upload URL; offset; created). Migration v1 → v2 in place.
+- The system re-issues `createItem` / `modifyItem` after an app restart: look the fingerprint up and resume. Drop the row on success, on `ProtocolFailure`, on 404 for the upload URL, and after 7 days.
+- Guard against no-progress and timeout loops: at most 3 resumes without offset progress, then start over once, then fail.
+- Download resume is not implemented: the extension hands a fresh temp file per `fetchContents`. Record it under "deliberately not doing".
+
+Exit: `TEST -R "TransferManager|ItemStore"`, full TEST, OFF.
+Test-engineer: v1 → v2 migration, and v2 opened by this build after a simulated newer version (recreate rule); resume after a dropped PATCH and after reopening the store; stale row dropped on 404 and on `ProtocolFailure`; no-progress guard; small file uses PUT; conditional headers on both paths; cancel removes nothing it should keep.
+
+#### W5-C CI and build hygiene
+
+Owns: `.github/workflows/**`, `MAC/CMakeLists.txt`, `MAC/test/CMakeLists.txt`, `test/CMakeLists.txt`, `test/fileprovider/**`, `test/testappconfig*`.
+
+- macOS jobs build with `BUILD_FILE_PROVIDER=ON`, run the plugin tests and `xcodebuild test`.
+- A second configure variant with a dummy team prefix (ad hoc signature, peer team empty by the existing rule) plus a compile-only variant with `OC_CODESIGN_IDENTITY` not `-`, so the `skipPeerRequirement` branch is compiled and unit-tested in CI.
+- Explicit source and test lists replace the `EXISTS`-filtered ones.
+- Live-gate logic tests registered on macOS only; one shared shell library for L0, L1 and L2.
+- `AppConfigTest::testConfigPath` made independent of the branded short name.
+
+Exit: BUILD, TEST, OFF; the workflow passes `actionlint` if available; a branded `build-dev` runs the full suite green.
+
+#### W5-D GUI polish (after W5-A merges)
+
+Owns: `src/gui/folder.{h,cpp}`, `src/gui/FoldersGui/**`, `src/gui/folderman.{h,cpp}`, `src/gui/CMakeLists.txt`, their tests.
+
+- `Folder::backendState()` replaces `isBackendDisabledByUser`.
+- Show the preserved-data location (from `Vfs::preservedUserDataLocation`) in a message after folder or account removal and after a mode switch.
+- "Always keep downloaded" and "Free up space" on the folder row call `Vfs::setPinState` for the Space root; availability shown from `Vfs::availability`.
+- Make the FoldersGui controller testable (export it or compile it into a test) and add the tests that were not possible in W4-E.
+
+Exit: BUILD, TEST, OFF.
+Test-engineer: state mapping; the preserved-location message appears once; pin actions hidden for classic folders; controller tests for the mode-switch offer and the settings button.
+
+#### W5-E Documentation and changelog
+
+Owns: `docs/**`, `changelog/unreleased/*`, and the "deliberately not doing" list in `plans/macos-file-provider-vfs.md`.
+
+- Developer guide: identity (`setup_dev_branding.sh`), configure flags, `mac_sign_dev`, `install_dev.sh`, enabling the provider in System Settings, the live gates, how to reset (remove the domain, the config `fileprovider/` directory), known limits.
+- User-facing notes: works only while the app runs; packages and symlinks are not uploaded; no mixed accounts; conflict copies; where preserved data goes.
+- One changelog entry per user-visible feature.
+- Not-doing additions: package upload, download resume, mixed accounts, Busy progress display, orphan-domain cleanup.
+
+Exit: docs build if the repository has a docs build; links resolve.
+
+### Final user acceptance run (after Wave 5, branded build in /Applications, local oCIS)
+
+Automated first: L0, L1, L2 (with the W4-J step 6) all green, plus a new L3 section in the gate for pin, unpin, free-up-space, a TUS upload interrupted by a probe restart, and a recursive delete of a never-opened folder.
+
+Then with the user, by hand:
+1. New account with virtual files: all Spaces appear under one Finder location; browse, open, edit, rename, move, delete; changes made in the oCIS web UI appear within about a minute.
+2. Safe-save from TextEdit and one Office or iWork application: no temp files on the server, no conflict copies.
+3. Conflict: edit the same file in the web UI and locally; a conflict copy appears; nothing is lost; nobody else's file is renamed.
+4. Create a file whose name already exists on the server with other content: the local file gets the conflict name; the server's file is untouched.
+5. Finder: download badges, "Always Keep Downloaded" and its badge, "Remove Download", quota message text.
+6. A large upload (several GB) survives a network drop and an app quit and relaunch without starting over.
+7. Quit the app: Finder shows the "not running" reason, downloaded files open; relaunch recovers with no action.
+8. Sign out and in; pause one Space.
+9. Switch the provider off and on in System Settings: the app shows the state and the button opens the pane.
+10. Mode switch both ways on a real account: local files kept, preserved-data location shown.
+11. Finder Trash on a never-opened folder; a rejected folder delete brings the children back.
+12. Server facts to record: does oCIS honour `If-None-Match: *` on PUT and `If-Match` on a collection DELETE; is `oc:checksums` always present; does a file's etag change on rename or move.
+13. Two accounts at once; the official client installed alongside keeps working.
+14. Record the Settings entry name, and any occurrence of the stale-version convergence miss.
