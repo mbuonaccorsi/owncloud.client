@@ -315,11 +315,14 @@ void DomainController::finishDomainSetup()
 {
     _domainReady = true;
     qCInfo(lcFpDomain) << "Domain" << _domainId << _displayName << "at" << _domainRoot;
-    // the last quit disconnected it temporarily; harmless when it isn't
-    _host->reconnectDomain();
+    // signed out before the domain was set up: it stays disconnected, for that reason now
+    const bool signedOut = anySpaceSignedOut();
+    if (!signedOut) {
+        // the last quit disconnected it temporarily; harmless when it isn't
+        _host->reconnectDomain();
+    }
     _host->connectBackend(this);
-    // signed out before the domain was set up
-    if (anySpaceSignedOut()) {
+    if (signedOut) {
         disconnectForSignOut();
     }
     if (!_current) {
@@ -659,6 +662,10 @@ void DomainController::removeDomain(std::function<void()> done)
     _domainReady = false;
     _userDisabled = false;
     _signedOutDisconnected = false;
+    _authResolvePending = false;
+    _unreachableResolvePending = false;
+    _reconnectedWhileUnreachable = false;
+    _scanWhenReachable = false;
     if (!ensureHost()) {
         closeStoreAndDeleteFiles();
         _removingDomain = false;
@@ -758,6 +765,7 @@ void DomainController::shutdown(bool disconnectDomain)
 void DomainController::setHostState(const QString &spaceId, Vfs::HostState state)
 {
     const auto previous = _hostStates.value(spaceId, Vfs::HostState::Online);
+    const bool wasReachable = isServerReachable();
     _hostStates.insert(spaceId, state);
 
     // the Space first: its requests reply NotAuthenticated before the domain goes
@@ -773,26 +781,68 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
         disconnectForSignOut();
         return;
     }
-    if (state != Vfs::HostState::Online) {
-        // Offline and Paused: only the Space's requests and scans wait, the domain stays connected
-        return;
+
+    // each once per change of the domain's condition, not once per Space
+    bool reconnected = false;
+    if (previous == Vfs::HostState::SignedOut && _signedOutDisconnected && !anySpaceSignedOut()) {
+        // the last signed-out Space left that state, whatever it is now (paused, offline): the domain comes back
+        _signedOutDisconnected = false;
+        _scanWhenReachable = true;
+        qCInfo(lcFpDomain) << "No Space is signed out any more: reconnecting domain" << _domainId;
+        reconnected = resolveError(ErrorCode::NotAuthenticated, true);
+        // the server still can't be reached (signing in passes Offline): its return doesn't reconnect again
+        _reconnectedWhileUnreachable = reconnected && !isServerReachable();
+    }
+    bool scan = false;
+    if (!wasReachable && isServerReachable()) {
+        // the account is back online
+        const bool reconnect = !reconnected && !std::exchange(_reconnectedWhileUnreachable, false);
+        resolveError(ErrorCode::ServerUnreachable, reconnect);
+        // after a sign-in: what changed meanwhile
+        scan = std::exchange(_scanWhenReachable, false);
+    } else if (previous == Vfs::HostState::Paused && state == Vfs::HostState::Online) {
+        // this Space's requests were refused while it was paused; the domain stayed connected
+        resolveError(ErrorCode::ServerUnreachable, false);
     }
 
-    const bool signIn = std::exchange(_signedOutDisconnected, false);
-    if (_host && _domainReady) {
-        _host->reconnectDomain();
-        if (signIn) {
-            qCInfo(lcFpDomain) << "Signed in again: reconnected domain" << _domainId;
-            _host->signalErrorResolved(ErrorCode::NotAuthenticated);
-        }
-        _host->signalErrorResolved(ErrorCode::ServerUnreachable);
-    }
     QPointer<DomainController> guard(this);
-    startSpace(spaceId);
-    if (guard && signIn) {
-        // what changed while signed out
+    if (scan) {
         scanAllSpaces();
     }
+    if (guard && state == Vfs::HostState::Online) {
+        startSpace(spaceId);
+    }
+}
+
+bool DomainController::resolveError(ErrorCode code, bool reconnect)
+{
+    if (!_host || !_domainReady) {
+        return false;
+    }
+    if (_userDisabled) {
+        // the system syncs nothing now: setUserEnabled(true) does it
+        if (code == ErrorCode::NotAuthenticated) {
+            _authResolvePending = true;
+        } else {
+            _unreachableResolvePending = true;
+        }
+        return false;
+    }
+    if (reconnect) {
+        _host->reconnectDomain();
+    }
+    _host->signalErrorResolved(code);
+    return reconnect;
+}
+
+bool DomainController::isServerReachable() const
+{
+    for (auto it = _hostStates.cbegin(); it != _hostStates.cend(); ++it) {
+        if (it.value() == Vfs::HostState::Offline || it.value() == Vfs::HostState::SignedOut) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool DomainController::anySpaceSignedOut() const
@@ -871,6 +921,13 @@ void DomainController::setUserEnabled(bool enabled)
         // a sign-out keeps it disconnected until the sign-in
         if (!_signedOutDisconnected) {
             _host->reconnectDomain();
+        }
+        // what was resolved while switched off
+        if (std::exchange(_authResolvePending, false)) {
+            _host->signalErrorResolved(ErrorCode::NotAuthenticated);
+        }
+        if (std::exchange(_unreachableResolvePending, false)) {
+            _host->signalErrorResolved(ErrorCode::ServerUnreachable);
         }
         _host->signalEnumerator(workingSetId());
     }

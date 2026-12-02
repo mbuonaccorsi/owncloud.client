@@ -571,8 +571,7 @@ private:
     /** Tells a vfs that doesn't use the sync engine about the account and the pause (Vfs::setHostState()).
      *
      * Paused when paused; else SignedOut when the account is signed out or asking for credentials, Online when it is
-     * connected, Offline in the other states, except Connecting, which keeps the last of these (Online at first): the
-     * connection is only being checked again.
+     * connected, Offline in every other state (also Connecting: at launch, behind a captive portal, paused when metered).
      */
     void pushHostState();
 
@@ -623,8 +622,6 @@ private:
     /// For a vfs that doesn't use the sync engine: what its backend reported last, and why (see backendState())
     Vfs::BackendState _backendState = Vfs::BackendState::Idle;
     QString _backendStateMessage;
-    /// The host state the account's state means, see pushHostState()
-    Vfs::HostState _accountHostState = Vfs::HostState::Online;
 
     /**
      * Watches this folder's local directory for changes.

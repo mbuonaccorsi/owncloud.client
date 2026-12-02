@@ -16,6 +16,7 @@
 #include "connectionvalidator.h"
 #include "folderman.h"
 #include "folderwatcher.h"
+#include "networkinformation.h"
 #include "socketapi/socketapi.h"
 #include "syncengine.h"
 
@@ -137,6 +138,17 @@ void validated(AccountState *accountState, ConnectionValidator::Status status)
     accountState->setSettingUp(true);
     QVERIFY(QMetaObject::invokeMethod(accountState, "slotConnectionValidatorResult", Qt::DirectConnection, Q_ARG(OCC::ConnectionValidator::Status, status),
         Q_ARG(QStringList, QStringList())));
+}
+
+/** Connects a test account, which otherwise stays Connecting (its connection check never ends).
+ *
+ * A File Provider folder's Space only starts while the account is Connected (Folder pushes Offline before). Tests that
+ * need a started Space call this before adding the folder. Needs "connectionvalidator.h".
+ */
+void connectAccount(AccountState *accountState)
+{
+    validated(accountState, ConnectionValidator::Connected);
+    QCOMPARE(accountState->state(), AccountState::Connected);
 }
 
 // The host state the folder pushed last, read from the plugin (VfsMac's hostState property)
@@ -676,16 +688,16 @@ private Q_SLOTS:
         QVERIFY(!folder->canSync());
     }
 
-    /// The host state follows the account and the pause; Connecting keeps the last verdict (Online at first).
+    /// The host state follows the account and the pause: Online only while the account is connected.
     void testHostStateFollowsAccountAndPause()
     {
         auto accountState = createDummyAccount();
-        // the test accounts stay Connecting
+        // the test accounts stay Connecting: offline, as at a launch before the connection is validated
         QCOMPARE(accountState->state(), AccountState::Connecting);
         Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
         QVERIFY(folder);
         QTRY_VERIFY(folder->isReady());
-        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
 
         const auto expect = [&](ConnectionValidator::Status status, AccountState::State accountStateValue, Vfs::HostState hostState) {
             validated(accountState.get(), status);
@@ -696,7 +708,8 @@ private Q_SLOTS:
         expect(ConnectionValidator::StatusNotFound, AccountState::NetworkError, Vfs::HostState::Offline);
         expect(ConnectionValidator::CaptivePortal, AccountState::Connecting, Vfs::HostState::Offline);
         expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
-        expect(ConnectionValidator::CaptivePortal, AccountState::Connecting, Vfs::HostState::Online);
+        expect(ConnectionValidator::CaptivePortal, AccountState::Connecting, Vfs::HostState::Offline);
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
         expect(ConnectionValidator::Timeout, AccountState::NetworkError, Vfs::HostState::Offline);
         expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
         expect(ConnectionValidator::Undefined, AccountState::Disconnected, Vfs::HostState::Offline);
@@ -718,10 +731,39 @@ private Q_SLOTS:
         QCOMPARE(pushedHostState(folder), Vfs::HostState::Paused);
         folder->setSyncPaused(false);
         QCOMPARE(pushedHostState(folder), Vfs::HostState::SignedOut);
+        // signing in: connecting, so offline until connected
         accountState->signIn();
         QVERIFY(!accountState->isSignedOut());
-        QCOMPARE(pushedHostState(folder), Vfs::HostState::SignedOut);
+        QVERIFY(!accountState->isConnected());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
         expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+    }
+
+    /// Behind a captive portal the account is Connecting (AccountState::setState; pause-when-metered takes the same path): Offline, so
+    /// requests fail fast instead of waiting in the blocked job queue.
+    void testHostStateBehindACaptivePortal()
+    {
+        auto accountState = createDummyAccount();
+        connectAccount(accountState.get());
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+
+        // the check the portal triggers ends with CaptivePortal; a later successful check stays Connecting while behind it
+        NetworkInformation::instance()->setForcedCaptivePortal(true);
+        auto restore = qScopeGuard([] { NetworkInformation::instance()->setForcedCaptivePortal(false); });
+        validated(accountState.get(), ConnectionValidator::CaptivePortal);
+        QCOMPARE(accountState->state(), AccountState::Connecting);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+        validated(accountState.get(), ConnectionValidator::Connected);
+        QCOMPARE(accountState->state(), AccountState::Connecting);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+
+        NetworkInformation::instance()->setForcedCaptivePortal(false);
+        validated(accountState.get(), ConnectionValidator::Connected);
+        QCOMPARE(accountState->state(), AccountState::Connected);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
     }
 
     /// The host state is pushed before the vfs starts: a folder of an offline account doesn't start its Space for nothing.

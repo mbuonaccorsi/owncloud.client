@@ -73,11 +73,18 @@ class FileProviderHost;
  *
  * Host states (setHostState(), pushed per Space by Folder through VfsMac). A Space that is not Online replies to
  * requests as its service does (ServerUnreachable; NotAuthenticated when SignedOut, also while it isn't started).
- * The first Space going SignedOut also disconnects the domain temporarily, with "Signed out of <host>" as the reason
- * (once the domain is set up; a domain set up while a Space is signed out is disconnected right after). The first
- * Space back Online afterwards reconnects it, resolves NotAuthenticated and ServerUnreachable and asks every Space to
- * scan. Any other return to Online reconnects the domain and resolves ServerUnreachable. Paused and Offline only
- * reach the Space's service: the domain stays connected.
+ * The host hears of a change of the domain's condition once, not once per Space:
+ * - the first Space going SignedOut disconnects the domain temporarily, with "Signed out of <host>" as the reason (a
+ *   domain set up while a Space is signed out is not reconnected at the setup, and disconnected right after it);
+ * - when no Space is SignedOut any more, whatever their state now (paused, offline), the domain is reconnected and
+ *   NotAuthenticated resolved;
+ * - when no Space is Offline or SignedOut any more (the server is reachable again), the domain is reconnected (unless
+ *   the sign-in did since the server became unreachable) and ServerUnreachable resolved; after a sign-in every Space
+ *   is also asked to scan;
+ * - a single Space going from Paused to Online resolves ServerUnreachable (the domain stayed connected).
+ * Paused and Offline themselves only reach the Space's service. While the user has switched the domain off, the
+ * reconnections and resolutions wait for setUserEnabled(true), which reconnects (unless signed out) and resolves
+ * what waited.
  *
  * hello() refuses an extension speaking another protocol version; only an extension older than the app
  * is also asked to exit (best effort: it exits by itself when it learns the app is newer), never a newer
@@ -129,8 +136,7 @@ public:
 
     /** Forwards the state to the Space's service.
      *
-     * SignedOut also disconnects the domain (see above). Back to Online also reconnects the domain, resolves
-     * ServerUnreachable (and NotAuthenticated after a sign-out) and starts the Space if it isn't started.
+     * Tells the host what changed for the domain (see above). Back to Online also starts the Space if it isn't started.
      */
     void setHostState(const QString &spaceId, Vfs::HostState state);
 
@@ -246,6 +252,13 @@ private:
     void disconnectForSignOut();
     /// The host state of an attached or pending Space is SignedOut.
     bool anySpaceSignedOut() const;
+    /// No attached or pending Space is Offline or SignedOut.
+    bool isServerReachable() const;
+    /** Resolves code with the host, reconnecting the domain first if reconnect is set; returns whether it reconnected.
+     *
+     * Nothing before the domain is set up; while the user switched it off, only noted for setUserEnabled(true).
+     */
+    bool resolveError(ErrorCode code, bool reconnect);
     /// Asks every attached Space to scan (they run when started and Online).
     void scanAllSpaces();
     /// Stops everything; disconnects the domain (temporary) when disconnectDomain is set; retires.
@@ -307,6 +320,13 @@ private:
     bool _userDisabled = false;
     /// The domain is disconnected because a Space was signed out.
     bool _signedOutDisconnected = false;
+    /// Resolutions that came due while the user had switched the domain off (resolveError())
+    bool _authResolvePending = false;
+    bool _unreachableResolvePending = false;
+    /// The sign-in reconnected the domain while the server couldn't be reached: its return only resolves
+    bool _reconnectedWhileUnreachable = false;
+    /// After a sign-in, every Space scans once the server is reachable
+    bool _scanWhenReachable = false;
     /// runs retryStarts() while a start() failed
     QTimer *_startRetryTimer;
     QSet<QString> _materialized;

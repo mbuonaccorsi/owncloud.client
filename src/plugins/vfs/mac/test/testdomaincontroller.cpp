@@ -2043,9 +2043,14 @@ private Q_SLOTS:
         QCOMPARE(a->hostStates.last(), Vfs::HostState::SignedOut);
         QCOMPARE(_host->calls.size(), 3);
         QCOMPARE(_host->calls.last(), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"));
+        // paused while signed out: no Space is signed out any more, the domain comes back (testSignOutPauseSignIn)
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
-        QCOMPARE(_host->calls.size(), 3);
+        QCOMPARE(_host->calls.mid(3),
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)),
+                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        // resumed: its refused requests are retried
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(6), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
         QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
         QCOMPARE(a->hostStates.size(), 6);
         // started once
@@ -2053,7 +2058,8 @@ private Q_SLOTS:
     }
 
     /// Plan §4.8, sign-out row: every Space replies NotAuthenticated (its service gets the state first), the domain is
-    /// disconnected once; the sign-in reconnects, resolves both errors and scans every Space.
+    /// disconnected once. Signing in passes Offline (connecting): the domain comes back when the last Space leaves SignedOut,
+    /// ServerUnreachable is resolved and every Space scans when the last one is Online; each once.
     void testSignOutAndSignIn()
     {
         auto accountState = createDummyAccount();
@@ -2066,6 +2072,9 @@ private Q_SLOTS:
         QCOMPARE(a->scans, 1);
         QCOMPARE(b->scans, 1);
         _host->calls.clear();
+        const QString signedOut = QStringLiteral("disconnectDomain(Signed out of localhost, temporary)");
+        const QString resolvedAuth = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated));
+        const QString resolvedUnreachable = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable));
 
         // the Space has the state when the domain goes
         std::optional<Vfs::HostState> stateAtDisconnect;
@@ -2074,37 +2083,126 @@ private Q_SLOTS:
         // (the controller outlives the test: it shuts down with a later test's aboutToQuit)
         _host->onDisconnectDomain = {};
         QVERIFY(stateAtDisconnect && *stateAtDisconnect == Vfs::HostState::SignedOut);
-        QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+        QCOMPARE(_host->calls, QStringList({signedOut}));
         // the account's other folder: its Space gets it, the domain is disconnected already
         controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::SignedOut);
         QCOMPARE(b->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
         QCOMPARE(_host->calls.size(), 1);
-        // signing in passes Offline (connecting): the domain stays disconnected, nothing is resolved
+
+        // signing in, connecting: back once the last Space is no longer signed out
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
         QCOMPARE(_host->calls.size(), 1);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Offline);
+        QCOMPARE(_host->calls, QStringList({signedOut, QStringLiteral("reconnectDomain()"), resolvedAuth}));
+        QCOMPARE(a->scans, 1);
 
-        // connected
+        // connected: once the last Space is Online, no second reconnect
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
-        QCOMPARE(_host->calls,
-            QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"), QStringLiteral("reconnectDomain()"),
-                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)),
-                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
-        // a forced scan of every Space (b's runs once its own state is Online)
+        QCOMPARE(_host->calls.size(), 3);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls, QStringList({signedOut, QStringLiteral("reconnectDomain()"), resolvedAuth, resolvedUnreachable}));
+        // a forced scan of every Space
         QCOMPARE(a->scans, 2);
         QCOMPARE(b->scans, 2);
         QCOMPARE(a->hostStates.last(), Vfs::HostState::Online);
-        // the other Space back online: an ordinary return, NotAuthenticated is resolved once
-        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
-        QCOMPARE(_host->count(QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))), 1);
-        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
-        QCOMPARE(b->scans, 2);
         // started once each
         QCOMPARE(a->calls.count(QStringLiteral("start")), 1);
         QCOMPARE(b->calls.count(QStringLiteral("start")), 1);
 
+        // offline and back, both Spaces: one reconnect, one resolution, no scan
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(4), QStringList({QStringLiteral("reconnectDomain()"), resolvedUnreachable}));
+        QCOMPARE(a->scans, 2);
+
         // signed out again: disconnected again
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
-        QCOMPARE(_host->count(QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")), 2);
+        QCOMPARE(_host->count(signedOut), 2);
+    }
+
+    /// Signing in while the server can't be reached: the "Signed out" disconnection ends at once; the server's return resolves
+    /// ServerUnreachable without a second reconnect.
+    void testSignInWhileTheServerIsUnreachable()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        const int scans = a->scans;
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        _host->calls.clear();
+
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))}));
+        QCOMPARE(a->scans, scans);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(2), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(a->scans, scans + 1);
+    }
+
+    /// Sign-out, then pause, then sign-in: the domain doesn't stay "Signed out" while the folder is paused.
+    void testSignOutPauseSignIn()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        QCOMPARE(_host->calls.last(), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"));
+        _host->calls.clear();
+
+        // paused (Folder's precedence): no Space is signed out any more
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QCOMPARE(_host->calls.mid(0, 2),
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))}));
+        const int calls = _host->calls.size();
+        // the sign-in happens while paused (nothing reaches this Space), then the folder resumes
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(calls), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 1);
+        QCOMPARE(_host->count(QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")), 0);
+    }
+
+    /// While switched off in System Settings the host hears no reconnection or resolution; switching on does them, and doesn't
+    /// reconnect a domain disconnected for a sign-out.
+    void testHostStateWhileSwitchedOff()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        const QString reconnect = QStringLiteral("reconnectDomain()");
+        const QString resolvedAuth = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated));
+        const QString resolvedUnreachable = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable));
+        const QString workingSet = QStringLiteral("signalEnumerator(%1)").arg(workingSetId());
+
+        // offline and back while switched off
+        _host->switchByUser(false);
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QVERIFY(_host->calls.isEmpty());
+        _host->switchByUser(true);
+        QCOMPARE(_host->calls, QStringList({reconnect, resolvedUnreachable, workingSet}));
+
+        // switched on while signed out: not reconnected
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        _host->switchByUser(false);
+        _host->switchByUser(true);
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"), workingSet}));
+
+        // signed in while switched off: all of it waits for the switch
+        _host->calls.clear();
+        _host->switchByUser(false);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QVERIFY(_host->calls.isEmpty());
+        _host->switchByUser(true);
+        QCOMPARE(_host->calls, QStringList({reconnect, resolvedAuth, resolvedUnreachable, workingSet}));
     }
 
     /// Signed out at launch: the domain is set up, then disconnected; the Space starts after the sign-in.
@@ -2118,10 +2216,10 @@ private Q_SLOTS:
         FakeSpaceService *a = service(QStringLiteral("space-a"));
         QCOMPARE(a->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
         QVERIFY(a->calls.isEmpty());
+        // not reconnected at the setup: it stays disconnected, for the sign-out now
         QCOMPARE(_host->calls,
             QStringList({QStringLiteral("addDomain(%1)").arg(domainDisplayName(account)), QStringLiteral("domainRootPath()"),
-                QStringLiteral("reconnectDomain()"), QStringLiteral("connectBackend()"),
-                QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+                QStringLiteral("connectBackend()"), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
         // requests into the Space that isn't started: the user must sign in
         const StoredItem file = storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-root"), QStringLiteral("f"));
         QVERIFY(controller->store()->upsert(file) > 0);
@@ -2161,10 +2259,9 @@ private Q_SLOTS:
             > 0);
         QVERIFY(!itemError(controller, QStringLiteral("b-file")));
 
-        // resumed: the work that failed meanwhile is retried
+        // resumed: the work that failed meanwhile is retried; the domain stayed connected
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
-        QCOMPARE(_host->calls,
-            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
         QVERIFY(!_host->calls.join(QLatin1Char(' ')).contains(QStringLiteral("disconnectDomain")));
     }
 
@@ -2357,19 +2454,19 @@ private Q_SLOTS:
         controller->setHostState(spaceA, Vfs::HostState::SignedOut);
         controller->setHostState(spaceB, Vfs::HostState::SignedOut);
         QCOMPARE(loopback->calls(), QStringList({signedOut}));
-        // sign-in
+        // sign-in, through Offline (connecting): once for the domain
+        controller->setHostState(spaceA, Vfs::HostState::Offline);
+        controller->setHostState(spaceB, Vfs::HostState::Offline);
         controller->setHostState(spaceA, Vfs::HostState::Online);
         controller->setHostState(spaceB, Vfs::HostState::Online);
-        QCOMPARE(loopback->calls(),
-            QStringList({signedOut, QStringLiteral("reconnectDomain()"), resolvedAuth, resolvedUnreachable, QStringLiteral("reconnectDomain()"),
-                resolvedUnreachable}));
+        QCOMPARE(loopback->calls(), QStringList({signedOut, QStringLiteral("reconnectDomain()"), resolvedAuth, resolvedUnreachable}));
         loopback->clearCalls();
 
         // a paused Space: nothing reaches the system until it resumes
         controller->setHostState(spaceA, Vfs::HostState::Paused);
         QVERIFY(loopback->calls().isEmpty());
         controller->setHostState(spaceA, Vfs::HostState::Online);
-        QCOMPARE(loopback->calls(), QStringList({QStringLiteral("reconnectDomain()"), resolvedUnreachable}));
+        QCOMPARE(loopback->calls(), QStringList({resolvedUnreachable}));
         loopback->clearCalls();
 
         // switched off and on in System Settings
@@ -2393,11 +2490,13 @@ private Q_SLOTS:
         processDeferredDeletes();
         QVERIFY(!controller);
 
-        // relaunch while signed out: set up, reconnected, served, then disconnected for the sign-out
+        // relaunch while signed out: set up and served, not reconnected, disconnected for the sign-out
         controller = DomainController::forAccount(account);
         controller->setHostState(spaceA, Vfs::HostState::SignedOut);
         QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
-        QCOMPARE(loopback->calls(), QStringList(setup) << signedOut);
+        QStringList signedOutSetup = setup;
+        signedOutSetup.removeAll(QStringLiteral("reconnectDomain()"));
+        QCOMPARE(loopback->calls(), signedOutSetup << signedOut);
         QVERIFY(service(spaceA)->calls.isEmpty());
         DomainController::setHostFactory({});
     }

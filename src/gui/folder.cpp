@@ -403,26 +403,14 @@ void Folder::pushHostState()
     if (!_accountState) {
         return;
     }
-    switch (_accountState->state()) {
-    case AccountState::SignedOut:
-    case AccountState::AskingCredentials:
-        _accountHostState = Vfs::HostState::SignedOut;
-        break;
-    case AccountState::Connected:
-        _accountHostState = Vfs::HostState::Online;
-        break;
-    case AccountState::Connecting:
-        // the connection is only being checked again: the last verdict stands
-        break;
-    case AccountState::Disconnected:
-    case AccountState::ServiceUnavailable:
-    case AccountState::MaintenanceMode:
-    case AccountState::NetworkError:
-    case AccountState::ConfigurationError:
-        _accountHostState = Vfs::HostState::Offline;
-        break;
+    Vfs::HostState state = Vfs::HostState::Offline;
+    if (syncPaused()) {
+        state = Vfs::HostState::Paused;
+    } else if (_accountState->isSignedOut() || _accountState->state() == AccountState::AskingCredentials) {
+        state = Vfs::HostState::SignedOut;
+    } else if (_accountState->isConnected()) {
+        state = Vfs::HostState::Online;
     }
-    const Vfs::HostState state = syncPaused() ? Vfs::HostState::Paused : _accountHostState;
     qCDebug(lcFolder) << "Folder" << displayName() << "host state" << state;
     _vfs->setHostState(state);
 }
