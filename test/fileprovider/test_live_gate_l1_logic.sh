@@ -347,7 +347,8 @@ printf '#!/bin/sh\n[ %s = 0 ] && touch "%s/evicted"\nexit %s\n' "$3" "\$CASE_DIR
 chmod +x "\$CASE_DIR/bin/fileproviderctl"; PATH="\$CASE_DIR/bin:\$PATH"
 cmd_reply() { LINE='$2'; case "\$LINE" in "EVICT "*) [ "$4" = 1 ] && touch "\$CASE_DIR/evicted" ;; esac; [ -n "\$LINE" ]; }
 ls() { if [ -e "\$CASE_DIR/evicted" ]; then echo "-rw-r--r-- 1 u s dataless 4096 report.txt"; else echo "-rw-r--r-- 1 u s - 4096 report.txt"; fi; }
-cat_check() { echo "FETCH id=R" >> "\$probe_out"; RC=0; return 0; }
+cat_check() { ${5:-echo "FETCH id=R" >> "\$probe_out"; RC=0; return 0}; }
+${6:-}
 step_ok=1
 $(step_block 10)
 printf 'ANSWER: %s\n' "\${answers[@]}"
@@ -367,6 +368,24 @@ test_step10() {
     step10 probe-evicts 'EVICT space=alpha path=docs/report.txt id=R error=None message=' 64 1
     assert_line "the probe evicts: PASS" "-- Step 10: PASS"
     assert_contains "... by the probe" "$OUT" "evicted by the probe's evict (NSFileProviderManager), re-fetched"
+
+    # W4-D test additions: the other branches of evict_way
+    step10 probe-says-none 'EVICT space=alpha path=docs/report.txt id=R error=None message=' 64 0
+    assert_line "the probe says None but the file stays downloaded: FAIL, never OBSERVE (the probe was the way)" "-- Step 10: FAIL - not evicted"
+    assert_contains "... the answer names the probe and its exit" "$OUT" "NOT evicted (the probe's evict (NSFileProviderManager): exit 0"
+    step10 probe-evicts-cat-fails 'EVICT space=alpha path=docs/report.txt id=R error=None message=' 64 1 'echo "FETCH id=R" >> "$probe_out"; RC=1; return 1'
+    assert_line "evicted, but cat fails afterwards: FAIL" "-- Step 10: FAIL"
+    assert_contains "... the answer says the re-fetch failed" "$OUT" "evicted by the probe's evict (NSFileProviderManager), but the re-fetch FAILED"
+    step10 probe-evicts-no-fetch 'EVICT space=alpha path=docs/report.txt id=R error=None message=' 64 1 'RC=0; return 0'
+    assert_line "evicted, cat works from nowhere (no new FETCH event): FAIL" "-- Step 10: FAIL"
+    step10 probe-silent '' 64 0
+    assert_line "no reply from the probe at all and fileproviderctl without evict: OBSERVE (no way was available)" "-- Step 10: OBSERVE"
+    # asked, and nobody removes the download: a bounded FAIL, never OBSERVE
+    step10 asked 'ERROR command evict: unknown command (add, edit)' 64 0 '' 'interactive=1; read() { return 1; }'
+    assert_line "interactive, nothing evicted by any way and not by hand: FAIL" "-- Step 10: FAIL - not evicted"
+    assert_contains "... the user was told what to do" "$OUT" "In Finder, right-click"
+    assert_contains "... the answer says Finder did not either" "$OUT" "and not by Finder Remove Download either"
+    assert_no_line "... no OBSERVE" "-- Step 10: OBSERVE"
 }
 
 # ---------------------------------------------------------------------------------------------

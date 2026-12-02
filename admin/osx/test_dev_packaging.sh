@@ -13,6 +13,7 @@
 #               live_gate_l0.sh / live_gate_l1.sh --dry-run against synthetic bundles and a
 #               throwaway git worktree: seconds, needs nothing built
 #   gate_l1     only live_gate_l1.sh --dry-run (the guard's refusals) against synthetic bundles
+#   gate_l2     only live_gate_l2.sh --dry-run (the guard's refusals, the L2 checks) against synthetic bundles
 #   configure   scratch CMake configures (no client build) and an xcodebuild of the extension
 #               with exactly the command line CMake generated, for several team/identity
 #               settings: Info.plist, entitlements, peer team: a minute or two
@@ -634,6 +635,163 @@ test_live_gate_l1() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# live_gate_l2.sh --dry-run: arguments and the guard, with the L2 checks (the probe's L2 commands, the pin action)
+# ---------------------------------------------------------------------------------------------
+
+# add_probe_l2 <app> [l1|partial]: a probe stub whose usage text is the real one's (the gate looks for it in the binary
+# instead of running it); "l1": the usage of an L1-era probe, which has --fake-server and none of the L2 commands;
+# "partial": one with the commands up to evict only
+add_probe_l2() {
+    local kind="${2:-l2}"
+    if [ ! -x "$work/bin/probe-$kind" ]; then
+        local extra='"--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online signout pause info list withheld stall fail hold evict download pin unpin materialized quit\n"'
+        [ "$kind" != l1 ] || extra='"--fake-server commands: add edit rename move delete scan offline online info withheld stall quit\n"'
+        [ "$kind" != partial ] || extra='"--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online info list withheld stall fail hold evict quit\n"'
+        cat > "$work/probe-$kind.c" <<C
+#include <stdio.h>
+static const char usage[] = "usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] | --fake-server --remove\n";
+static const char commands[] = $extra;
+int main(void) { FILE *f = fopen(MARKER, "a"); if (f) { fputs(usage, f); fputs(commands, f); fclose(f); } return 0; }
+C
+        cc -DMARKER="\"$LAUNCH_MARKER\"" -o "$work/bin/probe-$kind" "$work/probe-$kind.c" 2>"$work/cc.err" || { cat "$work/cc.err" >&2; return 1; }
+    fi
+    cp "$work/bin/probe-$kind" "$1/Contents/MacOS/$PROBE"
+}
+
+# add_actions <app> <ids...>: the extension's Info.plist declares those Finder actions
+add_actions() {
+    local app="$1" i=0 id plist; shift
+    plist="$app/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist"
+    "$PB" -c "Delete :NSExtension:NSExtensionFileProviderActions" "$plist" >/dev/null 2>&1
+    "$PB" -c "Add :NSExtension:NSExtensionFileProviderActions array" "$plist" >/dev/null
+    for id in "$@"; do
+        "$PB" -c "Add :NSExtension:NSExtensionFileProviderActions:$i dict" \
+            -c "Add :NSExtension:NSExtensionFileProviderActions:$i:NSExtensionFileProviderActionIdentifier string $id" "$plist" >/dev/null
+        i=$((i + 1))
+    done
+}
+
+test_live_gate_l2() {
+    section "live_gate_l2.sh --dry-run"
+    local l2="$root/test/fileprovider/live_gate_l2.sh" d apps app b id=com.example.dev sign_ents
+    local pin=com.owncloud.fileprovider.action.pin unpin=com.owncloud.fileprovider.action.unpin
+    # g <args...>: with the launch-ish commands stubbed on PATH, and no stand-in for /Applications
+    g() { run env -u OC_L2_DRY_RUN_APPS_DIR PATH="$work/nolaunch:$PATH" "$l2" "$@"; }
+    # g_in <apps dir> <args...>: with <apps dir> standing in for /Applications
+    g_in() { local a="$1"; shift; run env OC_L2_DRY_RUN_APPS_DIR="$a" PATH="$work/nolaunch:$PATH" "$l2" "$@"; }
+    # resign <bundle>: the extension's Info.plist changed, so its signature and the app's are made again (ad hoc only)
+    resign() {
+        codesign --force --sign - --entitlements "$d/build/ents/FileProviderExt.entitlements" "$1/Contents/PlugIns/FileProviderExt.appex" >/dev/null 2>&1
+        codesign --force --sign - --identifier $id --entitlements "$sign_ents" "$1/Contents/MacOS/$PROBE" >/dev/null 2>&1
+        codesign --force --sign - --entitlements "$sign_ents" "$1" >/dev/null 2>&1
+    }
+    : > "$work/LAUNCH_CALLS"
+
+    d="$work/l2"; apps="$d/Applications"; mkdir -p "$apps" "$d/tmp"
+    mkbundle "$d/build" App $id ext:""; add_probe_l2 "$d/build/App.app" || { fail "cannot compile the probe stub"; return; }
+    "$PB" -c "Add :NSExtension dict" -c "Add :NSExtension:NSExtensionFileProviderDocumentGroup string ABCDE12345.$id" \
+        "$d/build/App.app/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist" >/dev/null
+    add_actions "$d/build/App.app" $pin $unpin
+    run "$here/sign_dev.sh" "$d/build/App.app" - "$d/build/ents"; assert_rc_ok "the dry-run bundle is signed"
+    ditto "$d/build/App.app" "$apps/App.app"; app="$apps/App.app"
+    sign_ents="$d/build/ents/app.entitlements"
+
+    g; assert_rc_refused "no arguments are refused" "usage"
+    assert_eq "a usage error exits 100" "100" "$RC"
+    g --dry-run "$app" "$app"; assert_rc_refused "two bundles are refused" "usage"
+    g --bogus "$app"; assert_rc_refused "an unknown option is refused" "unknown option"
+    g --dry-run --out; assert_rc_refused "--out without a directory is refused" "--out needs a directory"
+    g --dry-run "$d/Missing.app"; assert_rc_refused "a non-bundle is refused" "not an app bundle"
+
+    # the stock bundle id, whatever else is right with the bundle
+    mkbundle "$d/stock" Stock com.owncloud.desktopclient plain
+    g_in "$d/stock" --dry-run "$d/stock/Stock.app"; assert_rc_refused "the stock bundle id is refused" "stock bundle id com.owncloud.desktopclient"
+    assert_eq "... exit 100" "100" "$RC"
+    b="$apps/StockFull.app"; ditto "$d/build/App.app" "$b"
+    "$PB" -c "Set :CFBundleIdentifier com.owncloud.desktopclient" "$b/Contents/Info.plist" >/dev/null
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a complete bundle with the stock id is refused too" "stock bundle id"
+
+    # outside /Applications
+    g --dry-run "$app"; assert_rc_refused "a bundle outside /Applications is refused" "is not under /Applications"
+    g_in "$apps" --dry-run "$d/build/App.app"; assert_rc_refused "a bundle outside the stand-in is refused" "is not under $apps"
+    mkdir -p "$d/outside"; ditto "$d/build/App.app" "$d/outside/Moved.app"; ln -s "$d/outside/Moved.app" "$apps/Linked.app"
+    g_in "$apps" --dry-run "$apps/Linked.app"; assert_rc_refused "a symlink in Applications to a bundle elsewhere is refused" "is not under $apps"
+    mkdir -p "$d/Apps-evil"; ditto "$d/build/App.app" "$d/Apps-evil/Sibling.app"
+    g_in "$apps" --dry-run "$d/Apps-evil/Sibling.app"; assert_rc_refused "a sibling whose directory name starts like the stand-in is refused" "is not under $apps"
+    g_in "$apps" "$app"; assert_rc_refused "the stand-in is refused without --dry-run" "with --dry-run only"
+    assert_eq "... exit 100" "100" "$RC"
+    run env OC_L1_DRY_RUN_APPS_DIR="$apps" OC_L0_DRY_RUN_APPS_DIR="$apps" PATH="$work/nolaunch:$PATH" "$l2" --dry-run "$app"
+    assert_rc_refused "the L0 and L1 stand-ins are not L2's: still /Applications" "is not under /Applications"
+    g_in "$d/no-such-dir" --dry-run "$app"; assert_rc_refused "a stand-in that doesn't exist is refused" "no such directory"
+
+    # the complete bundle
+    TMPDIR="$d/tmp" g_in "$apps" --dry-run "$app"
+    assert_rc_ok "the complete dev bundle passes the guard"
+    assert_contains "the dry run says what it would do" "$OUT" "DRY RUN: guard passed for $app"
+    assert_contains "... steps 1-17" "$OUT" "would run steps 1-17"
+    assert_contains "... reports the bundle id and the ad hoc team" "$OUT" "bundle id $id, team 'none: ad hoc, informational only', app group ABCDE12345.$id"
+    assert_contains "... names the probe mode and the domain" "$OUT" "--fake-server (domain fpprobe-fake)"
+    assert_contains "... TextEdit only with --apps" "$OUT" "TextEdit in step 5: no (without --apps)"
+    g_in "$apps" --dry-run --apps --no-prompt "$app"; assert_rc_ok "--apps and --no-prompt are accepted"
+    assert_contains "--apps: TextEdit in step 5" "$OUT" "TextEdit in step 5: yes (--apps)"
+    assert_contains "--no-prompt: the observations are OBSERVE" "$OUT" "recording the manual observations as OBSERVE"
+    g_in "$apps" --dry-run --out "$d/report" "$app"; assert_rc_ok "--out is accepted"
+    assert_absent "a dry run writes no report" "$d/report"
+    assert_eq "a dry run leaves nothing in TMPDIR" "" "$(ls -A "$d/tmp")"
+
+    # the L2 guard: an L1-era probe (--fake-server, none of the L2 commands)
+    b="$apps/L1Probe.app"; ditto "$d/build/App.app" "$b"; add_probe_l2 "$b" l1; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an L1-era probe is refused" "has no L2 commands"
+    assert_eq "... exit 100" "100" "$RC"
+    # a probe with only part of the commands
+    b="$apps/PartialProbe.app"; ditto "$d/build/App.app" "$b"
+    add_probe_l2 "$b" partial; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a probe without pin/materialized is refused" "has no L2 commands"
+
+    # an extension without the pin action
+    b="$apps/NoPin.app"; ditto "$d/build/App.app" "$b"; add_actions "$b"; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an extension without any action is refused" "no \"Always Keep Downloaded\" action ($pin)"
+    b="$apps/OnlyUnpin.app"; ditto "$d/build/App.app" "$b"; add_actions "$b" $unpin; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an extension with only the unpin action is refused" "no \"Always Keep Downloaded\" action"
+    b="$apps/OtherAction.app"; ditto "$d/build/App.app" "$b"; add_actions "$b" com.example.other; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an extension with another action is refused" "no \"Always Keep Downloaded\" action"
+    b="$apps/PinOnly.app"; ditto "$d/build/App.app" "$b"; add_actions "$b" $pin; resign "$b"
+    g_in "$apps" --dry-run "$b"; assert_rc_ok "the pin action alone is enough for the guard"
+
+    # signatures
+    b="$apps/Unsigned.app"; ditto "$d/build/App.app" "$b"; echo changed > "$b/Contents/Resources/data.txt"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a bundle whose signature doesn't verify is refused" "not validly signed"
+    b="$apps/ProbeChanged.app"; ditto "$d/build/App.app" "$b"; printf 'x' >> "$b/Contents/MacOS/$PROBE"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a probe changed after signing is refused" "not validly signed"
+    b="$apps/PlistChanged.app"; ditto "$d/build/App.app" "$b"
+    "$PB" -c "Set :NSExtension:NSExtensionFileProviderActions:0:NSExtensionFileProviderActionIdentifier $pin" "$b/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist" >/dev/null
+    printf '\n' >> "$b/Contents/PlugIns/FileProviderExt.appex/Contents/Info.plist"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an extension's Info.plist changed after signing is refused" "not validly signed"
+    b="$apps/NotSigned.app"; ditto "$d/build/App.app" "$b"; codesign --remove-signature "$b" >/dev/null 2>&1; rm -rf "$b/Contents/_CodeSignature"
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "an unsigned bundle is refused" "not validly signed"
+    b="$apps/ProbeAsItself.app"; ditto "$d/build/App.app" "$b"
+    codesign --force --sign - --entitlements "$sign_ents" "$b/Contents/MacOS/$PROBE" >/dev/null 2>&1
+    codesign --force --sign - --entitlements "$sign_ents" "$b" >/dev/null 2>&1
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a probe not signed as the app is refused" "the probe is signed as '$PROBE"
+    b="$apps/ProbeOtherGroup.app"; ditto "$d/build/App.app" "$b"
+    write_entitlements "$d/other.entitlements" false "ABCDE12345.com.example.other"
+    codesign --force --sign - --identifier $id --entitlements "$d/other.entitlements" "$b/Contents/MacOS/$PROBE" >/dev/null 2>&1
+    codesign --force --sign - --entitlements "$sign_ents" "$b" >/dev/null 2>&1
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a probe with another app group is refused" "app group entitlement is 'ABCDE12345.com.example.other'"
+    b="$apps/NoProbe.app"; ditto "$d/build/App.app" "$b"; rm "$b/Contents/MacOS/$PROBE"; codesign --force --sign - --entitlements "$sign_ents" "$b" >/dev/null 2>&1
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a bundle without the probe is refused" "no probe"
+    b="$apps/NoExt.app"; ditto "$d/build/App.app" "$b"; rm -rf "$b/Contents/PlugIns/FileProviderExt.appex"; codesign --force --sign - --entitlements "$sign_ents" "$b" >/dev/null 2>&1
+    g_in "$apps" --dry-run "$b"; assert_rc_refused "a bundle without the extension is refused" "no File Provider extension"
+
+    # the help is the header
+    g --help; assert_rc_ok "--help"; assert_contains "--help shows the usage" "$OUT" "Usage: live_gate_l2.sh"
+
+    assert_absent "the dry runs started neither an app nor the probe" "$LAUNCH_MARKER"
+    assert_eq "no open, launchctl, pluginkit, lsregister, osascript, killall or fileproviderctl call" "" "$(cat "$work/LAUNCH_CALLS")"
+    unset -f g g_in resign
+}
+
+# ---------------------------------------------------------------------------------------------
 # setup_dev_branding.sh, in a throwaway detached worktree
 # ---------------------------------------------------------------------------------------------
 
@@ -959,12 +1117,13 @@ test_toggle() {
 stages=("$@"); [ ${#stages[@]} -gt 0 ] || stages=(scripts)
 for s in "${stages[@]}"; do
     case "$s" in
-        scripts) test_sign_dev; test_install_dev; test_live_gate_l0; test_live_gate_l1; test_branding ;;
+        scripts) test_sign_dev; test_install_dev; test_live_gate_l0; test_live_gate_l1; test_live_gate_l2; test_branding ;;
         gate_l1) test_live_gate_l1 ;;
+        gate_l2) test_live_gate_l2 ;;
         configure) test_configure ;;
         build) test_build ;;
         toggle) test_toggle ;;
-        all) test_sign_dev; test_install_dev; test_live_gate_l0; test_live_gate_l1; test_branding; test_configure; test_build; test_toggle ;;
+        all) test_sign_dev; test_install_dev; test_live_gate_l0; test_live_gate_l1; test_live_gate_l2; test_branding; test_configure; test_build; test_toggle ;;
         -h|--help) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit 0 ;;
         *) echo "unknown stage: $s" >&2; exit 100 ;;
     esac

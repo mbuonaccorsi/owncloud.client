@@ -500,6 +500,293 @@ EOF
     assert_contains "... naming the expected one" "$OUT" "the pinned badge is com.example.l2logic.FileProviderExt.pinned"
 }
 
+# ---------------------------------------------------------------------------------------------
+# W4-D test additions: steps 5, 6, 9, 11, 12, 13 and the cleanup, each with made-up probe replies for both outcomes.
+# Nothing here may reach a tty (read is stubbed) or the real osascript.
+# ---------------------------------------------------------------------------------------------
+
+# no tty, no TextEdit, in every case below
+SAFE='
+read() { return 1; }
+osascript() { echo "OSASCRIPT RAN" >&2; return 99; }
+'
+
+test_step5() {
+    section "step 5 (Q3): safe-save, the temp file and the prompt"
+    # step5 <name> <saved version on the server: 1|0> <entries of Alpha/l2> <interactive: 0|1> [a write event after the rename]
+    step5() {
+        runcase "s5-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2; interactive=$4
+probe_out="\$out/probe.out"; : > "\$probe_out"
+$STUBS
+$SAFE
+local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; [ "\$label" != q3-rename ] || { [ -z '${5:-}' ] || printf '%s\n' '${5:-}' >> "\$probe_out"; }; return \$RC; }
+wait_server() { WAITED_MS=1; LINE="INFO space=alpha path=\$3 type=file size=1 sha1=x id=DOC etag=e"; case "\$4" in *" sha1="*) [ "$2" = 1 ];; *) return 0;; esac; }
+server_entries() { printf '%s\n' $3 > "\$out/\$3.entries"; }
+step_ok=1
+$(step_block 5)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step5 clean 1 "'f/300/a/a/doc.txt'" 0
+    assert_line "saved, no temp file: PASS" "-- Step 5: PASS"
+    assert_line "not interactive: the question is not asked, an OBSERVE answer" "Q3: OBSERVE (not asked, not interactive)"
+    assert_no_line "TextEdit never ran without --apps" "OSASCRIPT RAN"
+    assert_contains "... and says so" "$OUT" "TextEdit: SKIP (run with --apps"
+    step5 notsaved 0 "'f/300/a/a/doc.txt'" 0
+    assert_line "the saved version never reached the server: FAIL" "-- Step 5: FAIL"
+    step5 temp 1 "'f/300/a/a/doc.txt' 'f/400/s/s/.doc.txt.l2-save.tmp'" 0
+    assert_line "a safe-save temp file left on the server: FAIL" "-- Step 5: FAIL"
+    assert_contains "... naming it" "$OUT" "no temp file on the server: .doc.txt.l2-save.tmp"
+    step5 lock 1 "'f/300/a/a/doc.txt' 'f/1/a/a/.~lock.doc.txt#'" 0
+    assert_line "a LibreOffice lock file left on the server: FAIL" "-- Step 5: FAIL"
+    step5 office 1 "'f/300/a/a/doc.txt' 'f/1/a/a/~\$doc.docx'" 0
+    assert_line "an Office lock file left on the server: FAIL" "-- Step 5: FAIL"
+    step5 legit 1 "'f/300/a/a/doc.txt' 'f/1/a/a/notes~.txt' 'f/1/a/a/report.tmp.txt'" 0
+    assert_line "names that merely look like temp files are not: PASS" "-- Step 5: PASS"
+    step5 failedwrite 1 "'f/300/a/a/doc.txt'" 0 "MODIFY id=DOC fields=1 error=CannotSynchronize"
+    assert_line "a write that failed during the saves: FAIL" "-- Step 5: FAIL"
+    # the user is asked and never answers: bounded by T_PROMPT, an OBSERVE answer, the step is not failed by it
+    step5 silent 1 "'f/300/a/a/doc.txt'" 1
+    assert_line "asked, no answer within the prompt timeout: PASS" "-- Step 5: PASS"
+    assert_contains "... recorded as OBSERVE with the timeout" "$OUT" "Q3: OBSERVE (no answer within 1s)"
+    assert_contains "... the question was shown" "$OUT" ">>> If Pages, Numbers, Keynote or Word is installed"
+}
+
+test_step6() {
+    section "step 6 (Q4): collision, .DS_Store, the quota (507 on the PUT only)"
+    # step6 <name> <quota events> <.DS_Store events> <entries of Alpha/l2> <.DS_Store on the server: 1|0> <quota.bin on the server: 1|0>
+    step6() {
+        runcase "s6-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2
+probe_out="\$out/probe.out"; : > "\$probe_out"; : > "\$CASE_DIR/cmds"
+$STUBS
+$SAFE
+cmd_reply() { printf '%s\n' "\$1" >> "\$CASE_DIR/cmds"; case "\$1" in add*) LINE="CHANGED \$1" ;; fail*) LINE="FAIL x" ;; *) LINE="" ;; esac; return 0; }
+local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; case "\$label" in q4-dsstore) printf '%s\n' $3 >> "\$probe_out" ;; q4-quota) printf '%s\n' $2 >> "\$probe_out" ;; esac; return \$RC; }
+wait_server() { WAITED_MS=1; if [ "\$4" = "\$GONE" ]; then case "\$3" in l2/.DS_Store) [ "$5" = 0 ] ;; l2/quota.bin) [ "$6" = 0 ] ;; *) return 0 ;; esac; else return 0; fi; }
+server_entries() { printf '%s\n' $4 | sed "s/LOCAL/\$local_clash_sha/g" > "\$out/\$3.entries"; }
+step_ok=1
+$(step_block 6)
+sed 's/^/CMD: /' "\$CASE_DIR/cmds"
+EOF
+    }
+    local quota_ok="'CREATE parent=p name=quota.bin error=InsufficientQuota'" ds_ok="'CREATE parent=p name=.DS_Store error=ExcludedFromSync'"
+    local copy="'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt'"
+    step6 clean "$quota_ok" "$ds_ok" "$copy" 0 0
+    assert_line "all as it should be: PASS" "-- Step 6: PASS"
+    assert_line "the server is told to fail the PUT only" "CMD: fail alpha l2/quota.bin 507 PUT"
+    assert_eq "no failure without the verb is ever set (a listing before the PUT must work)" "0" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin 507$')"
+    assert_eq "the failure is lifted afterwards, once" "1" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin off$')"
+    assert_eq "... after the one that set it" "507 PUT|off" "$(printf '%s\n' "$OUT" | sed -n 's/^CMD: fail alpha l2\/quota\.bin \(.*\)$/\1/p' | paste -sd '|' -)"
+    step6 collision-lost "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt'" 0 0
+    assert_line "the local clash.txt never reached the server: FAIL" "-- Step 6: FAIL"
+    step6 quota-ok "'CREATE parent=p name=quota.bin error=None'" "$ds_ok" "$copy" 0 0
+    assert_line "quota.bin accepted although the PUT is refused: FAIL (no InsufficientQuota)" "-- Step 6: FAIL"
+    assert_eq "... the failure is lifted all the same" "1" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: fail alpha l2/quota\.bin off$')"
+    step6 quota-loop "'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota'" "$ds_ok" "$copy" 0 0
+    assert_line "createItem retried more than the threshold: FAIL (a loop)" "-- Step 6: FAIL"
+    step6 quota-three "'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota' 'CREATE parent=p name=quota.bin error=InsufficientQuota'" "$ds_ok" "$copy" 0 0
+    assert_line "exactly the threshold (3) calls: still PASS" "-- Step 6: PASS"
+    step6 quota-onserver "$quota_ok" "$ds_ok" "$copy" 0 1
+    assert_line "quota.bin on the server although the PUT failed: FAIL" "-- Step 6: FAIL"
+    step6 ds-onserver "$quota_ok" "$ds_ok" "$copy" 1 0
+    assert_line ".DS_Store uploaded: FAIL" "-- Step 6: FAIL"
+    step6 ds-loop "$quota_ok" "'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize' 'CREATE parent=p name=.DS_Store error=CannotSynchronize'" "$copy" 0 0
+    assert_line ".DS_Store createItem retried in a loop: FAIL" "-- Step 6: FAIL"
+}
+
+test_step9() {
+    section "step 9 (Q7): evict through the probe, cat, the materialised set"
+    # step9 <name> <evict error> <the file becomes dataless: 1|0> <the set drops it: 1|0> <cat fetches: 1|0> <download fetches: 1|0>
+    step9() {
+        runcase "s9-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; mkdir -p "\$alpha/docs"; probe_out="\$out/probe.out"; : > "\$probe_out"
+$STUBS
+$SAFE
+mat="\$CASE_DIR/mat"; dl="\$CASE_DIR/dataless"
+dataless() { [ -e "\$dl" ]; }
+server_info() { LINE="INFO space=alpha path=\$2 type=file size=4096 sha1=REPORTSHA id=R etag=e"; return 0; }
+cat_check() { RC=0; touch "\$mat"; rm -f "\$dl"; [ "$5" != 1 ] || echo "FETCH id=R" >> "\$probe_out"; return 0; }
+wait_materialized() { WAITED_MS=1; case "\$2" in yes) [ -e "\$mat" ] ;; no) [ ! -e "\$mat" ] ;; esac; }
+cmd_reply() {
+    case "\$1" in
+        evict*) LINE="EVICT space=alpha path=docs/report.txt id=R error=$2 message="; [ "$3" != 1 ] || touch "\$dl"; [ "$4" != 1 ] || rm -f "\$mat" ;;
+        download*) LINE="DOWNLOAD space=alpha path=docs/notes.txt id=N"; [ "$6" != 1 ] || echo "FETCHED id=N bytes=1" >> "\$probe_out" ;;
+    esac
+    return 0
+}
+step_ok=1
+$(step_block 9)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step9 pass None 1 1 1 1
+    assert_line "evicted, dataless, set follows, fetched again: PASS" "-- Step 9: PASS"
+    assert_contains "... the answer says the download fetched" "$OUT" "requestDownload fetched it"
+    step9 unsupported Unsupported 0 1 1 1
+    assert_line "the probe's evict failed (Unsupported): FAIL" "-- Step 9: FAIL"
+    step9 errorbutgone Unsupported 1 1 1 1
+    assert_line "the probe's evict answered an error although the file went dataless (something else evicted it): FAIL" "-- Step 9: FAIL"
+    step9 nothing None 0 1 1 1
+    assert_line "evict says None but the file stays downloaded: FAIL (bounded)" "-- Step 9: FAIL"
+    assert_contains "... the check names it" "$OUT" "docs/report.txt is dataless"
+    step9 setstays None 1 0 1 1
+    assert_line "the materialised set still lists the evicted file: FAIL" "-- Step 9: FAIL"
+    step9 nofetch None 1 1 0 1
+    assert_line "cat after the eviction without a new FETCH: FAIL" "-- Step 9: FAIL"
+    step9 nodownload None 1 1 1 0
+    assert_line "requestDownload without a fetch is a note, not a failure: PASS" "-- Step 9: PASS"
+    assert_contains "... noted" "$OUT" "requestDownload: no fetch within"
+}
+
+test_step11_to_13() {
+    section "steps 11-13 (Q9-Q11): sign-out, pause, the provider switched off"
+    # step11 <name> <unlisted folder ok: 1|0> <signout disconnects: 1|0> <ls exit status> <reconnected: 1|0> <resolved: 1|0> <lists after online: 1|0> <interactive>
+    step11() {
+        runcase "s11-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; root="\$CASE_DIR/root"; mkdir -p "\$alpha" "\$root"; probe_out="\$out/probe.out"; : > "\$probe_out"; interactive=$8
+$STUBS
+$SAFE
+unlisted_folder() { [ "$2" = 1 ]; }
+run_timed() { RC=$4; echo "ls: made up" > "\$out/\$2.txt"; }
+wait_ls() { WAITED_MS=1; [ "$7" = 1 ]; }
+cmd_reply() {
+    case "\$1" in
+        signout) LINE="HOST_STATE space=alpha state=SignedOut"; [ "$3" != 1 ] || echo "DISCONNECT_DOMAIN temporary=0 reason=Signed out" >> "\$probe_out" ;;
+        online) LINE="HOST_STATE space=alpha state=Online"; [ "$5" != 1 ] || echo RECONNECT_DOMAIN >> "\$probe_out"; [ "$6" != 1 ] || echo "ERROR_RESOLVED code=NotAuthenticated" >> "\$probe_out" ;;
+    esac
+    return 0
+}
+step_ok=1
+$(step_block 11)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step11 pass 1 1 0 1 1 1 0
+    assert_line "disconnected, no hang, reconnected, resolved, listing: PASS" "-- Step 11: PASS"
+    step11 nodisconnect 1 0 0 1 1 1 0
+    assert_line "signout without DISCONNECT_DOMAIN: FAIL" "-- Step 11: FAIL"
+    step11 hang 1 1 124 1 1 1 0
+    assert_line "ls hangs while signed out (timeout): FAIL" "-- Step 11: FAIL"
+    step11 noreconnect 1 1 0 0 1 1 0
+    assert_line "online without RECONNECT_DOMAIN: FAIL" "-- Step 11: FAIL"
+    step11 unresolved 1 1 0 1 0 1 0
+    assert_line "NotAuthenticated never resolved: FAIL" "-- Step 11: FAIL"
+    step11 nolisting 1 1 0 1 1 0 0
+    assert_line "the folder does not list after online: FAIL" "-- Step 11: FAIL"
+    step11 nofolder 0 1 0 1 1 1 0
+    assert_line "the unlisted folder cannot be set up: FAIL, not a pass by default" "-- Step 11: FAIL"
+    assert_no_line "... and no signout was sent" "-- Step 11: PASS"
+    step11 silent 1 1 0 1 1 1 1
+    assert_line "the user is asked and never answers: still PASS" "-- Step 11: PASS"
+    assert_contains "... the question is an OBSERVE after the prompt timeout" "$OUT" "Q9: OBSERVE (no answer within 1s)"
+
+    # step12 <name> <unlisted ok: 1|0> <beta lists: 1|0> <disconnects while paused: 1|0> <ls exit status> <alpha lists after online: 1|0>
+    step12() {
+        runcase "s12-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; beta="\$CASE_DIR/beta"; mkdir -p "\$alpha" "\$beta"; probe_out="\$out/probe.out"; : > "\$probe_out"
+$STUBS
+$SAFE
+unlisted_folder() { [ "$2" = 1 ]; }
+run_timed() { RC=$5; echo "ls: made up" > "\$out/\$2.txt"; }
+wait_ls() { WAITED_MS=1; case "\$1" in *beta*) [ "$3" = 1 ] ;; *) [ "$6" = 1 ] ;; esac; }
+cmd_reply() {
+    case "\$1" in
+        "pause alpha") LINE="HOST_STATE space=alpha state=Paused"; [ "$4" != 1 ] || echo "DISCONNECT_DOMAIN temporary=0 reason=x" >> "\$probe_out" ;;
+        "online alpha") LINE="HOST_STATE space=alpha state=Online" ;;
+    esac
+    return 0
+}
+step_ok=1
+$(step_block 12)
+EOF
+    }
+    step12 pass 1 1 0 0 1
+    assert_line "Beta usable, connected, no hang, Alpha back: PASS" "-- Step 12: PASS"
+    step12 betadown 1 0 0 0 1
+    assert_line "Beta unusable while Alpha is paused: FAIL" "-- Step 12: FAIL"
+    step12 disconnect 1 1 1 0 1
+    assert_line "the whole domain disconnected by a pause of one Space: FAIL" "-- Step 12: FAIL"
+    step12 hang 1 1 0 124 1
+    assert_line "ls hangs in the paused Space: FAIL" "-- Step 12: FAIL"
+    step12 alphastays 1 1 0 0 0
+    assert_line "Alpha does not list after online: FAIL" "-- Step 12: FAIL"
+    step12 nofolders 0 1 0 0 1
+    assert_line "the folders cannot be set up: FAIL" "-- Step 12: FAIL"
+
+    # step13 <name> <interactive> <DOMAIN_USER_DISABLED seen> <DisabledByUser reported> <DOMAIN_USER_ENABLED seen> <reconnected> <ls works>
+    step13() {
+        runcase "s13-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; root="\$CASE_DIR/root"; mkdir -p "\$alpha/docs" "\$root"; probe_out="\$out/probe.out"; : > "\$probe_out"; interactive=$2
+$STUBS
+$SAFE
+wait_line() { LINE=x; case "\$2" in *DOMAIN_USER_DISABLED*) [ "$3" = 1 ] ;; *DisabledByUser*) [ "$4" = 1 ] ;; *DOMAIN_USER_ENABLED*) [ "$5" = 1 ] ;; *RECONNECT_DOMAIN*) [ "$6" = 1 ] ;; *) return 1 ;; esac; }
+run_timed() { RC=0; if [ "$7" = 1 ]; then echo report.txt > "\$out/\$2.txt"; else : > "\$out/\$2.txt"; fi; }
+$(step_block 13)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step13 notasked 0 1 1 1 1 1
+    assert_line "not interactive: OBSERVE, the user is not asked" "-- Step 13: OBSERVE - needs the user to switch the provider off and on"
+    assert_no_line "... no instruction is printed" ">>> System Settings"
+    step13 pass 1 1 1 1 1 1
+    assert_line "switched off and on, DisabledByUser, reconnected, listing: PASS" "-- Step 13: PASS"
+    step13 neverswitched 1 0 1 1 1 1
+    assert_line "the user never switches it off: a bounded FAIL after the prompt timeout" "-- Step 13: FAIL"
+    assert_contains "... naming the timeout" "$OUT" "DOMAIN_USER_DISABLED within 1s"
+    step13 neveron 1 1 1 0 1 1
+    assert_line "switched off, never on again: FAIL" "-- Step 13: FAIL"
+    step13 nostate 1 1 0 1 1 1
+    assert_line "the Spaces do not report DisabledByUser: FAIL" "-- Step 13: FAIL"
+    step13 noreconnect 1 1 1 1 0 1
+    assert_line "no reconnect after switching on: FAIL" "-- Step 13: FAIL"
+    step13 nols 1 1 1 1 1 0
+    assert_line "ls Alpha/docs does not work again: FAIL" "-- Step 13: FAIL"
+}
+
+test_cleanup_and_exit_status() {
+    section "cleanup and the exit status"
+    # a run: <results> <domain_removed> <removal_attempted>; the fake probe's --remove answers DOMAIN_REMOVED
+    run_finish() { # <name> <results...>; env DR (domain_removed), RA (removal_attempted), PROBE (1: a probe is running)
+        local name="$1"; shift
+        runcase "fin-$name" <<EOF
+$SAFE
+i=0; for r in $*; do i=\$((i + 1)); step_names+=(\$i); step_results+=("\$r - made up"); done
+current_step=\$i; domain_removed=${DR:-1}; removal_attempted=${RA:-1}; removal=$([ "${DR:-1}" = 1 ] && echo removed || echo failed)
+if [ "${PROBE:-0}" = 1 ]; then start_probe >/dev/null; echo "\$probe_pid" > "\$CASE_DIR/pid"; fi
+finish
+EOF
+    }
+    local seventeen; seventeen="$(for i in $(seq 1 17); do printf 'PASS '; done)"
+    DR=1 RA=1 run_finish allpass "$seventeen"
+    assert_eq "17 passes, domain removed: exit 0" "0" "$RC"
+    DR=0 RA=1 run_finish leftdomain "$seventeen"
+    assert_eq "17 passes but the domain is not confirmed gone: exit 1" "1" "$RC"
+    assert_no_line "... never PASS with a domain left" "Live Gate L2: PASS"
+    assert_line "... and says so" "CLEANUP FAILED: domain fpprobe-fake is not confirmed gone"
+    DR=1 RA=1 run_finish mixed "PASS FAIL PASS FAIL $(for i in $(seq 5 17); do printf 'PASS '; done)"
+    assert_eq "two failed steps: exit 2" "2" "$RC"
+    assert_line "... FAIL (2)" "Live Gate L2: FAIL (2)"
+    DR=0 RA=1 run_finish mixedleft "PASS FAIL PASS FAIL $(for i in $(seq 5 17); do printf 'PASS '; done)"
+    assert_eq "two failed steps and the domain left: exit 3" "3" "$RC"
+    DR=1 RA=1 run_finish notfailures "PASS INFO OBSERVE SKIP $(for i in $(seq 5 17); do printf 'PASS '; done)"
+    assert_eq "INFO, OBSERVE and SKIP are no failures: exit 0" "0" "$RC"
+    DR=1 RA=1 run_finish interrupted "PASS PASS PASS"
+    assert_eq "interrupted after step 3 with the domain removed: exit 1" "1" "$RC"
+    assert_line "... says where" "(interrupted after step 3)"
+    # the cleanup removes the domain itself when step 17 never ran, and stops a probe that still runs
+    DR=0 RA=0 PROBE=1 run_finish cleanup "PASS PASS PASS"
+    assert_eq "interrupted with the probe running: the cleanup's --remove confirms the domain, exit 1 (the interruption only)" "1" "$RC"
+    assert_line "... the domain was removed by the cleanup" "domain fpprobe-fake: removed"
+    assert_no_line "... no leftover domain reported" "CLEANUP FAILED"
+    local pid; pid="$(cat "$work/c-fin-cleanup/pid" 2>/dev/null)"
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then pass; else fail "the probe the cleanup found running is stopped" "pid=$pid"; fi
+    DR=0 RA=1 run_finish alreadytried "PASS PASS PASS"
+    assert_line "the removal already tried in step 17 is not repeated by the cleanup" "removal already tried in step 17"
+    unset -f run_finish
+}
+
 test_structure
 test_guard
 test_helpers
@@ -508,6 +795,11 @@ test_step2
 test_step4
 test_step7
 test_step10
+test_step5
+test_step6
+test_step9
+test_step11_to_13
+test_cleanup_and_exit_status
 
 section "nothing left behind"
 assert_eq "no process of this test is left" "" "$(pgrep -f "$work" | grep -vx "$$" | tr '\n' ' ')"
