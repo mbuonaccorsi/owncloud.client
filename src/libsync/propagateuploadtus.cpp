@@ -152,6 +152,11 @@ void PropagateUploadFileTUS::slotUploadFinished()
     if (_tusJob->error() != QNetworkReply::NoError) {
         if (!job) {
             // nothing to classify: prepareDevice failed, the request was dropped, or its offset was invalid
+            if (_tusJob->error() == QNetworkReply::ProtocolFailure) {
+                // the server's offset doesn't fit the file: the next sync starts a new upload
+                propagator()->_journal->setUploadInfo(_item->_file, SyncJournalDb::UploadInfo());
+                propagator()->_journal->commit(QStringLiteral("Upload info"));
+            }
             abortWithError(SyncFileItem::SoftError, _tusJob->errorString());
             return;
         }

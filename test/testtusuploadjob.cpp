@@ -844,6 +844,60 @@ private Q_SLOTS:
         QVERIFY(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
     }
 
+    void testPropagatorInvalidOffsetStartsAFreshUpload()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server);
+        QVERIFY(fakeFolder);
+        const QByteArray content = randomBytes(10);
+        writeLocal(*fakeFolder, QStringLiteral("A/tus"), content);
+        int patches = 0;
+        server->patchOverride = [&patches](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            return ++patches == 2 ? dropConnection(op, request, parent) : nullptr;
+        };
+        bool ok = true;
+        QVERIFY(syncWithin(*fakeFolder, &ok));
+        QVERIFY(!ok);
+        QVERIFY(fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
+        server->takeLog();
+
+        // the resume HEAD reports more than the file holds
+        server->requestHook = [](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request,
+                                  QObject *parent) -> QNetworkReply * {
+            if (verb != "HEAD") {
+                return nullptr;
+            }
+            auto *reply = new FakePayloadReply(op, request, {}, parent);
+            reply->setRawHeader("Upload-Offset", "99");
+            reply->setRawHeader("Tus-Resumable", "1.0.0");
+            return reply;
+        };
+        ItemCompletedSpy completeSpy(*fakeFolder);
+        fakeFolder->syncJournal()->wipeErrorBlacklist();
+        QVERIFY(syncWithin(*fakeFolder, &ok));
+        QVERIFY(!ok);
+        const auto item = completeSpy.findItem(QStringLiteral("A/tus"));
+        QVERIFY(item);
+        QCOMPARE(item->_status, SyncFileItem::SoftError);
+        QVERIFY(item->_errorString.contains(QLatin1String("99")));
+        QCOMPARE(tusLines(server->takeLog()), QStringList{QStringLiteral("HEAD <account>/tus/1 [] body=0")});
+        // the stored upload is gone
+        QVERIFY(!fakeFolder->syncJournal()->getUploadInfo(QStringLiteral("A/tus"))._valid);
+
+        // so the next sync creates a new one and completes it
+        server->requestHook = nullptr;
+        server->patchOverride = nullptr;
+        fakeFolder->syncJournal()->wipeErrorBlacklist();
+        QVERIFY(syncWithin(*fakeFolder, &ok));
+        QVERIFY(ok);
+        const QStringList requests = tusLines(server->takeLog());
+        QCOMPARE(requests.size(), 3);
+        QCOMPARE(verbOfLine(requests.first()), QStringLiteral("POST"));
+        QCOMPARE(server->uploads().size(), 2);
+        QCOMPARE(server->uploads().last().data, content);
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
+    }
+
     void testCreateAndChunkedUpload()
     {
         std::unique_ptr<FakeTusServer> server;

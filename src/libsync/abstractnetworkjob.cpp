@@ -388,7 +388,13 @@ void AbstractNetworkJob::abort()
         // the api user can then decide whether to discard this job or retry it.
         // The order is important, mark as _aborted before we abort the reply which will trigger slotFinished
         _aborted = true;
-        _reply->abort();
+        if (_reply->isFinished()) {
+            // held in the JobQueue for a retry (e.g. after a 401): nothing to cancel, it won't be
+            // resent, and finished() already ran or never will; the queue skips it once deleted
+            deleteLater();
+        } else {
+            _reply->abort();
+        }
     } else {
         // not sent yet: the JobQueue must not send it when it unblocks
         _aborted = true;

@@ -50,7 +50,8 @@ class SimpleNetworkJob;
  * QNetworkReply::TimeoutError is followed by one HEAD of uploadUrl() for the offset before the upload goes on or fails.
  * A request waiting in the account's blocked JobQueue that the queue drops (JobQueue::clear()) ends
  * the job with OperationCanceledError and no lastRequest(). A server offset below 0 or beyond size()
- * ends it with ProtocolFailure and no lastRequest(); offset() keeps the last valid one.
+ * ends it with ProtocolFailure and no lastRequest(); offset() keeps the last valid one, and the
+ * upload URL is not worth resuming.
  */
 class OWNCLOUDSYNC_EXPORT TusUploadJob : public QObject
 {
