@@ -22,6 +22,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
+#include <QThread>
 #include <QTimer>
 
 #include <algorithm>
@@ -57,6 +58,26 @@ DomainController::HostFactory &hostFactory()
     return factory;
 }
 
+DomainController::LocalCheckHook &localCheckHook()
+{
+    static DomainController::LocalCheckHook hook;
+    return hook;
+}
+
+/// The st_flags bit of a dataless item: never downloaded, entering it makes the system list it.
+constexpr quint32 defaultDatalessFlag =
+#ifdef SF_DATALESS
+    SF_DATALESS;
+#else
+    0;
+#endif
+
+quint32 &datalessFlag()
+{
+    static quint32 flag = defaultDatalessFlag;
+    return flag;
+}
+
 /** createFileProviderHost(), unless the app can't have a File Provider domain.
  *
  * The system finds the extension through the app bundle that adds the domain; a process
@@ -65,10 +86,12 @@ DomainController::HostFactory &hostFactory()
  */
 FileProviderHost *defaultHost(const QString &domainId, QObject *parent)
 {
+#ifdef OC_FP_LOOPBACK_HOST
     if (!qEnvironmentVariableIsEmpty("OWNCLOUD_FILEPROVIDER_TEST_ROOT")) {
         qCWarning(lcFpDomain) << "OWNCLOUD_FILEPROVIDER_TEST_ROOT is set: domain" << domainId << "is a plain directory, not a File Provider domain";
         return createFileProviderHost(domainId, parent);
     }
+#endif
     const QString extension = QCoreApplication::applicationDirPath() + QStringLiteral("/../PlugIns/FileProviderExt.appex");
     if (!QFileInfo(extension).isDir()) {
         qCWarning(lcFpDomain) << "No File Provider extension at" << QDir::cleanPath(extension);
@@ -116,6 +139,67 @@ bool isPackage(const QString &path)
     }
     CFRelease(url);
     return package;
+}
+
+/** Why the folder at root (ending with '/') holds something the backend never had, or can't be checked cheaply; empty when nothing
+ * (see DomainController's "Removing a Space" (b)).
+ *
+ * Runs on a worker thread, never on the main thread: looking a name up in a folder of the domain the system hasn't listed makes it
+ * ask the extension, which asks the app on its main thread. Metadata only (lstat, the package flag): no file is read, no link
+ * followed and no dataless folder entered (dataless: the st_flags bit, SF_DATALESS), so that nothing is downloaded; a dataless
+ * root holds nothing that was made here.
+ */
+QString localOnlyContentAt(const QString &root, const ExcludedFiles &excludes, int limit, quint32 dataless)
+{
+    struct stat rootInfo = {};
+    if (::lstat(QFile::encodeName(root.endsWith(QLatin1Char('/')) ? root.chopped(1) : root).constData(), &rootInfo) != 0 || !S_ISDIR(rootInfo.st_mode)) {
+        return {};
+    }
+    if (rootInfo.st_flags & dataless) {
+        // never opened: nothing in it was made here (entering it would make the system list it)
+        return {};
+    }
+    int entries = 0;
+    QStringList folders{QString()};
+    while (!folders.isEmpty()) {
+        const QString folder = folders.takeLast();
+        // names only, then lstat: no file is read, no link followed
+        const QStringList names = QDir(root + folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::NoSort);
+        for (const auto &name : names) {
+            if (++entries > limit) {
+                return QStringLiteral("more than %1 local entries to check").arg(limit);
+            }
+            const QString relPath = folder.isEmpty() ? name : folder + QLatin1Char('/') + name;
+            const QString path = root + relPath;
+            struct stat info = {};
+            if (::lstat(QFile::encodeName(path).constData(), &info) != 0) {
+                continue;
+            }
+            if (S_ISLNK(info.st_mode)) {
+                return QStringLiteral("the symbolic link %1").arg(relPath);
+            }
+            const bool isDir = S_ISDIR(info.st_mode);
+            if (name == QLatin1String(".DS_Store")) {
+                // Finder's own, of no worth: it never goes to the server, and losing it loses nothing
+                continue;
+            }
+            if (ConflictPolicy::isExcludedName(excludes, relPath, isDir)) {
+                return QStringLiteral("the excluded name %1").arg(relPath);
+            }
+            if (!isDir) {
+                continue;
+            }
+            if (isPackage(path)) {
+                return QStringLiteral("the package %1").arg(relPath);
+            }
+            if (info.st_flags & dataless) {
+                // never downloaded: nothing in it was made here (entering it would download its listing)
+                continue;
+            }
+            folders.append(relPath);
+        }
+    }
+    return {};
 }
 
 /// NoSuchItem naming missingId as the item that does not exist.
@@ -266,6 +350,21 @@ void DomainController::setLocalCheckLimit(int entries)
     _localCheckLimit = std::max(entries, 0);
 }
 
+void DomainController::setLocalCheckHook(LocalCheckHook hook)
+{
+    localCheckHook() = std::move(hook);
+}
+
+void DomainController::setDatalessFlag(quint32 flag)
+{
+    datalessFlag() = flag ? flag : defaultDatalessFlag;
+}
+
+bool DomainController::isCheckingLocalContent() const
+{
+    return std::any_of(_drains.cbegin(), _drains.cend(), [](const Drain &drain) { return drain.checking; });
+}
+
 QSet<QString> DomainController::spacesBeingRemoved() const
 {
     const QStringList ids =
@@ -316,60 +415,6 @@ void DomainController::resumeRemovals()
             return;
         }
     }
-}
-
-QString DomainController::localOnlyContent(const SpaceRow &space)
-{
-    const QString root = filesystemRootFor(space.folderName);
-    if (!QFileInfo(root).isDir()) {
-        return {};
-    }
-    if (!_excludes) {
-        _excludes = ConflictPolicy::createDefaultExcludes();
-    }
-    int entries = 0;
-    QStringList folders{QString()};
-    while (!folders.isEmpty()) {
-        const QString folder = folders.takeLast();
-        // names only, then lstat: no file is read, no link followed
-        const QStringList names = QDir(root + folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::NoSort);
-        for (const auto &name : names) {
-            if (++entries > _localCheckLimit) {
-                return QStringLiteral("more than %1 local entries to check").arg(_localCheckLimit);
-            }
-            const QString relPath = folder.isEmpty() ? name : folder + QLatin1Char('/') + name;
-            const QString path = root + relPath;
-            struct stat info = {};
-            if (::lstat(QFile::encodeName(path).constData(), &info) != 0) {
-                continue;
-            }
-            if (S_ISLNK(info.st_mode)) {
-                return QStringLiteral("the symbolic link %1").arg(relPath);
-            }
-            const bool isDir = S_ISDIR(info.st_mode);
-            if (name == QLatin1String(".DS_Store")) {
-                // Finder's own, of no worth: it never goes to the server, and losing it loses nothing
-                continue;
-            }
-            if (ConflictPolicy::isExcludedName(*_excludes, relPath, isDir)) {
-                return QStringLiteral("the excluded name %1").arg(relPath);
-            }
-            if (!isDir) {
-                continue;
-            }
-            if (isPackage(path)) {
-                return QStringLiteral("the package %1").arg(relPath);
-            }
-#ifdef SF_DATALESS
-            if (info.st_flags & SF_DATALESS) {
-                // never downloaded: nothing in it was made here (entering it would download its listing)
-                continue;
-            }
-#endif
-            folders.append(relPath);
-        }
-    }
-    return {};
 }
 
 std::chrono::milliseconds DomainController::startRetryInterval() const
@@ -970,40 +1015,98 @@ void DomainController::drainSpace(const QString &spaceId, std::function<void()> 
         return;
     }
     // what only this computer has (the backend never saw it) the barrier doesn't wait for: only the domain's removal keeps it
-    const QString localOnly = _keptLocal.contains(spaceId) ? QStringLiteral("items it kept local (ExcludedFromSync)") : localOnlyContent(row);
-    if (!localOnly.isEmpty()) {
-        qCInfo(lcFpDomain) << "Removing Space" << spaceId << "with the domain: its local folder holds" << localOnly;
+    if (_keptLocal.contains(spaceId)) {
+        qCInfo(lcFpDomain) << "Removing Space" << spaceId << "with the domain: it kept items local (ExcludedFromSync)";
         _spacesToRemove.insert(spaceId);
         removeDomainForSpaces(std::move(done));
         return;
     }
 
+    // it counts as draining from here: the timeout covers the local check too
+    const quint64 serial = ++_nextDrainSerial;
+    _drains.insert(spaceId, {serial, std::move(done), /*checking=*/true});
+    qCInfo(lcFpDomain) << "Space" << spaceId << "is being removed: checking its local folder first";
+    QTimer::singleShot(_drainTimeout, this, [this, spaceId, serial] {
+        const auto drain = _drains.constFind(spaceId);
+        const bool checking = drain != _drains.cend() && drain->serial == serial && drain->checking;
+        finishDrain(spaceId, serial, checking ? tr("Timed out checking the local folder") : tr("Timed out waiting for the local changes"));
+    });
+    checkLocalContent(spaceId, serial, filesystemRootFor(row.folderName));
+}
+
+void DomainController::checkLocalContent(const QString &spaceId, quint64 serial, const QString &root)
+{
+    // everything the worker needs is its own: it may outlive this controller
+    std::shared_ptr<const ExcludedFiles> excludes = ConflictPolicy::createDefaultExcludes();
+    const int limit = _localCheckLimit;
+    const quint32 dataless = datalessFlag();
+    const LocalCheckHook hook = localCheckHook();
+    auto localOnly = std::make_shared<QString>();
+    QThread *worker = QThread::create([root, excludes, limit, dataless, hook, localOnly] {
+        if (hook) {
+            hook(root);
+        }
+        *localOnly = localOnlyContentAt(root, *excludes, limit, dataless);
+    });
+    worker->setObjectName(QStringLiteral("FileProvider local check"));
+    // the thread object lives on this thread: both run here once the worker is done; the second not when this controller is gone
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    connect(worker, &QThread::finished, this, [this, spaceId, serial, localOnly] { onLocalContentChecked(spaceId, serial, *localOnly); });
+    worker->start();
+}
+
+void DomainController::onLocalContentChecked(const QString &spaceId, quint64 serial, const QString &localOnly)
+{
+    const auto drain = _drains.find(spaceId);
+    if (_shutDown || drain == _drains.end() || drain->serial != serial || !drain->checking) {
+        // ended meanwhile: timed out, attached again, gone with the domain
+        qCInfo(lcFpDomain) << "The local check of Space" << spaceId << "ended after its removal went on without it";
+        return;
+    }
+    drain->checking = false;
+    if (!localOnly.isEmpty()) {
+        finishDrain(spaceId, serial, tr("Its local folder holds %1").arg(localOnly));
+        return;
+    }
+    // what may have changed while the folder was checked
+    if (!_domainReady || !ensureHost() || !isServerReachable()) {
+        finishDrain(spaceId, serial, tr("It can't drain now"));
+        return;
+    }
+    if (!othersStay(spaceId)) {
+        finishDrain(spaceId, serial, tr("No other Space stays"));
+        return;
+    }
+    startDrainService(spaceId, serial);
+}
+
+void DomainController::startDrainService(const QString &spaceId, quint64 serial)
+{
+    const auto row = _storeOpen ? _store.space(spaceId) : std::nullopt;
+    if (!row) {
+        finishDrain(spaceId, serial, tr("The Space is not stored any more"));
+        return;
+    }
     // what waits for it is uploaded by its own service, as before the folder went
     const auto &factory = spaceServiceFactory();
-    SpaceService *service = factory ? factory(_account.data(), row, &_store, _host, this) : new SpaceBackend(_account.data(), row, &_store, _host, this);
+    SpaceService *service = factory ? factory(_account.data(), *row, &_store, _host, this) : new SpaceBackend(_account.data(), *row, &_store, _host, this);
     if (!service) {
-        _spacesToRemove.insert(spaceId);
-        removeDomainForSpaces(std::move(done));
+        finishDrain(spaceId, serial, tr("The Space could not start"));
         return;
     }
-    const quint64 serial = ++_nextDrainSerial;
-    _drains.insert(spaceId, {serial, std::move(done)});
     AttachedSpace drainingSpace;
     drainingSpace.service = service;
-    drainingSpace.folderName = row.folderName;
+    drainingSpace.folderName = row->folderName;
     drainingSpace.draining = true;
     _attached.insert(spaceId, drainingSpace);
-    qCInfo(lcFpDomain) << "Space" << spaceId << "drains: removed once every local change below" << row.rootItemId << "is handed over";
+    qCInfo(lcFpDomain) << "Space" << spaceId << "drains: removed once every local change below" << row->rootItemId << "is handed over";
 
     QPointer<DomainController> guard(this);
-    QTimer::singleShot(_drainTimeout, this, [this, spaceId, serial] {
-        finishDrain(spaceId, serial, tr("Timed out waiting for the local changes"));
-    });
     startSpace(spaceId);
-    if (!guard || !_drains.contains(spaceId)) {
+    if (!guard || !_drains.contains(spaceId) || _drains.value(spaceId).serial != serial) {
         return;
     }
-    _host->waitForChangesBelow(row.rootItemId, [this, guard, spaceId, serial](const QString &error) {
+    _host->waitForChangesBelow(row->rootItemId, [this, guard, spaceId, serial](const QString &error) {
         if (guard) {
             finishDrain(spaceId, serial, error);
         }

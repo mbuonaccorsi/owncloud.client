@@ -135,7 +135,8 @@ Q_SIGNALS:
 /** Creates the host for a domain.
  *
  * Returns a LoopbackFileProviderHost when OWNCLOUD_FILEPROVIDER_TEST_ROOT is
- * set, else a MacFileProviderHost. domainId is the account uuid without braces.
+ * set in a build with BUILD_TESTING (OC_FP_LOOPBACK_HOST), else a MacFileProviderHost.
+ * domainId is the account uuid without braces.
  */
 FileProviderHost *createFileProviderHost(const QString &domainId, QObject *parent);
 

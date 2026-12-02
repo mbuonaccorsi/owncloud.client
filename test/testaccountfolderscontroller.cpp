@@ -1336,6 +1336,58 @@ private Q_SLOTS:
         QTRY_VERIFY(notice->isHidden());
     }
 
+    /** "Show in Finder" of a File Provider folder is offered once its path is known, without a look at that path on disk: it is in
+     * the File Provider domain, and on the main thread a name the system hasn't listed would make it ask the extension, which asks
+     * the app on that same thread (F1). Here the Space's folder is not on disk at all: the action is offered all the same.
+     */
+    void testShowInFinderDoesNotLookAtTheDomainPath()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        FolderMan *folderMan = TestUtils::folderMan();
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeFileProviderAccount(accountState, {QStringLiteral("space-a")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
+        const QString path = folder->userVisiblePath();
+        QVERIFY(!path.isEmpty());
+        // the loopback host's domain is a plain directory: take the Space's folder away
+        QVERIFY(QDir(path).removeRecursively());
+        QVERIFY(!QFileInfo::exists(path));
+
+        Page page(accountState.get());
+        QVERIFY(page.select(folder));
+        auto *show = page.action(QStringLiteral("showInFileSystemAction"));
+        QVERIFY(show);
+        QVERIFY(show->isEnabled());
+        // nothing created it meanwhile
+        QVERIFY(!QFileInfo::exists(path));
+
+        folderMan->removeFolderFromGui(folder);
+    }
+
+    /// The same at the source: no line of the controller that names userVisiblePath looks at the file system (F1).
+    void testNoFileSystemCallOnTheUserVisiblePath()
+    {
+        QFile source(QStringLiteral(SOURCEDIR "/src/gui/FoldersGui/accountfolderscontroller.cpp"));
+        QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QStringList lines = QString::fromUtf8(source.readAll()).split(QLatin1Char('\n'));
+        static const QRegularExpression fileSystemCall(QStringLiteral(R"(QFileInfo|QDir\b|QFile\b|::exists\(|\.exists\(|isDir\(|::l?stat\()"));
+        int named = 0;
+        for (int i = 0; i < lines.size(); ++i) {
+            if (!lines.at(i).contains(QLatin1String("userVisiblePath"))) {
+                continue;
+            }
+            ++named;
+            QVERIFY2(!fileSystemCall.match(lines.at(i)).hasMatch(), qPrintable(QStringLiteral("line %1: %2").arg(i + 1).arg(lines.at(i).trimmed())));
+        }
+        // the check looks at something: updateActions() and onShowInSystemFolder() use it
+        QVERIFY(named >= 4);
+    }
+
     // "Always keep downloaded" and "Free up space" on the Space's root, with its availability
     void testPinActions()
     {

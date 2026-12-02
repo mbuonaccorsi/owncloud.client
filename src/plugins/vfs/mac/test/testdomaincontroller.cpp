@@ -24,7 +24,10 @@
 #include <QJsonObject>
 #include <QtTest>
 
+#include <QSemaphore>
+
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <memory>
@@ -450,6 +453,101 @@ void processDeferredDeletes()
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
+/// The local check of a removed Space runs on a worker thread (see "Removing a Space" (b)): until it ended; false when it didn't.
+bool localCheckEnds(DomainController *controller)
+{
+    QPointer<DomainController> guard(controller);
+    return QTest::qWaitFor([&] { return !guard || !guard->isCheckingLocalContent(); }, 5000);
+}
+
+/** A local check hook that records where the checks ran and holds each one until released. Released and reset when it goes, so that
+ * no worker thread waits beyond the test.
+ */
+struct HeldLocalCheck
+{
+    struct State
+    {
+        QSemaphore entered;
+        QSemaphore release;
+        QMutex mutex;
+        QStringList roots;
+        int onMainThread = 0;
+    };
+
+    explicit HeldLocalCheck(bool hold)
+        : state(std::make_shared<State>())
+    {
+        DomainController::setLocalCheckHook([state = state, hold, main = QCoreApplication::instance()->thread()](const QString &root) {
+            {
+                QMutexLocker lock(&state->mutex);
+                state->roots.append(root);
+                state->onMainThread += QThread::currentThread() == main;
+            }
+            state->entered.release();
+            if (hold) {
+                state->release.acquire();
+            }
+        });
+    }
+    ~HeldLocalCheck()
+    {
+        DomainController::setLocalCheckHook({});
+        // more than any test starts
+        state->release.release(100);
+    }
+    /// A check reached the hook (on its worker thread).
+    bool waitEntered() { return state->entered.tryAcquire(1, 5000); }
+    void releaseOne() { state->release.release(); }
+    QStringList roots() const
+    {
+        QMutexLocker lock(&state->mutex);
+        return state->roots;
+    }
+    int onMainThread() const
+    {
+        QMutexLocker lock(&state->mutex);
+        return state->onMainThread;
+    }
+
+    std::shared_ptr<State> state;
+};
+
+/// The lines of a source file of the plugin.
+QStringList sourceLines(const QString &relPath)
+{
+    QFile source(QStringLiteral(SOURCEDIR "/src/plugins/vfs/mac/") + relPath);
+    if (!source.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    return QString::fromUtf8(source.readAll()).split(QLatin1Char('\n'));
+}
+
+/// The line range [first, last] of the function whose definition starts with signature, by its braces; {-1, -1} when not found.
+std::pair<int, int> functionLines(const QStringList &lines, const QString &signature)
+{
+    for (int i = 0; i < lines.size(); ++i) {
+        if (!lines.at(i).startsWith(signature)) {
+            continue;
+        }
+        int depth = 0;
+        bool opened = false;
+        for (int j = i; j < lines.size(); ++j) {
+            for (const QChar c : lines.at(j)) {
+                if (c == QLatin1Char('{')) {
+                    ++depth;
+                    opened = true;
+                } else if (c == QLatin1Char('}')) {
+                    --depth;
+                }
+            }
+            if (opened && depth == 0) {
+                return {i, j};
+            }
+        }
+    }
+    return {-1, -1};
+}
+
 /// Serves GET /graph/v1.0/me/drives with one project drive per (id, etag), so the account's SpacesManager gets real spaces.
 bool serveDrives(Account *account, const QList<std::pair<QString, QString>> &drives)
 {
@@ -560,6 +658,8 @@ private Q_SLOTS:
     {
         DomainController::setHostFactory({});
         DomainController::setSpaceServiceFactory({});
+        DomainController::setLocalCheckHook({});
+        DomainController::setDatalessFlag(0);
         processDeferredDeletes();
     }
 
@@ -961,6 +1061,11 @@ private Q_SLOTS:
         controller->detachSpace(QStringLiteral("space-a"));
         bool removed = false;
         controller->removeSpace(QStringLiteral("space-a"), [&] { removed = true; });
+        // its local folder is checked first, on a worker thread: nothing else happens meanwhile
+        QVERIFY(controller->isCheckingLocalContent());
+        QVERIFY(_host->calls.isEmpty());
+        QVERIFY(!service(QStringLiteral("space-a")) || service(QStringLiteral("space-a")) == folderService);
+        QVERIFY(localCheckEnds(controller));
         QVERIFY(!removed);
         QCOMPARE(_host->calls, QStringList({QStringLiteral("waitForChangesBelow(%1)").arg(rootA)}));
         // its own service again, started, serving what waits; the rows stay meanwhile
@@ -1042,6 +1147,7 @@ private Q_SLOTS:
             // the late barrier is ignored
             _host->releaseAll();
         }
+        QVERIFY(localCheckEnds(controller));
         QVERIFY(removed);
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
         QCOMPARE(_host->count(QStringLiteral("addDomain(%1)").arg(domainDisplayName(account))), 1);
@@ -1124,12 +1230,234 @@ private Q_SLOTS:
         _host->calls.clear();
         controller->detachSpace(QStringLiteral("space-a"));
         controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
         QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
         QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
         QVERIFY(controller->store()->space(QStringLiteral("space-b")));
         // metadata only: nothing was read or changed
         QVERIFY(QFileInfo::exists(root.filePath(QStringLiteral("A/notes.txt"))));
+    }
+
+    /** F2: the local check of a removed Space never runs on the main thread (a name the system hasn't listed makes it ask the extension,
+     * which asks this controller on the main thread). While the worker looks, the main thread answers the system, and nothing of the
+     * drain happens before the answer.
+     */
+    void testLocalCheckRunsOffTheMainThread()
+    {
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        QVERIFY(QDir(root.path()).mkpath(QStringLiteral("A/sub")));
+        HeldLocalCheck check(/*hold=*/true);
+        _host->calls.clear();
+        const int servicesBefore = _servicesCreated.size();
+
+        controller->detachSpace(QStringLiteral("space-a"));
+        bool removed = false;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { removed = true; });
+        QVERIFY(check.waitEntered());
+        QCOMPARE(check.roots(), QStringList({root.path() + QStringLiteral("/A/")}));
+        QCOMPARE(check.onMainThread(), 0);
+        QVERIFY(controller->isCheckingLocalContent());
+        // the main thread is free: it answers the system meanwhile, the Space too (it is still in the domain)
+        QVERIFY(!itemError(controller, FakeSpaceService::rootId(QStringLiteral("space-b"))));
+        Error error;
+        QByteArray next;
+        QCOMPARE(listContainer(controller, rootContainerId(), {}, &error, &next).size(), 2);
+        QVERIFY(!removed);
+        QVERIFY(_host->calls.isEmpty());
+        QCOMPARE(_servicesCreated.size(), servicesBefore);
+
+        check.releaseOne();
+        QVERIFY(localCheckEnds(controller));
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), 1);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
+        QCOMPARE(check.onMainThread(), 0);
+        QVERIFY(removed);
+    }
+
+    /// F2, at the source: outside the walk (localOnlyContentAt(), run only on the worker thread) the controller looks at no path on disk
+    /// but its own files (items.db, the app bundle).
+    void testNoFileSystemWalkOnTheMainThread()
+    {
+        const QStringList lines = sourceLines(QStringLiteral("domaincontroller.cpp"));
+        QVERIFY(!lines.isEmpty());
+        const auto walk = functionLines(lines, QStringLiteral("QString localOnlyContentAt("));
+        const auto package = functionLines(lines, QStringLiteral("bool isPackage("));
+        QVERIFY(walk.first >= 0 && package.first >= 0);
+        static const QRegularExpression fileSystem(
+            QStringLiteral(R"(QFileInfo|QDir\b|QFile\b|QDirIterator|::exists\(|\.exists\(|isDir\(|::l?stat\(|entryList|isPackage\(|CFURL|::open\(|opendir|getattrlist)"));
+        // the controller's own files: the item store's directory and files, the extension in the app bundle
+        static const QStringList ownFiles = {QStringLiteral("#include <"), QStringLiteral("QFileInfo(extension).isDir()"),
+            QStringLiteral("QDir::cleanPath(extension)"), QStringLiteral("QFileInfo::exists(accountDataDir(_accountUuid) + QStringLiteral(\"items.db\"))"),
+            QStringLiteral("QDir().mkpath(dir)"), QStringLiteral("QFile file(path + suffix)"), QStringLiteral("file.exists() && !file.remove()")};
+        int walkCalls = 0;
+        for (int i = 0; i < lines.size(); ++i) {
+            if ((i >= walk.first && i <= walk.second) || (i >= package.first && i <= package.second)) {
+                continue;
+            }
+            const QString &line = lines.at(i);
+            if (line.contains(QLatin1String("localOnlyContentAt("))) {
+                ++walkCalls;
+                // only inside the worker's function: QThread::create( a few lines above, its lambda not closed in between
+                bool inWorker = false;
+                for (int j = i - 1; j >= std::max(0, i - 8); --j) {
+                    if (lines.at(j).trimmed() == QLatin1String("});")) {
+                        break;
+                    }
+                    if (lines.at(j).contains(QLatin1String("QThread::create("))) {
+                        inWorker = true;
+                        break;
+                    }
+                }
+                QVERIFY2(inWorker, qPrintable(QStringLiteral("line %1 walks outside the worker: %2").arg(i + 1).arg(line.trimmed())));
+                continue;
+            }
+            if (!fileSystem.match(line).hasMatch()) {
+                continue;
+            }
+            const bool own = std::any_of(ownFiles.cbegin(), ownFiles.cend(), [&](const QString &allowed) { return line.contains(allowed); });
+            QVERIFY2(own, qPrintable(QStringLiteral("line %1 looks at the file system on the main thread: %2").arg(i + 1).arg(line.trimmed())));
+        }
+        QCOMPARE(walkCalls, 1);
+    }
+
+    void testDatalessIsNotEntered_data()
+    {
+        QTest::addColumn<QString>("dataless");
+        QTest::addColumn<bool>("drains");
+        QTest::newRow("the Space's folder") << QStringLiteral("A") << true;
+        QTest::newRow("the folder holding the package") << QStringLiteral("A/sub") << true;
+        QTest::newRow("nothing: the package is found") << QString() << false;
+    }
+
+    /** A dataless folder was never downloaded: nothing in it was made here, and it isn't entered (looking would make the system list it).
+     * A dataless Space folder (a Space never opened) holds nothing local at all: it drains. A test can't make a folder dataless
+     * (SF_DATALESS is the system's), so UF_NODUMP stands in for it (setDatalessFlag()).
+     */
+    void testDatalessIsNotEntered()
+    {
+        QFETCH(QString, dataless);
+        QFETCH(bool, drains);
+        QTemporaryDir root;
+        _hostConfig.root = root.path() + QLatin1Char('/');
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        // a package below: rule (a) when it is seen
+        QVERIFY(QDir(root.path()).mkpath(QStringLiteral("A/sub/Notes.rtfd")));
+        DomainController::setDatalessFlag(UF_NODUMP);
+        if (!dataless.isEmpty()) {
+            QCOMPARE(::chflags(QFile::encodeName(root.filePath(dataless)).constData(), UF_NODUMP), 0);
+        }
+        HeldLocalCheck check(/*hold=*/false);
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
+        QCOMPARE(check.roots().size(), 1);
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), drains ? 1 : 0);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), drains ? 0 : 1);
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+    }
+
+    /// A local check still running when the drain's timeout runs out counts as "can't be checked": rule (a). Its late answer changes nothing.
+    void testLocalCheckTimesOut()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        controller->setDrainTimeout(std::chrono::milliseconds(30));
+        HeldLocalCheck check(/*hold=*/true);
+        _host->calls.clear();
+        const int servicesBefore = _servicesCreated.size();
+        controller->detachSpace(QStringLiteral("space-a"));
+        int done = 0;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QVERIFY(check.waitEntered());
+        QTRY_COMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
+        QCOMPARE(done, 1);
+        QVERIFY(!controller->isCheckingLocalContent());
+        QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
+
+        // the walk ends late: nothing more happens for it
+        const QStringList callsBefore = _host->calls;
+        check.releaseOne();
+        QTest::qWait(100);
+        QCOMPARE(_host->calls, callsBefore);
+        QCOMPARE(_host->count(QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a")))), 0);
+        QVERIFY(!_servicesCreated.mid(servicesBefore).contains(QStringLiteral("space-a")));
+        QCOMPARE(done, 1);
+        QVERIFY(controller->store()->space(QStringLiteral("space-b")));
+    }
+
+    /// Attaching a Space again while its local folder is checked ends the removal: it stays, served by the attach's service; the check's
+    /// answer changes nothing.
+    void testAttachAgainDuringTheLocalCheck()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        HeldLocalCheck check(/*hold=*/true);
+        _host->calls.clear();
+        controller->detachSpace(QStringLiteral("space-a"));
+        int done = 0;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QVERIFY(check.waitEntered());
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QCOMPARE(done, 1);
+        QVERIFY(!controller->isCheckingLocalContent());
+        QVERIFY(controller->spacesBeingRemoved().isEmpty());
+        QPointer<FakeSpaceService> served = service(QStringLiteral("space-a"));
+        QVERIFY(served);
+
+        check.releaseOne();
+        QTest::qWait(100);
+        QCOMPARE(_host->calls.filter(QStringLiteral("waitForChangesBelow(")).size(), 0);
+        QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
+        QCOMPARE(service(QStringLiteral("space-a")), served.data());
+        QVERIFY(!served->calls.contains(QStringLiteral("stop")));
+        QVERIFY(controller->store()->space(QStringLiteral("space-a")));
+        QVERIFY(!itemError(controller, FakeSpaceService::rootId(QStringLiteral("space-a"))));
+        QCOMPARE(done, 1);
+    }
+
+    /// The controller goes (a quit) while a local check runs: the removal stays persisted for the next launch, and the worker's late
+    /// answer reaches nothing.
+    void testQuitDuringTheLocalCheck()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        HeldLocalCheck check(/*hold=*/true);
+        controller->detachSpace(QStringLiteral("space-a"));
+        int done = 0;
+        controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QVERIFY(check.waitEntered());
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        QCOMPARE(done, 1);
+        processDeferredDeletes();
+        QVERIFY(!controller);
+
+        check.releaseOne();
+        QTest::qWait(100);
+        QCOMPARE(done, 1);
+        // the next launch finds the removal
+        controller = DomainController::forAccount(account);
+        QCOMPARE(controller->spacesBeingRemoved(), QSet<QString>({QStringLiteral("space-a")}));
     }
 
     /** A quit while a Space drains leaves its rows; the removal is persisted, so the next launch leaves it out of the root listing and of
@@ -1243,6 +1571,7 @@ private Q_SLOTS:
         int done = 0;
         controller->detachSpace(QStringLiteral("space-a"));
         controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QVERIFY(localCheckEnds(controller));
         // the server goes away: B can't drain
         controller->setHostState(QStringLiteral("space-c"), Vfs::HostState::Offline);
         controller->detachSpace(QStringLiteral("space-b"));
@@ -1342,6 +1671,7 @@ private Q_SLOTS:
         _host->calls.clear();
         controller->detachSpace(QStringLiteral("space-a"));
         controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
         QCOMPARE(_host->calls.filter(QStringLiteral("waitForChangesBelow(")).size(), 1);
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 0);
         QVERIFY(!controller->store()->space(QStringLiteral("space-a")));
@@ -1415,6 +1745,8 @@ private Q_SLOTS:
         _host->config.waitError = QStringLiteral("no barrier");
         _host->config.addDomainError = QStringLiteral("refused");
         controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
+        QVERIFY(!states.isEmpty());
         QCOMPARE(states.last().at(0).toString(), QStringLiteral("space-b"));
         QCOMPARE(states.last().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Error);
         // another folder attaches before the retry: its setup succeeds
@@ -1439,6 +1771,7 @@ private Q_SLOTS:
         controller->detachSpace(QStringLiteral("space-a"));
         int done = 0;
         controller->removeSpace(QStringLiteral("space-a"), [&] { ++done; });
+        QVERIFY(localCheckEnds(controller));
         QPointer<FakeSpaceService> draining = service(QStringLiteral("space-a"));
         QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
         QCOMPARE(done, 1);
@@ -1471,6 +1804,7 @@ private Q_SLOTS:
         for (const auto &id : {QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")}) {
             controller->detachSpace(id);
             controller->removeSpace(id, [&] { ++done; });
+            QVERIFY(localCheckEnds(controller));
         }
         QCOMPARE(host->calls,
             QStringList({QStringLiteral("waitForChangesBelow(%1)").arg(FakeSpaceService::rootId(QStringLiteral("space-a"))),
@@ -1502,6 +1836,7 @@ private Q_SLOTS:
         _host->config.removeError = QStringLiteral("busy");
         _host->calls.clear();
         controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
         QVERIFY(controller->store()->space(QStringLiteral("space-a")));
         QCOMPARE(_host->workingSetSignals(), 0);
@@ -1528,6 +1863,7 @@ private Q_SLOTS:
         _host->config.waitError = QStringLiteral("no barrier");
         _host->config.addDomainError = QStringLiteral("refused");
         controller->removeSpace(QStringLiteral("space-a"), {});
+        QVERIFY(localCheckEnds(controller));
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
         QVERIFY(!states.isEmpty());
         QCOMPARE(states.last().at(0).toString(), QStringLiteral("space-b"));
@@ -4624,6 +4960,11 @@ private:
         const auto quitAt = quit ? 3 + static_cast<int>(rng.bounded(25)) : -1;
         const int steps = 30;
         bool quitDone = false;
+        // every controller of the run: their local checks of removed Spaces run on worker threads
+        QList<QPointer<DomainController>> controllers;
+        const auto checksRunning = [&] {
+            return std::any_of(controllers.cbegin(), controllers.cend(), [](const QPointer<DomainController> &c) { return c && c->isCheckingLocalContent(); });
+        };
         for (; step < steps; ++step) {
             if (step == quitAt) {
                 for (qsizetype index = 0; index < hosts.size(); ++index) {
@@ -4638,6 +4979,9 @@ private:
             const int dice = rng.bounded(100);
             const QString spaceId = spaces.at(rng.bounded(spaces.size()));
             DomainController *controller = DomainController::forAccount(account);
+            if (!controllers.contains(controller)) {
+                controllers.append(controller);
+            }
             if (dice < 30) {
                 auto op = std::make_shared<AttachOp>();
                 op->spaceId = spaceId;
@@ -4668,6 +5012,8 @@ private:
             } else if (dice < 97) {
                 finishRandomStart(rng);
             } else {
+                // the local checks that run end (and their answers arrive)
+                QVERIFY2(QTest::qWaitFor([&] { return !checksRunning(); }, 5000), qPrintable(context + QStringLiteral(": a local check never ended")));
                 processDeferredDeletes();
             }
 
@@ -4694,11 +5040,15 @@ private:
             }
         }
 
-        // release everything left, in random order
+        // release everything left, in random order; the local checks still running end too
         for (int guard = 0; guard < 1000; ++guard) {
+            const bool checked = checksRunning();
+            if (checked) {
+                QVERIFY2(QTest::qWaitFor([&] { return !checksRunning(); }, 5000), qPrintable(context + QStringLiteral(": a local check never ended")));
+            }
             const bool released = releaseRandom(hosts, rng);
             const bool started = finishRandomStart(rng);
-            if (!released && !started) {
+            if (!released && !started && !checked) {
                 break;
             }
         }

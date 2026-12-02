@@ -9,7 +9,7 @@
 # of plans/macos-file-provider-execution.md ("Live Gate L2"); each step names its question. Run it
 # after Wave 4 is merged: the writes need W4-A (SpaceBackend), the lifecycle W4-B (DomainController).
 #
-# Usage: live_gate_l2.sh [--dry-run] [--no-prompt] [--apps] [--out <dir>] <app bundle>
+# Usage: live_gate_l2.sh [--dry-run] [--no-prompt] [--apps] [--exists-check] [--out <dir>] <app bundle>
 #   <app bundle>  the installed dev build, e.g. /Applications/owncloud-dev.app: built with
 #                 BUILD_FILE_PROVIDER=ON and BUILD_TESTING, signed by the mac_sign_dev target after
 #                 the last build, installed by admin/osx/install_dev.sh
@@ -17,6 +17,11 @@
 #   --no-prompt   never ask: the manual observations are recorded as OBSERVE (the default when
 #                 stdin or stdout is not a terminal)
 #   --apps        step 5 also saves a document with TextEdit (osascript); without it that part is SKIP
+#   --exists-check  step 1 also times QFileInfo::exists() on Alpha's folder from the probe's main thread,
+#                 right after Alpha is attached and before anything was listed (the probe's
+#                 --exists-on-attach): whether the app's GUI thread would stall there (findings F1, F2 of
+#                 the final review). Reported as the answer F1, INFO, never a failure; step 1 waits up to
+#                 T_EXISTS more for it. Needs a probe with --exists-on-attach
 #   --out <dir>   where the report goes (default: a new live_gate_l2.<time> dir in $TMPDIR)
 #
 # Guard: as live_gate_l1.sh (refuses the stock bundle id com.owncloud.desktopclient, a bundle not
@@ -34,7 +39,8 @@
 #
 # Steps (each PASS/FAIL/SKIP, INFO for a measured answer, OBSERVE for a manual observation that was
 # not asked; every wait has a timeout; "(oCIS)" marks what is repeated by hand against a real server):
-#    1  start the probe, wait for ROOT_PATH, DOMAIN_USER_ENABLED and READY, as L1
+#    1  start the probe, wait for ROOT_PATH, DOMAIN_USER_ENABLED and READY, as L1; with --exists-check the
+#       time of the main-thread QFileInfo::exists() on Alpha's folder at its attach (F1, INFO)
 #    2  ls the domain root (the first access), CONNECTED and HELLO; mkdir Alpha/l2 reaches the server.
 #       A domain that refuses the mkdir is read-only (no W4-A): steps 3-8 are skipped
 #    3  (Q1) create, edit, rename, move, delete of a file and of a folder from the shell reach the server
@@ -70,7 +76,7 @@
 #   16  (Q12, oCIS) mode switch both ways: by hand with the real app against oCIS (see "By hand")
 #   17  remove the domain (owncloud-fpprobe --fake-server --remove): the CloudStorage dir is gone
 # Whatever fails, the probe is stopped and the domain removed at the end (also on Ctrl-C), as in L1.
-# The report ends with the answers to Q1-Q14, the checklist "By hand against oCIS", then the File
+# The report ends with the answers to Q1-Q14 (and F1 with --exists-check), the checklist "By hand against oCIS", then the File
 # Provider and TCC logs as in L1.
 #
 # Duration: a passing run takes about 15 minutes plus the time to answer the prompts.
@@ -139,6 +145,8 @@ T_GONE=30
 T_LOG=180
 T_PROMPT=600       # an answer to a prompt
 T_QUOTA_WATCH=60   # step 6: how long the createItem calls of quota.bin are watched (the rate is per minute)
+T_EXISTS=300       # step 1, --exists-check: the probe's main-thread look at Alpha's folder (a stall lasts until the system gives up)
+EXISTS_STALL_MS=1000 # step 1, --exists-check: from this long on the look stalled (F1, F2 confirmed); below, it returned at once
 
 QUOTA_MAX_PER_MIN=6  # step 6: at most this many createItem calls of quota.bin in any minute (ruling 6b)
 QUOTA_JITTER_MS=1000 # step 6: how much shorter than the one before an interval may be (the gate's polling, not the system)
@@ -149,13 +157,14 @@ LOOP_THRESHOLD=3   # more calls than this for one item in a settle window: a ret
 # arguments and guard
 # ---------------------------------------------------------------------------------------------
 
-dry_run=0; no_prompt=0; with_apps=0; out=""; app=""
-usage_line="usage: live_gate_l2.sh [--dry-run] [--no-prompt] [--apps] [--out <dir>] <app bundle>"
+dry_run=0; no_prompt=0; with_apps=0; exists_check=0; out=""; app=""
+usage_line="usage: live_gate_l2.sh [--dry-run] [--no-prompt] [--apps] [--exists-check] [--out <dir>] <app bundle>"
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) dry_run=1 ;;
         --no-prompt) no_prompt=1 ;;
         --apps) with_apps=1 ;;
+        --exists-check) exists_check=1 ;;
         --out) [ $# -ge 2 ] || die "--out needs a directory"; out="$2"; shift ;;
         -h|--help) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'; exit 0 ;;
         -*) die "unknown option $1" ;;
@@ -171,6 +180,10 @@ grep -aq -- '--fake-server' "$probe" || die "the probe at $probe has no --fake-s
 grep -aq -- 'fail hold evict download pin unpin materialized' "$probe" || die "the probe at $probe has no L2 commands (evict, hold, pin, ...): build and install a newer one"
 "$PB" -c 'Print :NSExtension:NSExtensionFileProviderActions' "$appex/Contents/Info.plist" 2>/dev/null | grep -qF "$PIN_ACTION" \
     || die "the extension at $appex has no \"Always Keep Downloaded\" action ($PIN_ACTION): build and install a newer one"
+if [ "$exists_check" = 1 ]; then
+    grep -aq -- '--exists-on-attach' "$probe" || die "--exists-check: the probe at $probe has no --exists-on-attach: build and install a newer one"
+    probe_args="--exists-on-attach alpha"
+fi
 guard_signature
 
 # before the dry-run exit, so that a dry run reports it too
@@ -184,6 +197,7 @@ if [ "$dry_run" = 1 ]; then
     echo "  bundle id $bundle_id, team '${team:-none: ad hoc, informational only}', app group $group"
     echo "  would run steps 1-17 with $probe --fake-server (domain $DOMAIN_ID), $([ "$interactive" = 1 ] && echo "asking for the manual observations" || echo "recording the manual observations as OBSERVE")"
     echo "  TextEdit in step 5: $([ "$with_apps" = 1 ] && echo "yes (--apps)" || echo "no (without --apps)")"
+    echo "  the main-thread look at Alpha's folder in step 1 (F1): $([ "$exists_check" = 1 ] && echo "yes (--exists-check: $probe_args)" || echo "no (without --exists-check)")"
     echo "  event times: $([ "$probe_event_times" = 1 ] && echo "the probe's (--event-times)" || echo "none from this probe: the gate stamps the lines when it sees them")"
     echo "  and write the report to ${out:-a new live_gate_l2.<time> dir in ${TMPDIR:-/tmp}}"
     exit 0
@@ -208,7 +222,8 @@ note_app_running
 
 # the answers to Q1-Q14 and the checklist for oCIS, before the summary (live_gate_lib.sh's finish)
 finish_extra() {
-    answers_report "L2 answers" Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14
+    # shellcheck disable=SC2046 # F1 only with --exists-check
+    answers_report "L2 answers" Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14 $([ "${exists_check:-0}" = 1 ] && echo F1)
 
     say ""
     say "== By hand against oCIS (the installed app, an account on the local oCIS with virtual files)"
@@ -241,6 +256,19 @@ if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROO
         note "NOTE: the probe reported neither DOMAIN_USER_ENABLED nor DOMAIN_USER_DISABLED within ${T_USER_ENABLED}s (see its stderr)"
     elif [ "$LINE" = DOMAIN_USER_DISABLED ]; then
         user_disabled=1
+    fi
+    if [ "$user_disabled" = 0 ] && [ "${exists_check:-0}" = 1 ]; then
+        # F1, F2: the probe looked at Alpha's folder on its main thread when Alpha was attached; INFO whatever it took
+        if wait_line "$probe_out" '^EXISTS space=alpha .* when=attach ' "$T_EXISTS"; then
+            exists_ms="$(field "$LINE" ms)"
+            if [ "${exists_ms:-0}" -ge "$EXISTS_STALL_MS" ] 2>/dev/null; then
+                answer F1 "INFO: QFileInfo::exists() on Alpha's folder from the main thread right after the attach took ${exists_ms} ms (exists=$(field "$LINE" exists)): it stalled, F1 and F2 are confirmed on this macOS"
+            else
+                answer F1 "INFO: QFileInfo::exists() on Alpha's folder from the main thread right after the attach took ${exists_ms:-?} ms (exists=$(field "$LINE" exists)): it returned at once, F1 is a clean-up on this macOS"
+            fi
+        else
+            answer F1 "INFO: no answer of QFileInfo::exists() on Alpha's folder from the main thread within ${T_EXISTS}s of the start$(running || echo ' (the probe exited)'): it stalls, F1 and F2 are confirmed on this macOS"
+        fi
     fi
     if [ "$user_disabled" = 1 ]; then
         result FAIL "the provider is switched off in System Settings (DOMAIN_USER_DISABLED): every access would time out"

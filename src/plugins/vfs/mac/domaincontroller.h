@@ -24,7 +24,6 @@
 #include <memory>
 #include <optional>
 
-class ExcludedFiles;
 class QTimer;
 
 namespace OCC {
@@ -109,10 +108,14 @@ class FileProviderHost;
  *     drains in flight are covered.
  * (b) When one Space goes and others stay, and its local folder holds nothing the backend never had: the domain stays. The
  *     local folder (under the domain root) is checked first, from metadata only (lstat, the package flag; no file is read or
- *     downloaded, a dataless folder isn't entered): a package, a symbolic link, a name the backend excludes (.DS_Store
- *     aside, which is Finder's own and of no worth), more than setLocalCheckLimit() entries, or an ExcludedFromSync the
- *     Space replied since the app started → (a) for it, as such items exist only on this computer. The Space drains: its
- *     service is started again from its
+ *     downloaded, a dataless folder isn't entered, a dataless Space folder holds nothing local): a package, a symbolic link, a
+ *     name the backend excludes (.DS_Store aside, which is Finder's own and of no worth), more than setLocalCheckLimit()
+ *     entries, or an ExcludedFromSync the Space replied since the app started → (a) for it, as such items exist only on this
+ *     computer. The check runs on a worker thread of its own and never on the main thread: a name looked up in a folder the
+ *     system hasn't listed makes it ask the extension, which asks this controller, on the main thread. The drain's timeout
+ *     runs from the start of the check; a check still running then counts as "can't be checked" → (a). Meanwhile the Space
+ *     counts as draining (removeSpace(), detachSpace() and attachSpace() treat it so). Then the Space drains: its service is
+ *     started again from its
  *     SpaceRow (the folder's was stopped), so that what waits for it is uploaded, and the host's barrier
  *     (FileProviderHost::waitForChangesBelow()) is set on its root. When every local change below the root has been
  *     acknowledged, its rows are tombstoned and the working set signalled. When the barrier fails, takes longer than
@@ -150,7 +153,8 @@ class FileProviderHost;
  * Lifetime: survives its last detachSpace(). Destroyed (deleteLater) only after the domain was removed
  * with the last Space, at QCoreApplication::aboutToQuit, or when its account is destroyed.
  *
- * Main-thread only.
+ * Main-thread only (the local check of a removed Space runs on a worker thread, see "Removing a Space" (b): it touches nothing of
+ * the controller and reports back to the main thread).
  */
 class DomainController : public QObject, public BackendService
 {
@@ -159,6 +163,8 @@ class DomainController : public QObject, public BackendService
 public:
     using AttachCompletion = std::function<void(const QString &error, const QString &filesystemRoot)>;
     using HostFactory = std::function<FileProviderHost *(const QString &domainId, QObject *parent)>;
+    /// See setLocalCheckHook().
+    using LocalCheckHook = std::function<void(const QString &root)>;
 
     /// OCFP_PROTOCOL_VERSION (OCFileProviderKeys.h), checked by hello().
     static constexpr qint64 protocolVersion = 1;
@@ -252,6 +258,17 @@ public:
     void setLocalCheckLimit(int entries);
     static constexpr int defaultLocalCheckLimit = 20000;
 
+    /** For tests: called on the worker thread of each local check of a removed Space (see "Removing a Space" (b)) with the Space's
+     * folder, before the folder is looked at. It may block: the drain's timeout runs meanwhile. Null (the default): nothing.
+     */
+    static void setLocalCheckHook(LocalCheckHook hook);
+    /** For tests: the st_flags bit the local check takes for "dataless" (SF_DATALESS by default), so that a test can mark a folder
+     * with a flag it may set itself (UF_NODUMP); 0 restores the default.
+     */
+    static void setDatalessFlag(quint32 flag);
+    /// The local folder of a removed Space is being checked (see "Removing a Space" (b)).
+    bool isCheckingLocalContent() const;
+
     /// How long after a failed start() the Spaces that are not started try again; at least 1 ms.
     std::chrono::milliseconds startRetryInterval() const;
     void setStartRetryInterval(std::chrono::milliseconds interval);
@@ -324,6 +341,8 @@ private:
         /// identifies this drain: completions of an earlier one are dropped
         quint64 serial = 0;
         std::function<void()> done;
+        /// its local folder is being checked on a worker thread: no service, no barrier yet
+        bool checking = false;
     };
 
     /// The owning Space of an id, or the error to reply with.
@@ -415,12 +434,16 @@ private:
     void resumeRemovals();
     /// resumeOrphanedRemovals() for this controller's account.
     bool finishOrphanedRemovals();
-    /** Why the Space's local folder holds something the backend never had, or can't be checked cheaply; empty when nothing
-     * (see "Removing a Space" (b)).
+    /** Checks the Space's local folder on a worker thread for what the backend never had (see "Removing a Space" (b)); the
+     * answer reaches onLocalContentChecked() on the main thread, unless this controller is gone by then.
      */
-    QString localOnlyContent(const SpaceRow &space);
+    void checkLocalContent(const QString &spaceId, quint64 serial, const QString &root);
+    /// The local check of the drain of spaceId with this serial ended: localOnly empty → the drain goes on; else (a).
+    void onLocalContentChecked(const QString &spaceId, quint64 serial, const QString &localOnly);
     /// Starts draining the stored Space (see "Removing a Space" (b)); done runs when it is removed, or handed to (a).
     void drainSpace(const QString &spaceId, std::function<void()> done);
+    /// After the local check: the Space's own service again, and the barrier on its root.
+    void startDrainService(const QString &spaceId, quint64 serial);
     /// The drain of spaceId with this serial ended: error empty → its rows go; else (a).
     void finishDrain(const QString &spaceId, quint64 serial, const QString &error);
     /// Ends the drain of spaceId without a word: its service is stopped unless keepService (attached again); returns its done.
@@ -535,8 +558,6 @@ private:
     /// Spaces that replied ExcludedFromSync to a create since the app started: they have items only this computer has
     QSet<QString> _keptLocal;
     int _localCheckLimit = defaultLocalCheckLimit;
-    /// for localOnlyContent(), loaded on first use
-    std::unique_ptr<ExcludedFiles> _excludes;
     /// Evictions of setPinState(OnlineOnly) waiting until the system has their pin changes
     struct PendingEviction
     {

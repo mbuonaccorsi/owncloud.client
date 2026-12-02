@@ -41,6 +41,11 @@ if(APPLE)
         OC_FP_EXTENSION_BUNDLE_ID="${APPLICATION_REV_DOMAIN}.FileProviderExt"
         OC_FP_TEAM_ID="${OC_FP_PEER_TEAM}"
     )
+    if(BUILD_TESTING)
+        # createFileProviderHost() honours OWNCLOUD_FILEPROVIDER_TEST_ROOT (the loopback host) only in builds with the
+        # tests: they load this plugin and use the library. A build without them never leaves the real File Provider.
+        target_compile_definitions(vfs_plugin_mac_static PUBLIC OC_FP_LOOPBACK_HOST)
+    endif()
 
     target_link_libraries(vfs_plugin_mac_static PUBLIC
         libsync

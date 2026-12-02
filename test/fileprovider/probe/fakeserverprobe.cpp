@@ -461,9 +461,19 @@ void FakeServerProbe::start()
             }
             guard->report(QStringLiteral("ATTACHED space=%1 id=%2 path=%3").arg(key, spaceIdFor(key), filesystemRoot));
             guard->_attached.insert(key);
+            guard->_paths.insert(key, filesystemRoot);
+            if (guard->_existsOnAttach == key) {
+                // before the main thread returns to its event loop: the system has listed nothing through this probe yet
+                guard->reportExists(key, QStringLiteral("attach"));
+            }
             guard->checkReady();
         });
     }
+}
+
+void FakeServerProbe::setExistsOnAttach(const QString &spaceKey)
+{
+    _existsOnAttach = spaceKey;
 }
 
 void FakeServerProbe::onBackendCreated(const QString &spaceKey, ProbeSpaceBackend *backend)
@@ -598,13 +608,15 @@ void FakeServerProbe::handleCommand(const QString &line)
         pinAction(verb, args);
     } else if (verb == QLatin1String("materialized")) {
         materialized(args);
+    } else if (verb == QLatin1String("exists")) {
+        exists(args);
     } else if (verb == QLatin1String("quit")) {
         report(QStringLiteral("BYE"));
         Q_EMIT quitRequested();
     } else {
         commandError(verb,
             QStringLiteral("unknown command (add, edit, rename, move, delete, scan, offline, online, signout, pause, info, list, withheld, stall, "
-                           "fail, hold, evict, download, pin, unpin, materialized, quit)"));
+                           "fail, hold, evict, download, pin, unpin, materialized, exists, quit)"));
     }
 }
 
@@ -892,6 +904,35 @@ void FakeServerProbe::withheld(const QStringList &args)
         const QStringList names = backend->withheldNames();
         report(QStringLiteral("WITHHELD space=%1 count=%2 names=%3").arg(key).arg(names.size()).arg(names.join(QLatin1Char('|'))));
     }
+}
+
+void FakeServerProbe::exists(const QStringList &args)
+{
+    const QString verb = QStringLiteral("exists");
+    if (args.isEmpty()) {
+        // one Space a command: each may stall
+        commandError(verb, QStringLiteral("expected %1").arg(spaceKeys().join(QLatin1Char('|'))));
+        return;
+    }
+    for (const auto &key : spacesArg(verb, args)) {
+        if (!_paths.contains(key)) {
+            commandError(verb, QStringLiteral("Space %1 is not attached").arg(key));
+            continue;
+        }
+        reportExists(key, QStringLiteral("command"));
+    }
+}
+
+void FakeServerProbe::reportExists(const QString &spaceKey, const QString &when)
+{
+    const QString path = _paths.value(spaceKey);
+    QElapsedTimer timer;
+    timer.start();
+    // on purpose on the main thread, which the extension's requests need too
+    const bool found = QFileInfo::exists(path);
+    const qint64 ms = timer.elapsed();
+    qCInfo(lcProbeFake) << "QFileInfo::exists" << path << "on the main thread took" << ms << "ms (" << when << ")";
+    report(QStringLiteral("EXISTS space=%1 exists=%2 ms=%3 when=%4 path=%5").arg(spaceKey).arg(found ? 1 : 0).arg(ms).arg(when, path));
 }
 
 void FakeServerProbe::stall()

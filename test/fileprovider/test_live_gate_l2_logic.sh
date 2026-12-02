@@ -25,6 +25,9 @@
 #     quota (ruling 6b: call_rate, watch_calls with the probe's times and without)
 #   - step 7 (Q5): DeletionRejected passes, a deletion that went through fails, a deletion never held
 #   - step 10 (Q8): the extension's plist, and the pin replies Unsupported, NotPermitted, None, nothing
+#   - --exists-check (F1): the guard wants a probe with --exists-on-attach and passes it on; step 1 reports the probe's
+#     main-thread look at Alpha's folder as the answer F1 (returned at once, stalled, no answer), never as a failure;
+#     without the option nothing waits for it and F1 is not in the answers
 #
 # The gate itself is never run here, and nothing starts an app, the real probe or the File Provider.
 #
@@ -127,6 +130,7 @@ make_fake_app() {
     cat > "$app/Contents/MacOS/owncloud-fpprobe" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--fake-server" ] && [ "${2:-}" = "--remove" ]; then echo DOMAIN_REMOVED; exit 0; fi
+[ -z "${FAKE_ARGS:-}" ] || printf '%s\n' "$*" > "$FAKE_ARGS"
 [ -z "${FAKE_EVENTS:-}" ] || cat "$FAKE_EVENTS"
 # bash 3.2: no associative arrays; a line's count per ERE is kept in a file
 while IFS= read -r l; do
@@ -909,6 +913,81 @@ EOF
     assert_line "ls Alpha/docs does not work again: FAIL" "-- Step 13: FAIL"
 }
 
+test_exists_check() {
+    section "--exists-check (F1): the guard, step 1's answer, the answers list"
+    local guard_block
+    guard_block="$(rng '^if \[ "\$exists_check" = 1 \]; then$' '^fi$' incl)"
+    [ -n "$guard_block" ] && pass || { fail "the gate has the --exists-check guard block"; return; }
+    local d="$work/exists-guard"; mkdir -p "$d"
+    printf 'usage: owncloud-fpprobe --fake-server [--state-dir <dir>] [--event-times <file>]\n' > "$d/old-probe"
+    printf 'usage: owncloud-fpprobe --fake-server [--state-dir <dir>] [--event-times <file>] [--exists-on-attach <space>]\n' > "$d/new-probe"
+    exists_guard() { # <exists_check> <probe file>
+        OUT="$(bash -c "$(cat "$lib"; rng '^GATE=' '^PIN_ACTION=' incl)
+exists_check=$1; probe='$2'
+$guard_block
+echo \"PASSED probe_args=[\$probe_args]\"" 2>&1)"; RC=$?
+    }
+    exists_guard 1 "$d/new-probe"; assert_eq "--exists-check with a probe that has --exists-on-attach passes" "0" "$RC"
+    assert_contains "... and asks the probe to look at Alpha's folder" "$OUT" "PASSED probe_args=[--exists-on-attach alpha]"
+    exists_guard 1 "$d/old-probe"; assert_eq "--exists-check with an older probe is refused (100)" "100" "$RC"
+    assert_contains "... saying so" "$OUT" "has no --exists-on-attach"
+    exists_guard 0 "$d/old-probe"; assert_eq "without --exists-check an older probe passes" "0" "$RC"
+    assert_contains "... with no extra argument" "$OUT" "PASSED probe_args=[]"
+    local dry_exit guard_at
+    dry_exit="$(grep -n '^if \[ "\$dry_run" = 1 \]; then' "$gate" | head -1 | cut -d: -f1)"
+    guard_at="$(grep -n '^if \[ "\$exists_check" = 1 \]; then' "$gate" | head -1 | cut -d: -f1)"
+    assert_eq "the --exists-check guard comes before the --dry-run exit" "before" "$([ -n "$guard_at" ] && [ "$guard_at" -lt "$dry_exit" ] && echo before || echo after)"
+
+    # step 1: <name> <exists_check> <EXISTS line or empty> [disabled]
+    step1_exists() {
+        local exists_cmd="" enabled=DOMAIN_USER_ENABLED args_cmd=""
+        [ -z "$3" ] || exists_cmd="printf '%s\\n' '$3'"
+        [ "${4:-}" != disabled ] || enabled=DOMAIN_USER_DISABLED
+        [ "$2" != 1 ] || args_cmd='probe_args="--exists-on-attach alpha"'
+        runcase "s1-exists-$1" <<EOF
+root="\$CASE_DIR/root"; mkdir -p "\$root/Alpha" "\$root/Beta"
+{
+    printf 'ROOT_PATH=%s/\n$enabled\nATTACHED space=alpha id=a path=%s/Alpha/\n' "\$root" "\$root"
+    $exists_cmd
+    printf 'ATTACHED space=beta id=b path=%s/Beta/\nREADY\n' "\$root"
+} > "\$CASE_DIR/events"
+export FAKE_EVENTS="\$CASE_DIR/events" FAKE_ARGS="\$CASE_DIR/args"
+exists_check=$2; T_EXISTS=2
+$args_cmd
+root=""
+$(step_block 1)
+echo "ARGS=[\$(cat "\$CASE_DIR/args")]"
+quit_probe >/dev/null 2>&1
+finish_extra
+EOF
+    }
+    step1_exists fast 1 'EXISTS space=alpha exists=1 ms=12 when=attach path=/x/Probe Fake/Alpha/'
+    assert_line "returned at once: step 1 passes" "-- Step 1: PASS"
+    assert_line "... the answer F1 gives the time, INFO" "F1: INFO: QFileInfo::exists() on Alpha's folder from the main thread right after the attach took 12 ms (exists=1): it returned at once, F1 is a clean-up on this macOS"
+    assert_contains "... the probe was asked for it" "$OUT" "ARGS=[--fake-server --state-dir"
+    assert_contains "... with --exists-on-attach alpha" "$OUT" "--exists-on-attach alpha]"
+    step1_exists slow 1 'EXISTS space=alpha exists=0 ms=45000 when=attach path=/x/Alpha/'
+    assert_line "stalled: step 1 still passes" "-- Step 1: PASS"
+    assert_line "... the answer F1 says it stalled" "F1: INFO: QFileInfo::exists() on Alpha's folder from the main thread right after the attach took 45000 ms (exists=0): it stalled, F1 and F2 are confirmed on this macOS"
+    step1_exists command 1 'EXISTS space=alpha exists=1 ms=7 when=command path=/x/Alpha/'
+    assert_line "an EXISTS of a command is not the one at the attach: no answer" "F1: INFO: no answer of QFileInfo::exists() on Alpha's folder from the main thread within 2s"
+    assert_line "... step 1 still passes" "-- Step 1: PASS"
+    step1_exists none 1 ''
+    assert_line "no EXISTS line: the answer F1 says it stalls" "F1: INFO: no answer of QFileInfo::exists() on Alpha's folder from the main thread within 2s of the start: it stalls, F1 and F2 are confirmed on this macOS"
+    assert_line "... step 1 still passes" "-- Step 1: PASS"
+    assert_line "... the answers list it" "== L2 answers"
+    step1_exists off 0 'EXISTS space=alpha exists=1 ms=12 when=attach path=/x/Alpha/'
+    assert_line "without --exists-check step 1 passes" "-- Step 1: PASS"
+    assert_no_line "... no answer F1, not even in the answers list" "F1:"
+    assert_line "... and the probe gets no extra argument" "ARGS=[--fake-server --state-dir"
+    assert_not_contains "... none" "$OUT" "--exists-on-attach"
+    step1_exists disabled 1 '' disabled
+    assert_line "switched off: step 1 fails as before" "-- Step 1: FAIL - the provider is switched off"
+    assert_no_line "... nothing waits for the look, no answer" "F1: INFO"
+    assert_line "... F1 is listed without an answer" "F1: (no answer: its step did not run)"
+    unset -f exists_guard step1_exists
+}
+
 test_cleanup_and_exit_status() {
     section "cleanup and the exit status"
     # a run: <results> <domain_removed> <removal_attempted>; the fake probe's --remove answers DOMAIN_REMOVED
@@ -963,6 +1042,7 @@ test_step5
 test_step6
 test_step9
 test_step11_to_13
+test_exists_check
 test_cleanup_and_exit_status
 
 section "nothing left behind"

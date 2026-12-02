@@ -12,7 +12,7 @@
  *   owncloud-fpprobe --remove   remove that domain and exit: DOMAIN_REMOVED, or
  *                               DOMAIN_NOT_FOUND when the system doesn't list it (an
  *                               addDomain still in flight may register it later)
- *   owncloud-fpprobe --fake-server [--state-dir <dir>] [--event-times <file>]
+ *   owncloud-fpprobe --fake-server [--state-dir <dir>] [--event-times <file>] [--exists-on-attach <space>]
  *                               add the domain "fpprobe-fake" through the real DomainController and
  *                               SpaceBackend, serving a fake server with two Spaces (FakeServerProbe,
  *                               fakeserverprobe.h, also for its commands and events); reads one
@@ -22,7 +22,10 @@
  *                               the account's cache live in the state dir (default
  *                               $TMPDIR/owncloud-fpprobe-fake): a restart on the same dir finds them.
  *                               --event-times appends every event line to <file> too, prefixed with
- *                               the time it was printed (milliseconds since the epoch) and a blank
+ *                               the time it was printed (milliseconds since the epoch) and a blank;
+ *                               --exists-on-attach looks at that Space's folder (alpha or beta) on the
+ *                               main thread as soon as it is attached, timed (EXISTS ... when=attach,
+ *                               FakeServerProbe::setExistsOnAttach())
  *   owncloud-fpprobe --fake-server --remove
  *                               as --remove, for the domain "fpprobe-fake"
  *
@@ -233,10 +236,12 @@ private:
 
 int usage()
 {
-    std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] [--event-times <file>] | --fake-server --remove\n", stderr);
+    std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] [--event-times <file>] [--exists-on-attach <space>] | "
+               "--fake-server --remove\n",
+        stderr);
     // live_gate_l2.sh looks for this line in the binary: a probe without it lacks the L2 commands
     std::fputs("--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online signout pause info list withheld stall "
-               "fail hold evict download pin unpin materialized quit\n",
+               "fail hold evict download pin unpin materialized exists quit\n",
         stderr);
     return 2;
 }
@@ -261,15 +266,19 @@ int runFakeServer(QCoreApplication &app, const QStringList &options)
     if (options == QStringList{QStringLiteral("--remove")}) {
         return runRemove(app, FakeServerProbe::domainId());
     }
-    // --state-dir and --event-times, each at most once, in any order
+    // --state-dir, --event-times and --exists-on-attach, each at most once, in any order
+    static const QStringList known = {QStringLiteral("--state-dir"), QStringLiteral("--event-times"), QStringLiteral("--exists-on-attach")};
     QHash<QString, QString> values;
     for (qsizetype i = 0; i < options.size(); i += 2) {
         const QString &option = options.at(i);
-        if ((option != QLatin1String("--state-dir") && option != QLatin1String("--event-times")) || values.contains(option) || i + 1 >= options.size()
-            || options.at(i + 1).isEmpty()) {
+        if (!known.contains(option) || values.contains(option) || i + 1 >= options.size() || options.at(i + 1).isEmpty()) {
             return usage();
         }
         values.insert(option, options.at(i + 1));
+    }
+    const QString existsOnAttach = values.value(QStringLiteral("--exists-on-attach"));
+    if (!existsOnAttach.isEmpty() && !FakeServerProbe::spaceKeys().contains(existsOnAttach)) {
+        return usage();
     }
     stateDir = QDir(values.value(QStringLiteral("--state-dir"), stateDir)).absolutePath();
     if (!QDir().mkpath(stateDir + QStringLiteral("/config")) || !QDir().mkpath(stateDir + QStringLiteral("/cache"))) {
@@ -292,6 +301,7 @@ int runFakeServer(QCoreApplication &app, const QStringList &options)
     qCInfo(lcProbe) << "Fake server probe, state in" << stateDir;
 
     FakeServerProbe probe(fakeAccountUuid, printEvent);
+    probe.setExistsOnAttach(existsOnAttach);
     ControlChannel control(STDIN_FILENO);
     std::unique_ptr<UserEnabledWatch> userEnabled;
 

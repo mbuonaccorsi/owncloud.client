@@ -235,6 +235,8 @@ struct SpaceModel
     bool attachFailed = false;
     /// its removal was asked and its rows are not gone yet
     bool removing = false;
+    /// since its last removal was asked: the drain's timeout covers the local check before the barrier
+    QElapsedTimer removalAsked;
     Vfs::HostState hostState = Vfs::HostState::Online;
     /// an ExcludedFromSync reply since the controller started
     bool keptLocal = false;
@@ -615,9 +617,13 @@ private:
             explained = !it.value().reasons.isEmpty() || !reasonsFor(it.key(), false).isEmpty();
             if (!explained && _host) {
                 // its barrier failed or timed out
+                bool barrier = false;
                 for (const auto &op : std::as_const(_host->ops)) {
+                    barrier = barrier || (op.kind == ModelHost::Op::Barrier && spaceOfRoot(op.rootId) == it.key());
                     explained = explained || (op.kind == ModelHost::Op::Barrier && spaceOfRoot(op.rootId) == it.key() && op.age.elapsed() >= drainTimeoutMs - 20);
                 }
+                // its local folder was still being checked (a worker thread) when the drain's timeout ran out
+                explained = explained || (!barrier && it.value().removalAsked.isValid() && it.value().removalAsked.elapsed() >= drainTimeoutMs - 20);
             }
         }
         if (!explained) {
@@ -800,6 +806,7 @@ private:
         // Folder::wipeForRemoval(): stop(), then unregisterFolder()
         sp.live = false;
         sp.removing = true;
+        sp.removalAsked.start();
         ++sp.doneExpected;
         controller()->detachSpace(space);
         controller()->removeSpace(space, [this, space] {
