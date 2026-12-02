@@ -1,0 +1,11 @@
+DOMAIN_ADDED
+DOMAIN_USER_ENABLED
+ROOT_PATH=/Users/dev/Library/CloudStorage/owncloud-dev-Probe/
+HELLO version=1
+CONNECTED
+ENUMERATE container=NSFileProviderWorkingSetContainerItemIdentifier
+ENUMERATE container=NSFileProviderRootContainerItemIdentifier
+ENUMERATE container=probe
+ENUMERATE container=probe
+FETCH id=probe-hello
+DISCONNECTED

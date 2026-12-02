@@ -1,0 +1,27 @@
+-- Step 1: PASS
+-- Step 2: PASS
+-- Step 3: PASS
+-- Step 4: PASS
+   ok   CONNECTED (ping: app -> extension)
+   ok   HELLO version=1 (extension -> app)
+   ok   ENUMERATE container=NSFileProviderRootContainerItemIdentifier
+   ok   ENUMERATE container=probe
+   ok   FETCH id=probe-hello
+-- Step 5: PASS
+   ok   the probe exits 0 on SIGTERM within Nt
+   ok   the probe reported DISCONNECTED
+   ok   ls root/probe still lists hello.txt (exit 0)
+   ok   cat hello.txt still reads the bytes (exit 0)
+-- Step 6: PASS
+-- Step 7: PASS
+   ok   an extension process of this app is running
+   ok   the probe reported DISCONNECTED
+   ok   ls root/probe/unlisted succeeds (exit 0)
+   ok   the probe saw ENUMERATE container=probe-unlisted
+   ok   CONNECTED again (2 in this run)
+   ok   the same probe process (pid N)
+-- Step 8: PASS
+   ok   the probe exits 0 on SIGTERM
+   ok   owncloud-fpprobe --remove reports DOMAIN_REMOVED (removed)
+   ok   /Users/dev/Library/CloudStorage/owncloud-dev-Probe is gone within Nt
+-- Step 9: PASS

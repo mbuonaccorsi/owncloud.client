@@ -67,4 +67,12 @@ if(APPLE)
     # the same for live_gate_l2.sh, which also checks the action ids and the probe's L2 marker against their sources
     add_test(NAME LiveGateL2LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l2_logic.sh")
     set_tests_properties(LiveGateL2LogicTest PROPERTIES TIMEOUT 300)
+    # live_gate_l0.sh's steps over a recorded run of a real Mac (replay/l0-run, replay_gate.sh): the recorded verdicts, and spoilt
+    # recordings the gate must fail
+    add_test(NAME LiveGateL0ReplayTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l0_replay.sh")
+    set_tests_properties(LiveGateL0ReplayTest PROPERTIES TIMEOUT 120)
+    # the explicit lists of the mac plugin, its tests and this directory against the files on disk: a file that is not
+    # listed is silently not built (the script needs nothing built; it checks the sources only)
+    add_test(NAME FileProviderCMakeListsTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_cmake_lists.sh" "${PROJECT_SOURCE_DIR}")
+    set_tests_properties(FileProviderCMakeListsTest PROPERTIES TIMEOUT 60)
 endif()
