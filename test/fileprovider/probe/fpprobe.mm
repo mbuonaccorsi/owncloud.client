@@ -12,7 +12,7 @@
  *   owncloud-fpprobe --remove   remove that domain and exit: DOMAIN_REMOVED, or
  *                               DOMAIN_NOT_FOUND when the system doesn't list it (an
  *                               addDomain still in flight may register it later)
- *   owncloud-fpprobe --fake-server [--state-dir <dir>]
+ *   owncloud-fpprobe --fake-server [--state-dir <dir>] [--event-times <file>]
  *                               add the domain "fpprobe-fake" through the real DomainController and
  *                               SpaceBackend, serving a fake server with two Spaces (FakeServerProbe,
  *                               fakeserverprobe.h, also for its commands and events); reads one
@@ -20,11 +20,14 @@
  *                               open: a FIFO or the terminal) or SIGTERM/SIGINT; the app's quit
  *                               sequence then disconnects the domain temporarily. The item store and
  *                               the account's cache live in the state dir (default
- *                               $TMPDIR/owncloud-fpprobe-fake): a restart on the same dir finds them
+ *                               $TMPDIR/owncloud-fpprobe-fake): a restart on the same dir finds them.
+ *                               --event-times appends every event line to <file> too, prefixed with
+ *                               the time it was printed (milliseconds since the epoch) and a blank
  *   owncloud-fpprobe --fake-server --remove
  *                               as --remove, for the domain "fpprobe-fake"
  *
- * stdout carries one line per event, flushed at once (the live_gate_l*.sh scripts wait for them):
+ * stdout carries one line per event (a line break inside an event's text becomes a blank), flushed at
+ * once (the live_gate_l*.sh scripts wait for them):
  *   DOMAIN_ADDED, ROOT_PATH=<path>, CONNECTED, DISCONNECTED, HELLO version=<n>,
  *   ENUMERATE container=<id>, FETCH id=<id>, DOMAIN_REMOVED, DOMAIN_NOT_FOUND, ERROR <text>,
  *   DOMAIN_USER_ENABLED, DOMAIN_USER_DISABLED: whether the user switched the provider on in
@@ -57,6 +60,8 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
+#include <QHash>
 #include <QLoggingCategory>
 #include <QTimer>
 #include <QUuid>
@@ -88,12 +93,22 @@ const QUuid fakeAccountUuid(QStringLiteral("{6f707072-6f62-4566-a16b-6533e2f9d00
 constexpr auto removeTimeout = 60s;
 constexpr auto userEnabledPoll = 2s;
 
+/// --event-times: every event line again, with the time it was printed; nullptr without the option.
+std::FILE *eventTimes = nullptr;
+
 void printEvent(const QString &line)
 {
-    const QByteArray utf8 = line.toUtf8();
+    // one line per event: the gates count lines, and --event-times' lines are stdout's
+    QByteArray utf8 = line.toUtf8();
+    utf8.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ');
     std::fwrite(utf8.constData(), 1, static_cast<size_t>(utf8.size()), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+    if (eventTimes) {
+        const QByteArray stamped = QByteArray::number(QDateTime::currentMSecsSinceEpoch()) + ' ' + utf8 + '\n';
+        std::fwrite(stamped.constData(), 1, static_cast<size_t>(stamped.size()), eventTimes);
+        std::fflush(eventTimes);
+    }
 }
 
 /// Everything to stderr, whether or not it is a terminal (Qt would use the unified log otherwise).
@@ -218,7 +233,7 @@ private:
 
 int usage()
 {
-    std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] | --fake-server --remove\n", stderr);
+    std::fputs("usage: owncloud-fpprobe --static | --remove | --fake-server [--state-dir <dir>] [--event-times <file>] | --fake-server --remove\n", stderr);
     // live_gate_l2.sh looks for this line in the binary: a probe without it lacks the L2 commands
     std::fputs("--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online signout pause info list withheld stall "
                "fail hold evict download pin unpin materialized quit\n",
@@ -246,15 +261,28 @@ int runFakeServer(QCoreApplication &app, const QStringList &options)
     if (options == QStringList{QStringLiteral("--remove")}) {
         return runRemove(app, FakeServerProbe::domainId());
     }
-    if (options.size() == 2 && options.first() == QLatin1String("--state-dir") && !options.last().isEmpty()) {
-        stateDir = options.last();
-    } else if (!options.isEmpty()) {
-        return usage();
+    // --state-dir and --event-times, each at most once, in any order
+    QHash<QString, QString> values;
+    for (qsizetype i = 0; i < options.size(); i += 2) {
+        const QString &option = options.at(i);
+        if ((option != QLatin1String("--state-dir") && option != QLatin1String("--event-times")) || values.contains(option) || i + 1 >= options.size()
+            || options.at(i + 1).isEmpty()) {
+            return usage();
+        }
+        values.insert(option, options.at(i + 1));
     }
-    stateDir = QDir(stateDir).absolutePath();
+    stateDir = QDir(values.value(QStringLiteral("--state-dir"), stateDir)).absolutePath();
     if (!QDir().mkpath(stateDir + QStringLiteral("/config")) || !QDir().mkpath(stateDir + QStringLiteral("/cache"))) {
         printEvent(QStringLiteral("ERROR cannot create the state dir %1").arg(stateDir));
         return 1;
+    }
+    if (values.contains(QStringLiteral("--event-times"))) {
+        const QString timesFile = values.value(QStringLiteral("--event-times"));
+        eventTimes = std::fopen(QFile::encodeName(timesFile).constData(), "a");
+        if (!eventTimes) {
+            printEvent(QStringLiteral("ERROR cannot open the event times file %1").arg(timesFile));
+            return 1;
+        }
     }
     // the item store goes to <config>/fileprovider/<account uuid>/, never into the app's own settings
     OCC::ConfigFile::setConfDir(stateDir + QStringLiteral("/config"));

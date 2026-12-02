@@ -868,11 +868,11 @@ void FakeServerProbe::list(const QStringList &args)
     // QMap: sorted by name
     for (const auto &child : dir->children) {
         const QByteArray uploaded = uploadedSha1(child);
-        entries << QStringLiteral("%1/%2/%3/%4/%5")
+        entries << QStringLiteral("%1/%2/%3/%4/%5/%6")
                        .arg(child.isDir ? QStringLiteral("d") : QStringLiteral("f"))
                        .arg(child.isDir ? 0 : child.contentSize)
                        .arg(child.isDir ? QStringLiteral("-") : QString::fromLatin1(contentSha1(child.contentSize, child.contentChar)),
-                           uploaded.isEmpty() ? QStringLiteral("-") : QString::fromLatin1(uploaded), child.name);
+                           uploaded.isEmpty() ? QStringLiteral("-") : QString::fromLatin1(uploaded), QString::fromUtf8(child.fileId), child.name);
     }
     report(QStringLiteral("LIST space=%1 path=%2 count=%3 entries=%4")
                .arg(t.key, t.path.isEmpty() ? QStringLiteral("/") : t.path)

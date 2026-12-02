@@ -61,12 +61,19 @@
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-PB=/usr/libexec/PlistBuddy
+# shellcheck source=live_gate_lib.sh
+. "$here/live_gate_lib.sh"
+
+GATE=live_gate_l0.sh
+GATE_TITLE="Live Gate L0"
+DOMAIN_ID=fpprobe-static
+DOMAIN_NAME=Probe
+REMOVE_FLAGS=--remove
+ABSENT_IS_GONE=0   # step 9 wants DOMAIN_REMOVED itself; the cleanup counts an absent domain as gone
+last_step=9
 
 # probe/staticbackend.cpp, StaticBackend::helloContents()
 HELLO_CONTENTS='ownCloud File Provider probe: hello'   # plus a trailing newline
-PROBE_NAME=owncloud-fpprobe
-STOCK_ID=com.owncloud.desktopclient
 
 # timeouts, seconds
 T_ROOT_PATH=60     # step 1: the first addDomain may take a while
@@ -83,9 +90,6 @@ T_REMOVE=90        # one --remove (the probe's own watchdog is 60 s)
 REMOVE_RETRY_WAITS="10 20"   # pauses before the 2nd and 3rd --remove
 T_GONE=30          # step 9: the CloudStorage dir to disappear
 T_LOG=180          # each log show
-
-# 100: never a number of failed steps
-die() { echo "live_gate_l0.sh: $*" >&2; exit 100; }
 
 # ---------------------------------------------------------------------------------------------
 # arguments and guard
@@ -104,35 +108,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$app" ] || die "usage: live_gate_l0.sh [--dry-run] [--out <dir>] <app bundle>"
 
-apps_dir=/Applications
-if [ -n "${OC_L0_DRY_RUN_APPS_DIR:-}" ]; then
-    [ "$dry_run" = 1 ] || die "OC_L0_DRY_RUN_APPS_DIR is honoured with --dry-run only"
-    apps_dir="${OC_L0_DRY_RUN_APPS_DIR%/}"
-fi
-
-[ -f "$app/Contents/Info.plist" ] || die "not an app bundle: $app"
-bundle_id="$("$PB" -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" || die "$app has no CFBundleIdentifier"
-[ "$bundle_id" != "$STOCK_ID" ] || die "$app has the stock bundle id $STOCK_ID: it would share File Provider domains with an installed ownCloud client; use a branded dev build (admin/osx/setup_dev_branding.sh)"
-app="$(cd "$app" && pwd -P)"
-apps_real="$(cd "$apps_dir" 2>/dev/null && pwd -P)" || die "no such directory: $apps_dir"
-case "$app" in
-    "$apps_real"/*) ;;
-    *) die "$app is not under $apps_dir: the File Provider refuses translocated apps; install it with admin/osx/install_dev.sh" ;;
-esac
-probe="$app/Contents/MacOS/$PROBE_NAME"
-appex="$app/Contents/PlugIns/FileProviderExt.appex"
-[ -x "$probe" ] || die "no probe at $probe: build with BUILD_TESTING=ON and BUILD_FILE_PROVIDER=ON, then mac_sign_dev, then install"
-[ -d "$appex" ] || die "no File Provider extension at $appex: build with BUILD_FILE_PROVIDER=ON"
-codesign --verify --strict --deep "$app" >/dev/null 2>&1 || die "$app is not validly signed: build the mac_sign_dev target after the last build, then install again"
-probe_identifier="$(codesign -dv "$probe" 2>&1 | sed -n 's/^Identifier=//p')"
-[ "$probe_identifier" = "$bundle_id" ] || die "the probe is signed as '$probe_identifier', not as the app ($bundle_id): sign with the mac_sign_dev target"
-group="$("$PB" -c 'Print :NSExtension:NSExtensionFileProviderDocumentGroup' "$appex/Contents/Info.plist" 2>/dev/null)" || die "the extension has no NSExtensionFileProviderDocumentGroup"
-probe_entitlements="$(codesign -d --entitlements :- "$probe" 2>/dev/null)"
-# a here-string, not a pipe: PlistBuddy reads an empty pipe when it is faster than codesign
-probe_group="$("$PB" -c 'Print :com.apple.security.application-groups:0' /dev/stdin <<< "$probe_entitlements" 2>/dev/null)"
-[ "$probe_group" = "$group" ] || die "the probe's app group entitlement is '$probe_group', the extension's document group '$group': sign with the mac_sign_dev target"
-team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-[ "$team" != "not set" ] || team=""
+guard_bundle OC_L0_DRY_RUN_APPS_DIR
+guard_signature
 
 if [ "$dry_run" = 1 ]; then
     echo "DRY RUN: guard passed for $app"
@@ -147,94 +124,22 @@ pgrep -f "/Contents/MacOS/$PROBE_NAME" >/dev/null 2>&1 && die "an $PROBE_NAME is
 # report
 # ---------------------------------------------------------------------------------------------
 
-if [ -z "$out" ]; then
-    out="$(mktemp -d "${TMPDIR:-/tmp}/live_gate_l0.$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "cannot create a report directory"
-else
-    mkdir -p "$out" || die "cannot create $out"
-fi
-out="$(cd "$out" && pwd -P)"
-report="$out/report.txt"
-: > "$report"
-start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
-
-say() { printf '%s\n' "$*" | tee -a "$report"; }
-# attach <title> <file>: a file's content into the report (not to the terminal)
-attach() { { printf '\n---- %s (%s)\n' "$1" "$(basename "$2")"; if [ -s "$2" ]; then cat "$2"; else echo "(empty)"; fi; } >> "$report"; }
-
-step_names=(); step_results=()
-current_step=0
-begin() { current_step="$1"; say ""; say "== Step $1: $2"; }
-result() { # PASS|FAIL|SKIP <detail>
-    step_names+=("$current_step"); step_results+=("$1${2:+ - $2}")
-    say "-- Step $current_step: $1${2:+ - $2}"
-}
-note() { say "   $*"; }
+open_report live_gate_l0
 
 say "Live Gate L0 - $(date '+%Y-%m-%d %H:%M:%S %Z')"
-say "app        $app"
-say "bundle id  $bundle_id"
-say "team       ${team:-none (ad hoc: informational only)}"
-say "app group  $group"
+say_bundle
 say "probe      $probe"
 say "macOS      $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
 say "report     $report"
-if pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1; then
-    note "NOTE: a process of $app is running: $(pgrep -fl "$app/Contents/MacOS/" | tr '\n' ';')"
-fi
+note_app_running
 expected_version="$(sed -n 's/^#define OCFP_PROTOCOL_VERSION \([0-9][0-9]*\).*/\1/p' "$here/../../shell_integration/MacOSX/OwnCloudFileProvider/Shared/OCFileProviderKeys.h" 2>/dev/null)"
 printf '%s\n' "$HELLO_CONTENTS" > "$out/hello.expected"
 
 # ---------------------------------------------------------------------------------------------
-# helpers
+# helpers (the rest are live_gate_lib.sh's)
 # ---------------------------------------------------------------------------------------------
 
-RC=0; LINE=""
-probe_pid=""; probe_out=""; probe_err=""; probe_run=0; probe_started=0
-user_disabled=0        # step 1: the probe reported DOMAIN_USER_DISABLED
-stuck=""               # pids that survived SIGKILL (blocked in the kernel)
-domain_removed=0; root=""
-removal=""             # removed | absent | uncertain | failed, after remove_domain
-removal_attempted=0    # remove_domain ran all its tries
-
-# run_timed <seconds> <label> <command...>: RC (124 when timed out); stdout+stderr in $out/<label>.txt
-run_timed() {
-    local secs="$1" label="$2" pid deadline
-    shift 2
-    "$@" > "$out/$label.txt" 2>&1 &
-    pid=$!
-    deadline=$((SECONDS + secs))
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$SECONDS" -ge "$deadline" ]; then
-            kill -TERM "$pid" 2>/dev/null; sleep 1; kill -KILL "$pid" 2>/dev/null
-            # a process waiting for the File Provider in the kernel may not die at once: never wait on it
-            local i=0
-            while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do sleep 0.2; i=$((i + 1)); done
-            if kill -0 "$pid" 2>/dev/null; then stuck="$stuck $pid"; else wait "$pid" 2>/dev/null; fi
-            echo "(timed out after ${secs}s)" >> "$out/$label.txt"
-            RC=124; return
-        fi
-        sleep 0.1
-    done
-    wait "$pid"; RC=$?
-}
-
-# wait_line <file> <extended regex> <seconds> [after line n]: LINE = the first matching line after
-# line n; status 1 on timeout or when the probe exits (a probe that died prints nothing more)
-wait_line() {
-    local file="$1" regex="$2" deadline=$((SECONDS + $3)) after="${4:-0}"
-    while :; do
-        LINE="$(tail -n +"$((after + 1))" "$file" 2>/dev/null | grep -m1 -E "$regex")"
-        [ -z "$LINE" ] || return 0
-        if [ -n "$probe_pid" ] && ! kill -0 "$probe_pid" 2>/dev/null; then
-            LINE="$(tail -n +"$((after + 1))" "$file" 2>/dev/null | grep -m1 -E "$regex")"
-            [ -n "$LINE" ] && return 0 || return 1
-        fi
-        [ "$SECONDS" -lt "$deadline" ] || return 1
-        sleep 0.2
-    done
-}
-lines_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
-
+# start_probe: owncloud-fpprobe --static (the library's is the --fake-server one)
 start_probe() {
     probe_run=$((probe_run + 1))
     probe_out="$out/probe-$probe_run.out"; probe_err="$out/probe-$probe_run.err"
@@ -267,138 +172,9 @@ stop_probe() {
     note "the probe (pid $pid) exited with status $status after SIGTERM"
     [ "$status" = 0 ]
 }
+# the --static probe has no control channel: finish stops it with SIGTERM
+quit_probe() { stop_probe; }
 
-# pending_adds: the probe runs whose addDomain never reported (neither DOMAIN_ADDED nor an
-# error): their add may still register the domain
-pending_adds() {
-    local f
-    for f in "$out"/probe-*.out; do
-        [ -f "$f" ] || continue
-        grep -qE '^(DOMAIN_ADDED$|ERROR adding the domain)' "$f" || printf '%s ' "$(basename "$f" .out)"
-    done
-}
-
-# remove_domain <label>: owncloud-fpprobe --remove, until DOMAIN_REMOVED, at most 3 tries.
-# Sets removal and domain_removed (1 for removed or absent); status 0 only for DOMAIN_REMOVED.
-remove_domain() {
-    local label="$1" try=0 last="" pause pending
-    for pause in 0 $REMOVE_RETRY_WAITS; do
-        if [ "$pause" -gt 0 ]; then
-            note "waiting ${pause}s before trying --remove again (an addDomain may still be in flight)"
-            sleep "$pause"
-        fi
-        try=$((try + 1))
-        run_timed "$T_REMOVE" "$label-$try" env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --remove
-        attach "$PROBE_NAME --remove, try $try (exit $RC)" "$out/$label-$try.txt"
-        if [ "$RC" = 0 ] && grep -q '^DOMAIN_REMOVED$' "$out/$label-$try.txt"; then
-            last=removed; note "--remove try $try: DOMAIN_REMOVED"; break
-        elif [ "$RC" = 0 ] && grep -q '^DOMAIN_NOT_FOUND$' "$out/$label-$try.txt"; then
-            last=not-found; note "--remove try $try: DOMAIN_NOT_FOUND"
-        else
-            last=error; note "--remove try $try failed (exit $RC): $(tail -1 "$out/$label-$try.txt" 2>/dev/null)"
-        fi
-    done
-    removal_attempted=1
-    case "$last" in
-        removed) removal=removed; domain_removed=1; return 0 ;;
-        not-found)
-            pending="$(pending_adds)"; pending="${pending% }"
-            if [ -z "$pending" ]; then
-                removal=absent; domain_removed=1
-                note "not found in $try tries; every addDomain had reported, so none is pending: the domain is absent"
-            else
-                removal=uncertain
-                note "not found in $try tries, but the addDomain of $pending never reported: it may still register the domain"
-            fi
-            ;;
-        *) removal=failed ;;
-    esac
-    return 1
-}
-
-# the domain's state for the report, and what to do when it isn't certainly gone
-removal_report() {
-    case "$removal" in
-        removed) note "domain fpprobe-static: removed" ;;
-        absent) note "domain fpprobe-static: absent (never found by --remove, no add pending)" ;;
-        *)
-            note "CLEANUP FAILED: domain fpprobe-static is not confirmed gone (${removal:-no --remove ran})"
-            note "  check: ls ~/Library/CloudStorage (an entry for \"Probe\"), or fileproviderctl dump"
-            note "  then:  '$probe' --remove   (until it prints DOMAIN_REMOVED or DOMAIN_NOT_FOUND)"
-            ;;
-    esac
-}
-
-check() { # <description> <0|1>: one sub-check of a step; sets step_ok=0 on failure
-    if [ "$2" = 0 ]; then note "ok   $1"; else note "FAIL $1"; step_ok=0; fi
-}
-
-# ---------------------------------------------------------------------------------------------
-# finish: always runs, also on failure and Ctrl-C
-# ---------------------------------------------------------------------------------------------
-
-finished=0
-finish() {
-    [ "$finished" = 0 ] || return
-    finished=1
-    trap - INT TERM EXIT
-    say ""
-    say "== Cleanup"
-    if [ -n "$probe_pid" ]; then stop_probe; fi
-    if [ "$removal_attempted" = 0 ]; then
-        # interrupted before step 9 finished its removal
-        remove_domain cleanup-remove
-    else
-        note "removal already tried in step 9"
-    fi
-    removal_report
-    if [ -n "$stuck" ]; then
-        note "WARNING: processes that ignored SIGKILL (blocked on the File Provider):$stuck"
-        note "         $(ps -o pid=,stat=,command= -p "$(echo $stuck | tr ' ' ',')" 2>/dev/null | tr '\n' ';')"
-    fi
-
-    say ""
-    say "== Logs"
-    local predicate='subsystem CONTAINS[c] "fileprovider" OR process == "FileProviderExt" OR process == "fileproviderd" OR process == "'"$PROBE_NAME"'"'
-    run_timed "$T_LOG" log-fileprovider log show --info --style compact --start "$start_ts" --predicate "$predicate"
-    note "File Provider log since $start_ts: $out/log-fileprovider.txt ($(lines_of "$out/log-fileprovider.txt") lines, log show exit $RC)"
-    local tcc='subsystem == "com.apple.TCC" AND (eventMessage CONTAINS[c] "'"$bundle_id"'" OR eventMessage CONTAINS[c] "'"$PROBE_NAME"'" OR eventMessage CONTAINS[c] "fileprovider" OR eventMessage CONTAINS[c] "CloudStorage")'
-    run_timed "$T_LOG" log-tcc log show --info --style compact --start "$start_ts" --predicate "$tcc"
-    note "TCC log: $out/log-tcc.txt ($(lines_of "$out/log-tcc.txt") lines, log show exit $RC)"
-    local prompts; prompts="$(grep -iE 'prompt|AUTHREQ' "$out/log-tcc.txt" 2>/dev/null | head -20)"
-    if [ -n "$prompts" ]; then note "TCC prompt lines:"; printf '%s\n' "$prompts" | sed 's/^/     /' | tee -a "$report"; else note "no TCC prompt in the log"; fi
-    note "extension errors (FileProviderExt, first 20):"
-    grep -E 'FileProviderExt' "$out/log-fileprovider.txt" 2>/dev/null | grep -iE 'error|fail|denied|refus|invalid' | head -20 | sed 's/^/     /' | tee -a "$report"
-
-    say ""
-    say "== Registration, user switch, dial routes and bell (probe stderr)"
-    local f
-    for f in "$out"/probe-*.err; do
-        [ -f "$f" ] || continue
-        note "$(basename "$f"):"
-        grep -E 'Registering the File Provider extension|pluginkit -a|lsregister -f|No File Provider extension at|registering the app and its extension again|Adding the domain failed|is switched (on|off)|Got a connection to the extension through|Dialling the extension|rang the bell|Connecting to the extension failed|code signature is not checked|Connected to the extension' "$f" \
-            | sed 's/^/     /' | tee -a "$report"
-    done
-
-    for f in "$out"/probe-*.out "$out"/probe-*.err; do [ -f "$f" ] && attach "probe output" "$f"; done
-
-    say ""
-    say "== Summary"
-    local i failed=0
-    for i in "${!step_names[@]}"; do
-        say "Step ${step_names[$i]}: ${step_results[$i]}"
-        case "${step_results[$i]}" in FAIL*) failed=$((failed + 1)) ;; esac
-    done
-    if [ "${#step_names[@]}" -lt 9 ]; then
-        say "(interrupted after step $current_step)"; failed=$((failed + 1))
-    fi
-    if [ "$domain_removed" = 0 ]; then say "CLEANUP FAILED: domain fpprobe-static is not confirmed gone (${removal:-no --remove ran}; see Cleanup)"; failed=$((failed + 1)); fi
-    say "Domain fpprobe-static: ${removal:-not removed (no --remove ran)}"
-    say "Live Gate L0: $([ "$failed" = 0 ] && echo PASS || echo "FAIL ($failed)")"
-    say "Exit status: $failed (0 pass; 1..99 failures; 100 is reserved for usage/guard errors)"
-    say "Report: $report"
-    exit "$failed"
-}
 trap 'say ""; say "Interrupted"; finish' INT TERM
 # an unexpected end (set -u) still cleans up
 trap finish EXIT

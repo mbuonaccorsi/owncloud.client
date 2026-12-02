@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 ownCloud GmbH
 if(APPLE)
-    # The planned sources, added as they land. Filtered by EXISTS until the
-    # feature is complete; a file not listed here is silently not built.
-    set(_vfs_mac_planned_sources
+    # an explicit list (src/plugins/vfs/CMakeLists.txt: no globbing): a new file must be added here
+    set(vfs_mac_SRCS
         vfs_mac.cpp
         itemconversion.cpp
         itemstore.cpp
@@ -18,15 +17,7 @@ if(APPLE)
         fileproviderhost_mac.mm
         xpcbackendadapter_mac.mm
     )
-    set(vfs_mac_SRCS)
-    foreach(_src IN LISTS _vfs_mac_planned_sources)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
-            list(APPEND vfs_mac_SRCS ${_src})
-            if(_src MATCHES "\\.mm$")
-                set_source_files_properties(${_src} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-            endif()
-        endif()
-    endforeach()
+    set_source_files_properties(fileproviderhost_mac.mm xpcbackendadapter_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
     add_library(vfs_plugin_mac_static OBJECT
         ${vfs_mac_SRCS}
