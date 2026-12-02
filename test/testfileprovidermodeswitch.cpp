@@ -21,6 +21,7 @@
 #include <syncenginetestutils.h>
 
 using namespace OCC;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -143,6 +144,31 @@ QString canonical(const QString &path)
 
 const QByteArray fileContents = QByteArrayLiteral("the user's data");
 
+// what switchAccountToFileProviderAfterFinalSync() reported
+struct SwitchOutcome
+{
+    int doneCount = 0;
+    FolderMan::VirtualFilesSwitchResult result;
+};
+
+std::shared_ptr<SwitchOutcome> requestSwitchToFileProvider(AccountState *accountState)
+{
+    auto outcome = std::make_shared<SwitchOutcome>();
+    TestUtils::folderMan()->switchAccountToFileProviderAfterFinalSync(accountState, [outcome](const FolderMan::VirtualFilesSwitchResult &result) {
+        ++outcome->doneCount;
+        outcome->result = result;
+    });
+    return outcome;
+}
+
+// plays a sync of the folder that ends with status, as the scheduler would run it (the test accounts are never connected)
+void playSync(Folder *folder, SyncResult::Status status = SyncResult::Success)
+{
+    Q_EMIT folder->syncStarted();
+    folder->setSyncState(status);
+    Q_EMIT folder->syncFinished(folder->syncResult());
+}
+
 }
 
 class TestFileProviderModeSwitch : public QObject
@@ -156,7 +182,7 @@ private:
     QString domainRoot(const QUuid &accountUuid) const { return QDir(_testRoot.path()).filePath(accountUuid.toString(QUuid::WithoutBraces)); }
 
     // A classic account, created with the given spaces like the new account wizard's "sync all" does: classic folders below
-    // the sync root syncRoot, each holding a file, then all of them idle and fully synced.
+    // the sync root syncRoot, each holding a file, then all of them fully synced.
     void makeClassicAccount(AccountStateRaii &accountState, const QString &syncRoot, const QStringList &spaceIds)
     {
         FolderMan *folderMan = TestUtils::folderMan();
@@ -200,6 +226,22 @@ private:
         QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
     }
 
+    // the whole classic -> File Provider switch: request, every final sync succeeds, the quiet period passes
+    void switchToFileProvider(AccountState *accountState, FolderMan::VirtualFilesSwitchResult &result)
+    {
+        FolderMan *folderMan = TestUtils::folderMan();
+        const auto folders = folderMan->foldersForAccount(accountState->account()->uuid());
+        auto outcome = requestSwitchToFileProvider(accountState);
+        QCOMPARE(outcome->doneCount, 0);
+        QVERIFY(folderMan->isSwitchingToFileProvider(accountState->account()->uuid()));
+        for (Folder *f : folders) {
+            playSync(f);
+        }
+        QTRY_COMPARE(outcome->doneCount, 1);
+        QVERIFY(!folderMan->isSwitchingToFileProvider(accountState->account()->uuid()));
+        result = outcome->result;
+    }
+
     // the space now serves no webDavUrl: a new folder for it fails, the one it has is unaffected
     void breakSpace(Account *account, const QStringList &spaceIds, const QString &brokenId)
     {
@@ -226,6 +268,33 @@ private:
         QCOMPARE(setup.useFileProvider, mode == Vfs::MacFileProvider);
     }
 
+    // a classic account that didn't switch: the same folders, journals and files, no flag, no stub
+    static void verifyUnchangedClassicAccount(Account *account, const QHash<QString, Folder *> &folders, const QStringList &journals)
+    {
+        FolderMan *folderMan = TestUtils::folderMan();
+        QCOMPARE(folderMan->foldersForAccount(account->uuid()).size(), folders.size());
+        for (auto it = folders.cbegin(); it != folders.cend(); ++it) {
+            QCOMPARE(folderMan->folder(account->uuid(), it.key()), it.value());
+            QCOMPARE(readFile(it.value()->path() + QStringLiteral("hello.txt")), fileContents);
+        }
+        for (const auto &journal : journals) {
+            QVERIFY2(QFileInfo::exists(journal), qPrintable(journal));
+        }
+        QVERIFY(!accountFlag(account).isValid());
+        QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
+        QVERIFY(stubDirectories(account->uuid()).isEmpty());
+        QVERIFY(!folderMan->isSwitchingToFileProvider(account->uuid()));
+        verifyNoMixedAccount(account, Vfs::Off);
+    }
+
+    static void snapshot(Account *account, QHash<QString, Folder *> &folders, QStringList &journals)
+    {
+        for (Folder *f : TestUtils::folderMan()->foldersForAccount(account->uuid())) {
+            folders.insert(f->spaceId(), f);
+            journals.append(f->definition().absoluteJournalPath());
+        }
+    }
+
 private Q_SLOTS:
     void initTestCase()
     {
@@ -236,9 +305,16 @@ private Q_SLOTS:
         QCOMPARE(preferredMode(), Vfs::MacFileProvider);
 #endif
         QVERIFY(TestUtils::folderMan());
+        // the test accounts are never connected: they count as ready to sync, except where a test says otherwise
+        TestUtils::folderMan()->setAccountReadyForSyncCheckForTesting([](AccountState *) { return true; });
+        FolderMan::fileProviderSwitchQuietPeriod = 50ms;
     }
 
-    void cleanupTestCase() { qunsetenv(testRootEnv); }
+    void cleanupTestCase()
+    {
+        TestUtils::folderMan()->setAccountReadyForSyncCheckForTesting({});
+        qunsetenv(testRootEnv);
+    }
 
     void testNothingOfferedWithoutThePlugin()
     {
@@ -250,8 +326,10 @@ private Q_SLOTS:
         Account *account = accountState->account();
 
         QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::None);
-        const auto result = folderMan->switchAccountToFileProvider(accountState.get());
-        QVERIFY(!result.error.isEmpty());
+        const auto outcome = requestSwitchToFileProvider(accountState.get());
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
+        QVERIFY(!folderMan->isSwitchingToFileProvider(account->uuid()));
         QVERIFY(!accountFlag(account).isValid());
         QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
     }
@@ -265,17 +343,20 @@ private Q_SLOTS:
         QCOMPARE(folderMan->virtualFilesSwitch(classic->account()->uuid()),
             preferredMode() == Vfs::MacFileProvider ? FolderMan::VirtualFilesSwitch::ToFileProvider : FolderMan::VirtualFilesSwitch::None);
 
-        // a File Provider account always has the way back, also when this build can't load the File Provider
+        // a File Provider account always has the way back offered, also when this build can't load the File Provider
         auto fileProvider = createDummyAccount();
         folderMan->setAccountUsesFileProvider(fileProvider.get(), true);
         QCOMPARE(folderMan->virtualFilesSwitch(fileProvider->account()->uuid()), FolderMan::VirtualFilesSwitch::ToClassic);
         // and it can't switch "again"
-        QVERIFY(!folderMan->switchAccountToFileProvider(fileProvider.get()).error.isEmpty());
+        const auto outcome = requestSwitchToFileProvider(fileProvider.get());
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
         QVERIFY(!folderMan->switchAccountToClassic(classic.get()).error.isEmpty());
         QVERIFY(!accountFlag(classic->account()).isValid());
+        QCOMPARE(accountFlag(fileProvider->account()).toString(), QStringLiteral("macfileprovider"));
     }
 
-    void testKeptDefinitionsAreDroppedOnTheWayBack()
+    void testWayBackRefusedWhileFoldersCantBeRemoved()
     {
         FolderMan *folderMan = TestUtils::folderMan();
         // a launch, with no folders around
@@ -288,7 +369,7 @@ private Q_SLOTS:
         Account *account = accountState->account();
         account->setDefaultSyncRoot(root.path());
 
-        // a File Provider definition the launch can't load (no journal path, as if the plugin was missing): kept in the settings
+        // a File Provider definition the launch can't load: without the plugin, or (in both builds) without a journal path
         FolderDefinition kept(spaceUrl(account, QStringLiteral("space-kept")), QStringLiteral("space-kept"), QStringLiteral("Kept"));
         kept.setVirtualFilesMode(Vfs::MacFileProvider);
         kept.setLocalPath(expectedStubPath(account->uuid(), kept.id()));
@@ -296,27 +377,30 @@ private Q_SLOTS:
         QVERIFY(folderMan->setupFoldersFromConfig().has_value());
         QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-kept")));
         QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
+        // offered, and says why it can't be done
         QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::ToClassic);
+        const QString blocker = folderMan->switchToClassicBlocker(account->uuid());
+        QVERIFY(!blocker.isEmpty());
 
         QVERIFY(serveSpaces(account, {QStringLiteral("space-kept")}));
         Q_EMIT account->credentialsFetched();
         QTRY_VERIFY(account->spacesManager()->isReady());
+        const QString stub = kept.localPath();
+        const bool stubExisted = QFileInfo(stub).isDir();
 
         const auto result = folderMan->switchAccountToClassic(accountState.get());
-        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
-        QVERIFY(result.failedSpaces.isEmpty());
+        QCOMPARE(result.error, blocker);
 
-        // the space is a classic one now, its kept definition is gone
-        Folder *folder = folderMan->folder(account->uuid(), QStringLiteral("space-kept"));
-        QVERIFY(folder);
-        QCOMPARE(folder->definition().virtualFilesMode(), Vfs::Off);
-        QVERIFY(folder->path().startsWith(canonical(root.path()) + QLatin1Char('/')));
+        // nothing changed: the definition, the flag, the stub; no folder was added
         const auto definitions = savedDefinitions(account);
         QCOMPARE(definitions.size(), 1);
-        QCOMPARE(definitions.first().id(), folder->id());
-        QVERIFY(!accountFlag(account).isValid());
-        QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
-        verifyNoMixedAccount(account, Vfs::Off);
+        QCOMPARE(definitions.first().id(), kept.id());
+        QCOMPARE(definitions.first().virtualFilesMode(), Vfs::MacFileProvider);
+        QCOMPARE(accountFlag(account).toString(), QStringLiteral("macfileprovider"));
+        QVERIFY(folderMan->accountUsesFileProvider(account->uuid()));
+        QVERIFY(folderMan->foldersForAccount(account->uuid()).isEmpty());
+        QCOMPARE(QFileInfo(stub).isDir(), stubExisted);
+        QVERIFY(QDir(root.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty());
     }
 
     void testClassicToFileProvider()
@@ -346,7 +430,18 @@ private Q_SLOTS:
         }
 
         QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
-        const auto result = folderMan->switchAccountToFileProvider(accountState.get());
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        Folder *a = folderMan->folder(account->uuid(), QStringLiteral("space-a"));
+        // a sync that was running before the request doesn't count as the final one
+        Q_EMIT a->syncFinished(SyncResult(SyncResult::Error));
+        for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
+            playSync(f);
+        }
+        // nothing happens before the quiet period has passed
+        QCOMPARE(outcome->doneCount, 0);
+        QCOMPARE(folderMan->folder(account->uuid(), QStringLiteral("space-a")), a);
+        QTRY_COMPARE(outcome->doneCount, 1);
+        const auto result = outcome->result;
         QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
         QVERIFY(result.failedSpaces.isEmpty());
         QStringList reported = result.unsyncedLocalPaths;
@@ -387,58 +482,243 @@ private Q_SLOTS:
         QCOMPARE(unsynced.last().at(2).toInt(), spaceIds.size());
     }
 
-    void testRefusedUnlessIdleAndSynced_data()
+    void testRefusedWhenOfflineWithAnEdit()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto root = TestUtils::createTempDir();
+        QVERIFY(root.isValid());
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Account *account = accountState->account();
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
+
+        // the last sync succeeded, then the user edited a file while the account is offline (the real readiness check:
+        // the test accounts are never connected)
+        Folder *a = folders.value(QStringLiteral("space-a"));
+        QCOMPARE(a->syncResult().status(), SyncResult::Success);
+        QVERIFY(writeFile(a->path() + QStringLiteral("edited.txt"), fileContents));
+        folderMan->setAccountReadyForSyncCheckForTesting({});
+        auto restore = qScopeGuard([folderMan] { folderMan->setAccountReadyForSyncCheckForTesting([](AccountState *) { return true; }); });
+        QVERIFY(!accountState->readyForSync());
+
+        const QString blocker = folderMan->switchToFileProviderBlocker(account->uuid());
+        QVERIFY(!blocker.isEmpty());
+        const auto outcome = requestSwitchToFileProvider(accountState.get());
+        QCOMPARE(outcome->doneCount, 1);
+        QCOMPARE(outcome->result.error, blocker);
+        verifyUnchangedClassicAccount(account, folders, journals);
+        QCOMPARE(readFile(a->path() + QStringLiteral("edited.txt")), fileContents);
+    }
+
+    void testRefusedForAFolderThatCantSync_data()
+    {
+        QTest::addColumn<bool>("paused");
+
+        QTest::newRow("paused") << true;
+        QTest::newRow("unavailable") << false;
+    }
+
+    void testRefusedForAFolderThatCantSync()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        QFETCH(bool, paused);
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto root = TestUtils::createTempDir();
+        QVERIFY(root.isValid());
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a"), QStringLiteral("space-b")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Account *account = accountState->account();
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
+        Folder *b = folders.value(QStringLiteral("space-b"));
+        if (paused) {
+            b->setSyncPaused(true);
+        } else {
+            // its space went away
+            QVERIFY(serveSpaces(account, {QStringLiteral("space-a")}));
+            Q_EMIT account->credentialsFetched();
+            QTRY_VERIFY(!b->isAvailable());
+        }
+
+        // still offered, but refused, naming the folder
+        QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::ToFileProvider);
+        const QString blocker = folderMan->switchToFileProviderBlocker(account->uuid());
+        QVERIFY2(blocker.contains(b->displayName()), qPrintable(blocker));
+        const auto outcome = requestSwitchToFileProvider(accountState.get());
+        QCOMPARE(outcome->doneCount, 1);
+        QCOMPARE(outcome->result.error, blocker);
+        verifyUnchangedClassicAccount(account, folders, journals);
+    }
+
+    void testStoppedUnlessTheFinalSyncSucceeds_data()
     {
         QTest::addColumn<SyncResult::Status>("status");
 
-        QTest::newRow("running") << SyncResult::SyncRunning;
-        QTest::newRow("preparing") << SyncResult::SyncPrepare;
-        QTest::newRow("aborting") << SyncResult::SyncAbortRequested;
         QTest::newRow("error") << SyncResult::Error;
         QTest::newRow("problem") << SyncResult::Problem;
-        QTest::newRow("not yet started") << SyncResult::NotYetStarted;
         QTest::newRow("paused") << SyncResult::Paused;
-        QTest::newRow("unavailable") << SyncResult::Unavailable;
+        QTest::newRow("offline") << SyncResult::Offline;
+        QTest::newRow("undefined") << SyncResult::Undefined;
     }
 
-    void testRefusedUnlessIdleAndSynced()
+    void testStoppedUnlessTheFinalSyncSucceeds()
     {
         if (preferredMode() != Vfs::MacFileProvider) {
             QSKIP("the macOS File Provider plugin is not available in this build");
         }
         QFETCH(SyncResult::Status, status);
-        FolderMan *folderMan = TestUtils::folderMan();
         auto root = TestUtils::createTempDir();
         QVERIFY(root.isValid());
-        const QStringList spaceIds{QStringLiteral("space-a"), QStringLiteral("space-b")};
         AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
-        makeClassicAccount(accountState, root.path(), spaceIds);
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a"), QStringLiteral("space-b")});
         if (QTest::currentTestFailed()) {
             return;
         }
         Account *account = accountState->account();
-        Folder *a = folderMan->folder(account->uuid(), QStringLiteral("space-a"));
-        Folder *b = folderMan->folder(account->uuid(), QStringLiteral("space-b"));
-        const QString journal = b->definition().absoluteJournalPath();
-        b->setSyncState(status);
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
 
-        // still offered, but refused, naming the folder
-        QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::ToFileProvider);
-        const QString blocker = folderMan->switchToFileProviderBlocker(account->uuid());
-        QVERIFY(!blocker.isEmpty());
-        QVERIFY2(blocker.contains(b->displayName()), qPrintable(blocker));
-        const auto result = folderMan->switchAccountToFileProvider(accountState.get());
-        QCOMPARE(result.error, blocker);
-        QVERIFY(result.unsyncedLocalPaths.isEmpty());
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        playSync(folders.value(QStringLiteral("space-a")));
+        playSync(folders.value(QStringLiteral("space-b")), status);
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
+        QVERIFY2(outcome->result.error.contains(folders.value(QStringLiteral("space-b"))->displayName()), qPrintable(outcome->result.error));
+        verifyUnchangedClassicAccount(account, folders, journals);
+        // and nothing happens later either
+        QTest::qWait(4 * FolderMan::fileProviderSwitchQuietPeriod.count());
+        QCOMPARE(outcome->doneCount, 1);
+        verifyUnchangedClassicAccount(account, folders, journals);
+    }
 
-        // nothing changed
-        QCOMPARE(folderMan->folder(account->uuid(), QStringLiteral("space-a")), a);
-        QCOMPARE(folderMan->folder(account->uuid(), QStringLiteral("space-b")), b);
-        QCOMPARE(folderMan->foldersForAccount(account->uuid()).size(), 2);
-        QVERIFY(QFileInfo::exists(journal));
-        QVERIFY(!accountFlag(account).isValid());
-        QVERIFY(stubDirectories(account->uuid()).isEmpty());
-        verifyNoMixedAccount(account, Vfs::Off);
+    void testStoppedWhenAFileChangesAfterTheFinalSync()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        auto root = TestUtils::createTempDir();
+        QVERIFY(root.isValid());
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a"), QStringLiteral("space-b")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Account *account = accountState->account();
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
+        Folder *a = folders.value(QStringLiteral("space-a"));
+
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        for (Folder *f : std::as_const(folders)) {
+            playSync(f);
+        }
+        // within the quiet period the user saves a new file, which the folder watcher reports (it ignores this process's own
+        // writes, so the test plays its report)
+        const QString edited = a->path() + QStringLiteral("edited.txt");
+        QVERIFY(writeFile(edited, fileContents));
+        a->slotWatchedPathsChanged({edited}, Folder::ChangeReason::Other);
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY2(outcome->result.error.contains(a->displayName()), qPrintable(outcome->result.error));
+        verifyUnchangedClassicAccount(account, folders, journals);
+        QCOMPARE(readFile(edited), fileContents);
+    }
+
+    void testStoppedWhenAFolderSyncsAgain()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        auto root = TestUtils::createTempDir();
+        QVERIFY(root.isValid());
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a"), QStringLiteral("space-b")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Account *account = accountState->account();
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
+        Folder *a = folders.value(QStringLiteral("space-a"));
+
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        playSync(a);
+        // a was queued again meanwhile (eg a change seen during its final sync): its next sync starts before b's final one is done
+        Q_EMIT a->syncStarted();
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY2(outcome->result.error.contains(a->displayName()), qPrintable(outcome->result.error));
+        verifyUnchangedClassicAccount(account, folders, journals);
+    }
+
+    void testCancelledAndFoldersChangingStopTheSwitch()
+    {
+        if (preferredMode() != Vfs::MacFileProvider) {
+            QSKIP("the macOS File Provider plugin is not available in this build");
+        }
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto root = TestUtils::createTempDir();
+        QVERIFY(root.isValid());
+        AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
+        makeClassicAccount(accountState, root.path(), {QStringLiteral("space-a"), QStringLiteral("space-b")});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        Account *account = accountState->account();
+        QHash<QString, Folder *> folders;
+        QStringList journals;
+        snapshot(account, folders, journals);
+
+        // cancelled by the user
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        playSync(folders.value(QStringLiteral("space-a")));
+        folderMan->cancelSwitchToFileProvider(account->uuid());
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
+        verifyUnchangedClassicAccount(account, folders, journals);
+        // a second request while one is pending is refused
+        outcome = requestSwitchToFileProvider(accountState.get());
+        const auto second = requestSwitchToFileProvider(accountState.get());
+        QCOMPARE(second->doneCount, 1);
+        QVERIFY(!second->result.error.isEmpty());
+        QCOMPARE(outcome->doneCount, 0);
+
+        // a folder paused during the final syncs
+        folders.value(QStringLiteral("space-b"))->setSyncPaused(true);
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
+        folders.value(QStringLiteral("space-b"))->setSyncPaused(false);
+        folders.value(QStringLiteral("space-b"))->setSyncState(SyncResult::Success);
+
+        // a folder removed during the final syncs
+        outcome = requestSwitchToFileProvider(accountState.get());
+        for (Folder *f : std::as_const(folders)) {
+            playSync(f);
+        }
+        Folder *b = folders.take(QStringLiteral("space-b"));
+        journals.removeOne(b->definition().absoluteJournalPath());
+        folderMan->removeFolderFromGui(b);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCOMPARE(outcome->doneCount, 1);
+        QVERIFY(!outcome->result.error.isEmpty());
+        QTest::qWait(4 * FolderMan::fileProviderSwitchQuietPeriod.count());
+        QCOMPARE(outcome->doneCount, 1);
+        verifyUnchangedClassicAccount(account, folders, journals);
     }
 
     void testFileProviderToClassic()
@@ -449,7 +729,7 @@ private Q_SLOTS:
         FolderMan *folderMan = TestUtils::folderMan();
         auto root = TestUtils::createTempDir();
         QVERIFY(root.isValid());
-        const QStringList spaceIds{QStringLiteral("space-a"), QStringLiteral("space-b")};
+        const QStringList spaceIds{QStringLiteral("space-a"), QStringLiteral("space-b"), QStringLiteral("space-c")};
         AccountStateRaii accountState{nullptr, &TestUtils::TestUtilsPrivate::accountStateDeleter};
         makeFileProviderAccount(accountState, root.path(), spaceIds);
         if (QTest::currentTestFailed()) {
@@ -457,6 +737,11 @@ private Q_SLOTS:
         }
         Account *account = accountState->account();
         QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::ToClassic);
+        QVERIFY(folderMan->switchToClassicBlocker(account->uuid()).isEmpty());
+
+        // the user doesn't sync space-c
+        folderMan->removeFolderFromGui(folderMan->folder(account->uuid(), QStringLiteral("space-c")));
+        const QStringList syncedIds{QStringLiteral("space-a"), QStringLiteral("space-b")};
 
         QStringList stubs;
         for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
@@ -473,8 +758,8 @@ private Q_SLOTS:
         QVERIFY(result.failedSpaces.isEmpty());
         QVERIFY(result.unsyncedLocalPaths.isEmpty());
 
-        // every space has a classic folder below the sync root
-        for (const auto &spaceId : spaceIds) {
+        // every space that had a File Provider folder has a classic folder below the sync root, the other stays unsynced
+        for (const auto &spaceId : syncedIds) {
             Folder *folder = folderMan->folder(account->uuid(), spaceId);
             QVERIFY(folder);
             QCOMPARE(folder->definition().virtualFilesMode(), Vfs::Off);
@@ -482,12 +767,14 @@ private Q_SLOTS:
             QVERIFY2(folder->path().startsWith(canonical(root.path()) + QLatin1Char('/')), qPrintable(folder->path()));
             QVERIFY(QFileInfo(folder->path()).isDir());
         }
-        QCOMPARE(folderMan->foldersForAccount(account->uuid()).size(), spaceIds.size());
+        QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-c")));
+        QVERIFY(!QFileInfo::exists(root.path() + QStringLiteral("/space-c")));
+        QCOMPARE(folderMan->foldersForAccount(account->uuid()).size(), syncedIds.size());
         QVERIFY(!accountFlag(account).isValid());
         QVERIFY(!folderMan->accountUsesFileProvider(account->uuid()));
         QCOMPARE(folderMan->virtualFilesSwitch(account->uuid()), FolderMan::VirtualFilesSwitch::ToFileProvider);
         verifyNoMixedAccount(account, Vfs::Off);
-        QCOMPARE(savedDefinitions(account).size(), spaceIds.size());
+        QCOMPARE(savedDefinitions(account).size(), syncedIds.size());
 
         // no stub, store or domain is left
         for (const auto &stub : std::as_const(stubs)) {
@@ -500,7 +787,7 @@ private Q_SLOTS:
         QVERIFY(!QFileInfo::exists(domainRoot(account->uuid())));
 
         QVERIFY(!unsynced.isEmpty());
-        QCOMPARE(unsynced.last().at(1).toInt(), 0);
+        QCOMPARE(unsynced.last().at(1).toInt(), 1);
         QCOMPARE(unsynced.last().at(2).toInt(), spaceIds.size());
     }
 
@@ -521,7 +808,12 @@ private Q_SLOTS:
         Account *account = accountState->account();
         const QString oldPath = folderMan->folder(account->uuid(), spaceId)->cleanPath();
 
-        QVERIFY(folderMan->switchAccountToFileProvider(accountState.get()).error.isEmpty());
+        FolderMan::VirtualFilesSwitchResult result;
+        switchToFileProvider(accountState.get(), result);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
         Folder *fileProviderFolder = folderMan->folder(account->uuid(), spaceId);
         QVERIFY(fileProviderFolder);
         QTRY_VERIFY(fileProviderFolder->isReady());
@@ -555,13 +847,23 @@ private Q_SLOTS:
         }
         Account *account = accountState->account();
         const QString brokenPath = folderMan->folder(account->uuid(), QStringLiteral("space-broken"))->cleanPath();
+
+        // the space breaks after the final syncs, while the switch waits (a folder whose space has another url than its own
+        // must not sync: Folder asserts that)
+        FolderMan::fileProviderSwitchQuietPeriod = 2s;
+        auto restore = qScopeGuard([] { FolderMan::fileProviderSwitchQuietPeriod = 50ms; });
+        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
+        auto outcome = requestSwitchToFileProvider(accountState.get());
+        for (Folder *f : folderMan->foldersForAccount(account->uuid())) {
+            playSync(f);
+        }
         breakSpace(account, spaceIds, QStringLiteral("space-broken"));
         if (QTest::currentTestFailed()) {
             return;
         }
-
-        QSignalSpy unsynced(folderMan, &FolderMan::unsyncedSpaceCountChanged);
-        const auto result = folderMan->switchAccountToFileProvider(accountState.get());
+        QCOMPARE(outcome->doneCount, 0);
+        QTRY_COMPARE_WITH_TIMEOUT(outcome->doneCount, 1, 10s);
+        const auto result = outcome->result;
         QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
         // reported
         QCOMPARE(result.failedSpaces, QStringList{QStringLiteral("space-broken")});
@@ -643,18 +945,29 @@ private Q_SLOTS:
         }
         Folder *folder = folderMan->folder(accountState->account()->uuid(), QStringLiteral("space-a"));
         QVERIFY(!folderMan->isBackendDisabledByUser(folder));
+        QSignalSpy changed(folderMan, &FolderMan::backendDisabledByUserChanged);
 
         // checked right after each emission: the backend may report its own state once events are processed
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
         QVERIFY(folderMan->isBackendDisabledByUser(folder));
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(changed.last().at(0).value<Folder *>(), folder);
+        // the same state again is no change
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
+        QCOMPARE(changed.count(), 1);
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Idle);
         QVERIFY(!folderMan->isBackendDisabledByUser(folder));
+        QCOMPARE(changed.count(), 2);
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Busy);
+        QCOMPARE(changed.count(), 2);
         Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
         QVERIFY(folderMan->isBackendDisabledByUser(folder));
+        QCOMPARE(changed.count(), 3);
 
-        // a removed folder isn't tracked any more
+        // a removed folder isn't tracked any more, which is a change, too
         folderMan->removeFolderFromGui(folder);
         QVERIFY(!folderMan->isBackendDisabledByUser(folder));
+        QCOMPARE(changed.count(), 4);
 
         // a classic folder never is
         auto classicAccount = createDummyAccount();
@@ -665,6 +978,7 @@ private Q_SLOTS:
         QTRY_VERIFY(classic->isReady());
         Q_EMIT classic->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
         QVERIFY(!folderMan->isBackendDisabledByUser(classic));
+        QCOMPARE(changed.count(), 4);
         folderMan->removeFolderFromGui(classic);
     }
 };

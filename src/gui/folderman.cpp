@@ -42,7 +42,9 @@
 #include <QMessageBox>
 #include <QMutableSetIterator>
 #include <QNetworkProxy>
+#include <QPointer>
 #include <QStringLiteral>
+#include <QTimer>
 
 using namespace std::chrono;
 using namespace std::chrono_literals;
@@ -197,6 +199,8 @@ void FolderMan::shutdown()
     _unsyncedSpaces.clear();
     _keptFileProviderSpaces.clear();
     _backendDisabledByUserFolders.clear();
+    // their folders are gone: no switch, and no callback either
+    _pendingFileProviderSwitches.clear();
     Q_ASSERT(_folders.isEmpty());
 }
 
@@ -354,7 +358,7 @@ void FolderMan::setUpInitialSyncFolders(AccountState *accountState, bool useVfs)
     }
 }
 
-void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useVfs)
+void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useVfs, const std::optional<QSet<QString>> &onlySpaceIds)
 {
     if (!accountState || !accountState->account())
         return;
@@ -391,6 +395,9 @@ void FolderMan::loadSpacesAndCreateFolders(AccountState *accountState, bool useV
         }
 
         for (auto *space : std::as_const(spaces)) {
+            if (onlySpaceIds && !onlySpaceIds->contains(space->id())) {
+                continue;
+            }
             if (hasKeptFileProviderDefinition(accountId, space->id())) {
                 qCInfo(lcFolderMan) << "Not adding a folder for space" << space->displayName() << ": it has a File Provider folder that could not be loaded";
                 continue;
@@ -898,10 +905,15 @@ void FolderMan::connectFolder(Folder *folder)
             registerFolderWithSocketApi(folder);
         } else {
             connect(&folder->vfs(), &Vfs::backendStateChanged, this, [folder, this](Vfs::BackendState state) {
-                if (state == Vfs::BackendState::DisabledByUser) {
+                const bool wasDisabled = _backendDisabledByUserFolders.contains(folder);
+                const bool disabled = state == Vfs::BackendState::DisabledByUser;
+                if (disabled) {
                     _backendDisabledByUserFolders.insert(folder);
                 } else {
                     _backendDisabledByUserFolders.remove(folder);
+                }
+                if (disabled != wasDisabled) {
+                    Q_EMIT backendDisabledByUserChanged(folder);
                 }
             });
         }
@@ -1048,7 +1060,9 @@ void FolderMan::deleteFolderSync(Folder *f)
     _folders[f->accountState()->account()->uuid()].remove(f->spaceId());
 
     disconnectFolder(f);
-    _backendDisabledByUserFolders.remove(f);
+    if (_backendDisabledByUserFolders.remove(f)) {
+        Q_EMIT backendDisabledByUserChanged(f);
+    }
 
     f->deleteLater();
 }
@@ -1360,35 +1374,232 @@ FolderMan::VirtualFilesSwitch FolderMan::virtualFilesSwitch(const QUuid &account
     return VirtualFilesSwitch::None;
 }
 
+bool FolderMan::isAccountReadyForSync(AccountState *accountState) const
+{
+    if (_accountReadyForSyncCheck) {
+        return _accountReadyForSyncCheck(accountState);
+    }
+    return accountState->readyForSync();
+}
+
+void FolderMan::setAccountReadyForSyncCheckForTesting(std::function<bool(AccountState *)> check)
+{
+    _accountReadyForSyncCheck = std::move(check);
+}
+
 QString FolderMan::switchToFileProviderBlocker(const QUuid &accountId) const
 {
-    // the classic folders are removed: whatever they haven't synced yet would stay behind in the unsynced copy
+    // the classic folders are removed after a final sync of each of them: one that can't sync would leave its changes behind in the
+    // unsynced copy
+    AccountState *accountState = AccountManager::instance()->accountState(accountId);
+    if (!accountState || !accountState->account()) {
+        return tr("The account is not available.");
+    }
+    if (!isAccountReadyForSync(accountState)) {
+        return tr("The account is not connected. Its folders are synchronized one last time before switching to virtual files, so "
+                  "that no local change is left behind: connect the account, then try again.");
+    }
     const auto accountFolders = _folders.value(accountId);
     for (Folder *f : accountFolders) {
-        const auto status = f->syncResult().status();
-        if (f->isSyncRunning() || status == SyncResult::SyncPrepare || status == SyncResult::SyncRunning || status == SyncResult::SyncAbortRequested) {
-            return tr("The folder %1 is being synchronized. Wait until it has finished, then try again.").arg(f->displayName());
+        if (f->syncPaused()) {
+            return tr("Synchronization of the folder %1 is paused. Resume it, then try again.").arg(f->displayName());
         }
-        if (status != SyncResult::Success) {
-            return tr("The folder %1 is not fully synchronized. Every folder of the account must be synchronized without errors before "
-                      "switching to virtual files: synchronize it, or remove it, then try again.")
-                .arg(f->displayName());
+        if (!f->isAvailable()) {
+            return tr("The folder %1 is no longer available on the server. Remove it, then try again.").arg(f->displayName());
+        }
+        if (f->hasSetupError() || !f->isReady()) {
+            return tr("The folder %1 can't be synchronized right now. Try again later.").arg(f->displayName());
         }
     }
     return {};
 }
 
-FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToFileProvider(AccountState *accountState)
+QString FolderMan::switchToClassicBlocker(const QUuid &accountId) const
+{
+    // removing the File Provider folders is what removes the domain, the store and the stubs: only the plugin can do that
+    if (!VfsPluginManager::instance().isVfsPluginAvailable(Vfs::MacFileProvider)
+        || VfsPluginManager::instance().preferredVfsModeForNewFolders() != Vfs::MacFileProvider) {
+        return tr("Virtual files can't be switched off with this version of %1: it can't load the macOS File Provider, which has to "
+                  "remove the account's files from Finder.")
+            .arg(Theme::instance()->appNameGUI());
+    }
+    if (!_keptFileProviderSpaces.value(accountId).isEmpty()) {
+        return tr("Virtual files can't be switched off while some of the account's %1 could not be loaded. Restart %2, then try again.")
+            .arg(CommonStrings::spaces(), Theme::instance()->appNameGUI());
+    }
+    return {};
+}
+
+struct FolderMan::PendingFileProviderSwitch
+{
+    enum class FinalSync { Requested, Running, Done };
+
+    QPointer<AccountState> accountState;
+    std::function<void(const VirtualFilesSwitchResult &)> done;
+    // the account's folders when the switch was requested
+    QHash<Folder *, FinalSync> finalSyncs;
+    // owns every connection and the timer: deleting it ends them
+    std::unique_ptr<QObject> context = std::make_unique<QObject>();
+    QTimer *quietTimer = nullptr;
+};
+
+std::chrono::milliseconds FolderMan::fileProviderSwitchQuietPeriod = 5s;
+
+void FolderMan::switchAccountToFileProviderAfterFinalSync(AccountState *accountState, std::function<void(const VirtualFilesSwitchResult &)> done)
 {
     if (!accountState || !accountState->account() || !accountState->account()->spacesManager()) {
-        return {tr("The account is not available."), {}, {}};
+        done({tr("The account is not available."), {}, {}});
+        return;
     }
     const QUuid accountId = accountState->account()->uuid();
     if (virtualFilesSwitch(accountId) != VirtualFilesSwitch::ToFileProvider) {
-        return {tr("Virtual files are not available for this account."), {}, {}};
+        done({tr("Virtual files are not available for this account."), {}, {}});
+        return;
+    }
+    if (_pendingFileProviderSwitches.contains(accountId)) {
+        done({tr("The account is already switching to virtual files."), {}, {}});
+        return;
     }
     if (!accountState->account()->spacesManager()->isReady()) {
-        return {tr("The account's %1 are not known yet. Try again once the account is connected.").arg(CommonStrings::spaces()), {}, {}};
+        done({tr("The account's %1 are not known yet. Try again once the account is connected.").arg(CommonStrings::spaces()), {}, {}});
+        return;
+    }
+    const QString blocker = switchToFileProviderBlocker(accountId);
+    if (!blocker.isEmpty()) {
+        done({blocker, {}, {}});
+        return;
+    }
+
+    qCInfo(lcFolderMan) << "Switching account" << accountId << "to the File Provider: final sync of its folders first";
+    auto pending = std::make_shared<PendingFileProviderSwitch>();
+    pending->accountState = accountState;
+    pending->done = std::move(done);
+    pending->quietTimer = new QTimer(pending->context.get());
+    pending->quietTimer->setSingleShot(true);
+    pending->quietTimer->setInterval(fileProviderSwitchQuietPeriod);
+    connect(pending->quietTimer, &QTimer::timeout, this, [this, accountId] { finishSwitchToFileProvider(accountId, {}); });
+    _pendingFileProviderSwitches.insert(accountId, pending);
+
+    const auto accountFolders = foldersForAccount(accountId);
+    QObject *context = pending->context.get();
+    // the quiet period starts once every final sync is done; nothing may change or start syncing again until it ends
+    const auto startQuietPeriodWhenDone = [this, accountId] {
+        auto p = _pendingFileProviderSwitches.value(accountId);
+        if (p && std::all_of(p->finalSyncs.cbegin(), p->finalSyncs.cend(), [](auto state) { return state == PendingFileProviderSwitch::FinalSync::Done; })) {
+            qCInfo(lcFolderMan) << "Final syncs of account" << accountId << "done, waiting" << fileProviderSwitchQuietPeriod.count() << "ms for changes";
+            p->quietTimer->start();
+        }
+    };
+    for (Folder *f : accountFolders) {
+        pending->finalSyncs.insert(f, PendingFileProviderSwitch::FinalSync::Requested);
+        const QString name = f->displayName();
+
+        connect(f, &Folder::syncStarted, context, [this, accountId, f, name] {
+            auto p = _pendingFileProviderSwitches.value(accountId);
+            if (!p) {
+                // already finished, its connections end soon
+                return;
+            }
+            auto &state = p->finalSyncs[f];
+            if (state == PendingFileProviderSwitch::FinalSync::Requested) {
+                state = PendingFileProviderSwitch::FinalSync::Running;
+            } else if (state == PendingFileProviderSwitch::FinalSync::Done) {
+                // eg changes seen during its final sync, or new ones
+                finishSwitchToFileProvider(accountId, tr("The folder %1 has new changes to synchronize.").arg(name));
+            }
+        });
+        connect(f, &Folder::syncFinished, context, [this, accountId, f, name, startQuietPeriodWhenDone](const SyncResult &result) {
+            auto p = _pendingFileProviderSwitches.value(accountId);
+            if (!p) {
+                // already finished, its connections end soon
+                return;
+            }
+            auto &state = p->finalSyncs[f];
+            if (state != PendingFileProviderSwitch::FinalSync::Running) {
+                // a sync that started before the switch was requested
+                return;
+            }
+            if (result.status() != SyncResult::Success || f->syncEngine()->isAnotherSyncNeeded()) {
+                finishSwitchToFileProvider(accountId, tr("The folder %1 could not be synchronized completely.").arg(name));
+                return;
+            }
+            state = PendingFileProviderSwitch::FinalSync::Done;
+            startQuietPeriodWhenDone();
+        });
+        // a file the folder watcher reports as changed (SyncEngine::pathTouched) after the final sync
+        connect(f->syncEngine(), &SyncEngine::fileStatusChanged, context, [this, accountId, f, name](const QString &, SyncFileStatus status) {
+            auto p = _pendingFileProviderSwitches.value(accountId);
+            if (!p) {
+                // already finished, its connections end soon
+                return;
+            }
+            if (p->finalSyncs.value(f) == PendingFileProviderSwitch::FinalSync::Done && status.tag() == SyncFileStatus::StatusSync) {
+                finishSwitchToFileProvider(accountId, tr("Files in the folder %1 changed after it was synchronized.").arg(name));
+            }
+        });
+        connect(f, &Folder::syncPausedChanged, context, [this, accountId, name](Folder *, bool paused) {
+            if (paused) {
+                finishSwitchToFileProvider(accountId, tr("Synchronization of the folder %1 was paused.").arg(name));
+            }
+        });
+        connect(f, &QObject::destroyed, context, [this, accountId, name] {
+            finishSwitchToFileProvider(accountId, tr("The folder %1 was removed.").arg(name));
+        });
+    }
+
+    if (accountFolders.isEmpty()) {
+        startQuietPeriodWhenDone();
+        return;
+    }
+    // like "sync now": ahead of everything else
+    for (Folder *f : accountFolders) {
+        _scheduler->enqueueFolder(f, SyncScheduler::Priority::High);
+    }
+    _scheduler->start();
+}
+
+bool FolderMan::isSwitchingToFileProvider(const QUuid &accountId) const
+{
+    return _pendingFileProviderSwitches.contains(accountId);
+}
+
+void FolderMan::cancelSwitchToFileProvider(const QUuid &accountId)
+{
+    finishSwitchToFileProvider(accountId, tr("It was cancelled."));
+}
+
+void FolderMan::finishSwitchToFileProvider(const QUuid &accountId, const QString &abortReason)
+{
+    auto pending = _pendingFileProviderSwitches.take(accountId);
+    if (!pending) {
+        return;
+    }
+    // this may run in one of its connections: delete them later
+    pending->context.release()->deleteLater();
+
+    VirtualFilesSwitchResult result;
+    if (!abortReason.isEmpty()) {
+        qCInfo(lcFolderMan) << "Not switching account" << accountId << "to the File Provider:" << abortReason;
+        result.error = tr("The account was not switched to virtual files, nothing changed. %1").arg(abortReason);
+    } else if (!pending->accountState) {
+        result.error = tr("The account is not available.");
+    } else {
+        // a folder added meanwhile had no final sync
+        const auto accountFolders = foldersForAccount(accountId);
+        if (QSet<Folder *>(accountFolders.cbegin(), accountFolders.cend()) != QSet<Folder *>(pending->finalSyncs.keyBegin(), pending->finalSyncs.keyEnd())) {
+            result.error = tr("The account was not switched to virtual files, nothing changed. Its folders changed meanwhile.");
+        } else {
+            result = switchAccountToFileProvider(pending->accountState);
+        }
+    }
+    pending->done(result);
+}
+
+FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToFileProvider(AccountState *accountState)
+{
+    const QUuid accountId = accountState->account()->uuid();
+    if (virtualFilesSwitch(accountId) != VirtualFilesSwitch::ToFileProvider) {
+        return {tr("Virtual files are not available for this account."), {}, {}};
     }
     const QString blocker = switchToFileProviderBlocker(accountId);
     if (!blocker.isEmpty()) {
@@ -1403,8 +1614,13 @@ FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToFileProvider(Accou
         removeFolderFromGui(f);
     }
     setAccountUsesFileProvider(accountState, true);
+    // nothing is downloaded: every space gets a folder
     loadSpacesAndCreateFolders(accountState, true);
-    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState);
+    QSet<QString> allSpaceIds;
+    for (auto *space : accountState->account()->spacesManager()->spaces()) {
+        allSpaceIds.insert(space->id());
+    }
+    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState, allSpaceIds);
     return result;
 }
 
@@ -1417,6 +1633,10 @@ FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToClassic(AccountSta
     const QUuid accountId = account->uuid();
     if (virtualFilesSwitch(accountId) != VirtualFilesSwitch::ToClassic) {
         return {tr("The account does not use virtual files."), {}, {}};
+    }
+    const QString blocker = switchToClassicBlocker(accountId);
+    if (!blocker.isEmpty()) {
+        return {blocker, {}, {}};
     }
     if (!account->spacesManager()->isReady()) {
         return {tr("The account's %1 are not known yet. Try again once the account is connected.").arg(CommonStrings::spaces()), {}, {}};
@@ -1437,41 +1657,23 @@ FolderMan::VirtualFilesSwitchResult FolderMan::switchAccountToClassic(AccountSta
     }
 
     qCInfo(lcFolderMan) << "Switching account" << accountId << "from the File Provider to classic folders";
+    // only the spaces the user synced get a classic folder (they download everything): the others stay unsynced
+    QSet<QString> syncedSpaceIds;
     for (Folder *f : foldersForAccount(accountId)) {
+        syncedSpaceIds.insert(f->spaceId());
         // the last one removes the domain, unsynced edits are preserved by the system
         removeFolderFromGui(f);
     }
 
-    // the definitions kept for spaces whose File Provider folder could not be loaded (their stubs stay, as on account removal)
-    if (_keptFileProviderSpaces.contains(accountId)) {
-        auto settings = ConfigFile::makeQSettings();
-        settings.beginGroup(QStringLiteral("Accounts/%1").arg(account->groupIndex()));
-        settings.beginGroup(QStringLiteral("Folders"));
-        QList<QByteArray> keptIds;
-        for (const auto &folderAlias : settings.childGroups()) {
-            settings.beginGroup(folderAlias);
-            if (FolderDefinition::load(settings, folderAlias.toUtf8()).virtualFilesMode() == Vfs::MacFileProvider) {
-                keptIds.append(folderAlias.toUtf8());
-            }
-            settings.endGroup();
-        }
-        settings.endGroup(); // Folders
-        for (const auto &folderId : std::as_const(keptIds)) {
-            qCInfo(lcFolderMan) << "Removing the kept File Provider folder definition" << folderId;
-            removeFolderSettings(folderId, settings);
-        }
-        _keptFileProviderSpaces.remove(accountId);
-    }
-
     setAccountUsesFileProvider(accountState, false);
-    loadSpacesAndCreateFolders(accountState, false);
+    loadSpacesAndCreateFolders(accountState, false, syncedSpaceIds);
 
     VirtualFilesSwitchResult result;
-    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState);
+    result.failedSpaces = settleUnsyncedSpacesAfterSwitch(accountState, syncedSpaceIds);
     return result;
 }
 
-QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountState)
+QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountState, const QSet<QString> &expectedSpaceIds)
 {
     GraphApi::SpacesManager *spacesMgr = accountState->account()->spacesManager();
     const QUuid accountId = accountState->account()->uuid();
@@ -1481,9 +1683,11 @@ QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountStat
     for (auto *space : spacesMgr->spaces()) {
         if (folder(accountId, space->id())) {
             unsynced.remove(space->id());
-        } else {
+            continue;
+        }
+        unsynced.insert(space->id(), space);
+        if (expectedSpaceIds.contains(space->id())) {
             qCWarning(lcFolderMan) << "Switching virtual files: no folder could be added for space" << space->displayName();
-            unsynced.insert(space->id(), space);
             failed.append(space->displayName());
         }
     }
@@ -1493,6 +1697,8 @@ QStringList FolderMan::settleUnsyncedSpacesAfterSwitch(AccountState *accountStat
 
 bool FolderMan::isBackendDisabledByUser(Folder *folder) const
 {
+    // TODO W4-B: once Folder exposes its mapped backend state (DisabledByUser), read it here and drop
+    // _backendDisabledByUserFolders and its tracking in connectFolder()/disconnectFolder()/deleteFolderSync()
     return _backendDisabledByUserFolders.contains(folder);
 }
 

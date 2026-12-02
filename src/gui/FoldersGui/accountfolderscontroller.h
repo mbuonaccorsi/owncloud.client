@@ -59,6 +59,9 @@ private:
 
     void updateActions();
     void updateVirtualFilesSwitch();
+    void showVirtualFilesSwitchResult(FolderMan::VirtualFilesSwitch direction, const FolderMan::VirtualFilesSwitchResult &result);
+    void updateProviderSettingsNotice();
+    Folder *firstFolderDisabledByUser() const;
 
     // menu actions:
     QAction *_showInSystemFolder = nullptr;
@@ -80,5 +83,6 @@ private:
     void onChooseSync();
     void onEnableVfs();
     void onOpenProviderSettings();
+    void onOpenProviderSettingsFromNotice();
 };
 }

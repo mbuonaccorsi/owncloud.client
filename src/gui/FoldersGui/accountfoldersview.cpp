@@ -16,6 +16,7 @@
 
 #include <QApplication>
 #include <QFocusEvent>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -86,6 +87,26 @@ void AccountFoldersView::buildView()
     buttonLineLayout->addWidget(_virtualFilesSwitchButton, 0, Qt::AlignRight);
     buttonLineLayout->addWidget(_addFolderButton, 0, Qt::AlignRight);
     mainLayout->addLayout(buttonLineLayout);
+
+    // shown by the controller while the account's File Provider is switched off in the system settings
+    auto *notice = new QFrame(this);
+    notice->setObjectName("providerSettingsNotice");
+    notice->setFrameShape(QFrame::StyledPanel);
+    auto *noticeLayout = new QHBoxLayout(notice);
+    auto *noticeLabel = new QLabel(tr("Finder access for this account is switched off in System Settings: its files can't be opened or "
+                                      "synchronized until you switch it on."),
+        notice);
+    noticeLabel->setWordWrap(true);
+    noticeLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    noticeLayout->addWidget(noticeLabel, 1);
+    auto *noticeButton = new QPushButton(tr("Open System Settings"), notice);
+    noticeButton->setObjectName("openProviderSettingsButton");
+    noticeButton->setFocusPolicy(Qt::StrongFocus);
+    connect(noticeButton, &QPushButton::clicked, this, &AccountFoldersView::openProviderSettingsTriggered);
+    noticeLayout->addWidget(noticeButton, 0, Qt::AlignRight | Qt::AlignVCenter);
+    notice->setVisible(false);
+    _providerSettingsNotice = notice;
+    mainLayout->addWidget(notice);
 
     _treeView = new QTreeView(this);
     _treeView->setObjectName("accountFoldersTreeView");
@@ -278,6 +299,11 @@ void AccountFoldersView::setVirtualFilesSwitch(const QString &text)
 {
     _virtualFilesSwitchButton->setText(text);
     _virtualFilesSwitchButton->setVisible(!text.isEmpty());
+}
+
+void AccountFoldersView::setProviderSettingsNotice(bool visible)
+{
+    _providerSettingsNotice->setVisible(visible);
 }
 
 void AccountFoldersView::setFolderActions(QList<QAction *> actions)

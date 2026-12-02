@@ -38,12 +38,15 @@ public:
     void enableAddFolder(bool enableAdd);
     /// The account's virtual files switch: hidden for an empty text
     void setVirtualFilesSwitch(const QString &text);
+    /// The notice that the account's File Provider is switched off in the system settings, with a button to open them
+    void setProviderSettingsNotice(bool visible);
     void setMenuActions(QList<QAction *> actions);
     void updatePaletteAndIcons();
 
 signals:
     void addFolderTriggered();
     void virtualFilesSwitchTriggered();
+    void openProviderSettingsTriggered();
     void requestActionsUpdate();
 
 protected:
@@ -62,6 +65,7 @@ private:
     QLabel *_syncedFolderCountLabel = nullptr;
     QPushButton *_addFolderButton = nullptr;
     QPushButton *_virtualFilesSwitchButton = nullptr;
+    QWidget *_providerSettingsNotice = nullptr;
     QMenu *_itemMenu = nullptr;
     bool _firstShowAfterCreation = true;
 };

@@ -62,6 +62,14 @@ AccountFoldersController::AccountFoldersController(AccountState *state, AccountF
 
     connect(folderMan, &FolderMan::unsyncedSpaceCountChanged, this, &AccountFoldersController::onUnsyncedSpaceCountChanged);
     updateVirtualFilesSwitch();
+
+    connect(_view, &AccountFoldersView::openProviderSettingsTriggered, this, &AccountFoldersController::onOpenProviderSettingsFromNotice);
+    connect(folderMan, &FolderMan::backendDisabledByUserChanged, this, [this](Folder *folder) {
+        if (folder && folder->accountState() && folder->accountState()->account() && folder->accountState()->account()->uuid() == _accountId) {
+            updateProviderSettingsNotice();
+        }
+    });
+    updateProviderSettingsNotice();
 }
 
 void AccountFoldersController::onUnsyncedSpaceCountChanged(const QUuid &accountId, int unsyncedSpaceCount, int totalSpaceCount)
@@ -82,12 +90,14 @@ void AccountFoldersController::onUnsyncedSpaceCountChanged(const QUuid &accountI
 
 void AccountFoldersController::updateVirtualFilesSwitch()
 {
-    switch (FolderMan::instance()->virtualFilesSwitch(_accountId)) {
+    FolderMan *folderMan = FolderMan::instance();
+    switch (folderMan->virtualFilesSwitch(_accountId)) {
     case FolderMan::VirtualFilesSwitch::None:
         _view->setVirtualFilesSwitch({});
         break;
     case FolderMan::VirtualFilesSwitch::ToFileProvider:
-        _view->setVirtualFilesSwitch(tr("Use virtual files for this account"));
+        _view->setVirtualFilesSwitch(folderMan->isSwitchingToFileProvider(_accountId) ? tr("Cancel switching to virtual files")
+                                                                                       : tr("Use virtual files for this account"));
         break;
     case FolderMan::VirtualFilesSwitch::ToClassic:
         _view->setVirtualFilesSwitch(tr("Stop using virtual files"));
@@ -102,9 +112,13 @@ void AccountFoldersController::onVirtualFilesSwitch()
 
     FolderMan *folderMan = FolderMan::instance();
     const auto direction = folderMan->virtualFilesSwitch(_accountId);
-    FolderMan::VirtualFilesSwitchResult result;
-    QString message;
     if (direction == FolderMan::VirtualFilesSwitch::ToFileProvider) {
+        if (folderMan->isSwitchingToFileProvider(_accountId)) {
+            qCInfo(lcAccountFoldersController) << "Cancelling the switch of account" << _accountId << "to virtual files";
+            // the switch reports it through its callback
+            folderMan->cancelSwitchToFileProvider(_accountId);
+            return;
+        }
         const QString blocker = folderMan->switchToFileProviderBlocker(_accountId);
         if (!blocker.isEmpty()) {
             QMessageBox msgBox(QMessageBox::Information, tr("Virtual files can't be used yet"), blocker, QMessageBox::Ok, ocApp()->mainWindow());
@@ -115,8 +129,9 @@ void AccountFoldersController::onVirtualFilesSwitch()
 
         QMessageBox msgBox(QMessageBox::Question, tr("Use virtual files for this account?"),
             tr("<p>The %1 of this account will be shown in Finder under Locations, and their files will be downloaded when you open them.</p>"
-               "<p>Your current local folders stay where they are, but they will no longer be synchronized: they become a copy that you "
-               "can delete once you no longer need it.</p>")
+               "<p>First, every folder of the account is synchronized one last time. Then your current local folders stay where they are, "
+               "but they will no longer be synchronized: they become a copy of your files.</p>"
+               "<p>If a folder can't be synchronized completely, or files change meanwhile, nothing is switched.</p>")
                 .arg(CommonStrings::spaces()),
             QMessageBox::Yes | QMessageBox::No, ocApp()->mainWindow());
         msgBox.setObjectName("confirmUseVirtualFilesDialog");
@@ -127,24 +142,28 @@ void AccountFoldersController::onVirtualFilesSwitch()
         if (msgBox.exec() == QMessageBox::No)
             return;
 
-        qCInfo(lcAccountFoldersController) << "Switching account" << _accountId << "to virtual files";
-        result = folderMan->switchAccountToFileProvider(_accountState);
-        message = tr("<p>The %1 of this account are now shown in Finder under Locations.</p>").arg(CommonStrings::spaces());
-        if (!result.unsyncedLocalPaths.isEmpty()) {
-            QString paths;
-            for (const QString &path : std::as_const(result.unsyncedLocalPaths)) {
-                paths += QStringLiteral("<li>%1</li>").arg(path.toHtmlEscaped());
+        qCInfo(lcAccountFoldersController) << "Switching account" << _accountId << "to virtual files after a final sync";
+        QPointer<AccountFoldersController> self(this);
+        folderMan->switchAccountToFileProviderAfterFinalSync(_accountState, [self](const FolderMan::VirtualFilesSwitchResult &result) {
+            if (self) {
+                self->showVirtualFilesSwitchResult(FolderMan::VirtualFilesSwitch::ToFileProvider, result);
             }
-            message += tr("<p>These folders are no longer synchronized. They are an unsynchronized copy of your files now, which you can "
-                          "delete once you no longer need it:</p><ul>%1</ul>")
-                           .arg(paths);
-        }
+        });
+        updateVirtualFilesSwitch();
     } else if (direction == FolderMan::VirtualFilesSwitch::ToClassic) {
+        const QString blocker = folderMan->switchToClassicBlocker(_accountId);
+        if (!blocker.isEmpty()) {
+            QMessageBox msgBox(QMessageBox::Information, tr("Virtual files can't be switched off"), blocker, QMessageBox::Ok, ocApp()->mainWindow());
+            msgBox.setObjectName("virtualFilesSwitchBlockedDialog");
+            msgBox.exec();
+            return;
+        }
+
         QMessageBox msgBox(QMessageBox::Question, tr("Stop using virtual files?"),
-            tr("<p>Each %1 of this account will be synchronized to a folder on this computer again, and all its files will be downloaded.</p>"
-               "<p>The files downloaded so far are removed from Finder's Locations. Changes that were not uploaded yet are preserved by "
-               "macOS.</p>")
-                .arg(CommonStrings::space()),
+            tr("<p>Each %1 of this account that is shown in Finder will be synchronized to a folder on this computer again, and all its "
+               "files will be downloaded. The other %2 stay unsynchronized.</p>"
+               "<p>The files are removed from Finder's Locations. Changes that were not uploaded yet are preserved by macOS.</p>")
+                .arg(CommonStrings::space(), CommonStrings::spaces()),
             QMessageBox::Yes | QMessageBox::No, ocApp()->mainWindow());
         msgBox.setObjectName("confirmStopUsingVirtualFilesDialog");
         msgBox.button(QMessageBox::Yes)->setText(tr("Stop using virtual files"));
@@ -155,22 +174,42 @@ void AccountFoldersController::onVirtualFilesSwitch()
             return;
 
         qCInfo(lcAccountFoldersController) << "Switching account" << _accountId << "from virtual files to synchronized folders";
-        result = folderMan->switchAccountToClassic(_accountState);
-        // the plugin only logs where the system preserved unsynced edits
-        message = tr("<p>The %1 of this account are synchronized to folders in %2 again.</p>"
-                     "<p>If macOS preserved changes that were not uploaded yet, the client's log names the folder it keeps them in.</p>")
-                      .arg(CommonStrings::spaces(), QDir::toNativeSeparators(_accountState->account()->defaultSyncRoot()).toHtmlEscaped());
-    } else {
-        return;
+        showVirtualFilesSwitchResult(FolderMan::VirtualFilesSwitch::ToClassic, folderMan->switchAccountToClassic(_accountState));
     }
+}
 
+void AccountFoldersController::showVirtualFilesSwitchResult(FolderMan::VirtualFilesSwitch direction, const FolderMan::VirtualFilesSwitchResult &result)
+{
     updateVirtualFilesSwitch();
+    updateProviderSettingsNotice();
 
     if (!result.error.isEmpty()) {
         QMessageBox msgBox(QMessageBox::Warning, tr("Virtual files"), result.error, QMessageBox::Ok, ocApp()->mainWindow());
         msgBox.setObjectName("virtualFilesSwitchFailedDialog");
         msgBox.exec();
         return;
+    }
+
+    QString message;
+    if (direction == FolderMan::VirtualFilesSwitch::ToFileProvider) {
+        message = tr("<p>The %1 of this account are now shown in Finder under Locations.</p>"
+                     "<p>If they don't appear there, macOS may still have %2 switched off: switch it on once in System Settings, "
+                     "General, Login Items &amp; Extensions, File Providers.</p>")
+                      .arg(CommonStrings::spaces(), Theme::instance()->appNameGUI().toHtmlEscaped());
+        if (!result.unsyncedLocalPaths.isEmpty()) {
+            QString paths;
+            for (const QString &path : std::as_const(result.unsyncedLocalPaths)) {
+                paths += QStringLiteral("<li>%1</li>").arg(path.toHtmlEscaped());
+            }
+            message += tr("<p>These folders were synchronized one last time and are no longer synchronized now. They are a copy of your "
+                          "files, which you can delete once you no longer need it:</p><ul>%1</ul>")
+                           .arg(paths);
+        }
+    } else {
+        // the plugin only logs where the system preserved unsynced edits
+        message = tr("<p>The %1 of this account are synchronized to folders in %2 again.</p>"
+                     "<p>If macOS preserved changes that were not uploaded yet, the client's log names the folder it keeps them in.</p>")
+                      .arg(CommonStrings::spaces(), QDir::toNativeSeparators(_accountState ? _accountState->account()->defaultSyncRoot() : QString()).toHtmlEscaped());
     }
     if (!result.failedSpaces.isEmpty()) {
         QStringList names;
@@ -185,6 +224,31 @@ void AccountFoldersController::onVirtualFilesSwitch()
         ocApp()->mainWindow());
     msgBox.setObjectName("virtualFilesSwitchDoneDialog");
     msgBox.exec();
+}
+
+void AccountFoldersController::updateProviderSettingsNotice()
+{
+    _view->setProviderSettingsNotice(firstFolderDisabledByUser() != nullptr);
+}
+
+Folder *AccountFoldersController::firstFolderDisabledByUser() const
+{
+    FolderMan *folderMan = FolderMan::instance();
+    for (Folder *f : folderMan->foldersForAccount(_accountId)) {
+        if (folderMan->isBackendDisabledByUser(f)) {
+            return f;
+        }
+    }
+    return nullptr;
+}
+
+void AccountFoldersController::onOpenProviderSettingsFromNotice()
+{
+    // one provider for all of the account's folders
+    if (Folder *f = firstFolderDisabledByUser()) {
+        qCInfo(lcAccountFoldersController) << "Opening the system settings of the provider of account" << _accountId;
+        f->vfs().openProviderSettings();
+    }
 }
 
 void AccountFoldersController::onFolderChanged(OCC::Folder *folder)
