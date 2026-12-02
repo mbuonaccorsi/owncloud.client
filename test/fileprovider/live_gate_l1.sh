@@ -41,8 +41,10 @@
 #       re-enumeration, or a loop (30 s idle watch)
 #    7  (Q10) ls Alpha/clash: one name of each clashing pair, two withheld, no error
 #    8  (Q9) touch, mkdir, mv, rm and rmdir in the domain (writable since W4-A; the step was written for
-#       the read-only domain of Wave 3) reach the server, no write call fails, nothing is retried
-#       after 15 s; Finder's pending state is a manual observation (live_gate_l2.sh covers the writes)
+#       the read-only domain of Wave 3) reach the server, no write call fails, no item is created,
+#       changed or deleted more than 3 times (a folder's metadata-only modifies, sent once per child
+#       change, aren't counted) and none gets more than 3 write calls in a 15 s idle window after a 15 s
+#       settle; Finder's pending state is a manual observation (live_gate_l2.sh covers the writes)
 #    9  (Q8) an xattr and a Finder tag on a downloaded file: kept? a retry loop (item lookups of the file)?
 #   10  (Q7) evict a downloaded file (the probe's evict command, else fileproviderctl evict, else by
 #       hand in Finder), then cat: fetched again
@@ -518,18 +520,32 @@ run_timed "$T_LS" q9-ls-docs ls -1A "$docs"
 attach "ls Alpha/docs ${T_SETTLE}s after the writes" "$out/q9-ls-docs.txt"
 check "after ${T_SETTLE}s: report.txt still there, no l1-local.txt or l1-dir" \
     "$(grep -qx report.txt "$out/q9-ls-docs.txt" && ! grep -qxE 'l1-local.txt|l1-dir' "$out/q9-ls-docs.txt"; echo $?)"
+# then an idle window: a retry loop keeps calling while nothing changes
+mark8b="$(lines_of "$probe_out")"
+sleep "$T_SETTLE"
 writes="$(since "$mark8" '^(CREATE|MODIFY|DELETE) ')"
 write_calls="$(printf '%s\n' "$writes" | grep -c . | tr -d ' ')"
 failed8="$(printf '%s\n' "$writes" | grep . | grep -vE ' error=(None|ExcludedFromSync)$' | head -5 | tr '\n' ';')"
-max_per_item="$(printf '%s\n' "$writes" | sed -En 's/^(CREATE parent=[^ ]* name=[^ ]*|MODIFY id=[^ ]*|DELETE id=[^ ]*).*/\1/p' | sort | uniq -c | sort -rn | head -1 | sed 's/^ *\([0-9]*\).*/\1/')"
-note "write calls that reached the backend: $write_calls ($(printf '%s\n' "$writes" | head -5 | tr '\n' ';'))"
+# per_item: the most calls for one item among the write calls on stdin (CREATE by parent and name, MODIFY and
+# DELETE by id)
+per_item() { sed -En 's/^(CREATE parent=[^ ]* name=[^ ]*|MODIFY id=[^ ]*|DELETE id=[^ ]*).*/\1/p' | sort | uniq -c | sort -rn | head -1 | sed 's/^ *\([0-9]*\).*/\1/'; }
+# fields= is NSFileProviderItemFields in hex (fptypes.h ItemField): bit 0 Contents, 1 Filename, 2 ParentItemIdentifier
+# change the item; the others are metadata (0x8 LastUsedDate ... 0x80 ContentModificationDate ... 0x400 TypeAndCreator).
+# fileproviderd sends a folder's new date (fields=80) once per child change: a metadata-only MODIFY (none of bits
+# 0-2, so the last hex digit is 0 or 8) is no retry, and is counted only in the idle window
+metadata8="$(printf '%s\n' "$writes" | grep -cE '^MODIFY id=[^ ]* fields=[0-9a-f]*[08] ' | tr -d ' ')"
+max_per_item="$(printf '%s\n' "$writes" | grep -vE '^MODIFY id=[^ ]* fields=[0-9a-f]*[08] ' | per_item)"
+idle8="$(since "$mark8b" '^(CREATE|MODIFY|DELETE) ')"
+max_idle="$(printf '%s\n' "$idle8" | per_item)"
+note "write calls that reached the backend: $write_calls ($(printf '%s\n' "$writes" | head -5 | tr '\n' ';')), $metadata8 metadata-only, $(printf '%s\n' "$idle8" | grep -c . | tr -d ' ') in the ${T_SETTLE}s idle window"
 check "no write call failed${failed8:+ (failed: $failed8)}" "$([ -z "$failed8" ]; echo $?)"
-check "no retry loop (at most $LOOP_THRESHOLD calls per item)" "$([ "${max_per_item:-0}" -le "$LOOP_THRESHOLD" ]; echo $?)"
+check "no retry loop (at most $LOOP_THRESHOLD calls per item that create, change or delete it; metadata-only modifies not counted)" "$([ "${max_per_item:-0}" -le "$LOOP_THRESHOLD" ]; echo $?)"
+check "no retry loop while idle (at most $LOOP_THRESHOLD write calls per item in ${T_SETTLE}s: ${max_idle:-0})" "$([ "${max_idle:-0}" -le "$LOOP_THRESHOLD" ]; echo $?)"
 server_info alpha docs/report.txt
 check "the server's docs/report.txt is unchanged (SHA1)" "$([ -n "$report_sha_before" ] && [ "$(field "$LINE" sha1)" = "$report_sha_before" ]; echo $?)"
 ask Q9 "In Finder, open \"$docs\": does any item show a pending upload, an error badge or a cloud-with-arrow icon? (no = clean)"
 if [ "$step_ok" = 1 ]; then
-    answer Q9 "writable (W4-A): touch, mkdir, mv and rm reached the server; no write call failed, nothing retried after ${T_SETTLE}s; $write_calls write calls (live_gate_l2.sh covers the write matrix)"
+    answer Q9 "writable (W4-A): touch, mkdir, mv and rm reached the server; no write call failed, nothing retried after ${T_SETTLE}s or while idle; $write_calls write calls ($metadata8 metadata-only) (live_gate_l2.sh covers the write matrix)"
     result PASS
 else
     answer Q9 "writes NOT clean: see step 8"

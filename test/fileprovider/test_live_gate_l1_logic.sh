@@ -13,7 +13,9 @@
 #     "ERROR adding the domain", DOMAIN_USER_DISABLED (and the skipped steps), a missing
 #     DOMAIN_USER_ENABLED, a missing root directory
 #   - step 8 (Q9): writes reach the server (the domain is writable since W4-A); a refused write, a write
-#     the server never gets, a failed write call, a retry loop and a changed server file fail it
+#     the server never gets, a failed write call, a retry loop (repeated changes of one item, or more than 3
+#     write calls of one item while idle) and a changed server file fail it; a folder's metadata-only
+#     modifies after each child change (the live run's calls) are no loop
 #   - step 9 (Q8) without the file's id: no claim, a failed check
 #   - step 10 (Q7): OBSERVE only when no way to evict was available; a probe that answered with an error fails
 #   - quit_probe: quit, SIGTERM, SIGKILL, an already exited probe, a failing exit status
@@ -293,8 +295,8 @@ READY" coop 'mkdir -p "$CASE_DIR/elsewhere/Beta"'
 # step 8 (Q9): writes reach the server
 # ---------------------------------------------------------------------------------------------
 
-# step8 <name> <paths the server never gets> <events of the settle window> [<report.txt's SHA1 after>] [shell before the block]:
-# the local writes run for real in a scratch Alpha; info and the settle sleep are made up
+# step8 <name> <paths the server never gets> <events of the settle window> [<report.txt's SHA1 after>] [shell before the block]
+# [<events of the idle window>]: the local writes run for real in a scratch Alpha; info and the two sleeps are made up
 step8() {
     runcase "s8-$1" <<EOF
 alpha="\$CASE_DIR/alpha"; mkdir -p "\$alpha/docs"; echo data > "\$alpha/docs/report.txt"
@@ -303,7 +305,13 @@ LOOP_THRESHOLD=3; T_WRITE=5; T_SETTLE=7; T_SYNC=2; T_LS=5
 n_info=0
 server_info() { n_info=\$((n_info + 1)); local sha=abc; [ "\$n_info" = 1 ] || sha='${4:-abc}'; LINE="INFO space=alpha path=docs/report.txt type=file size=4096 sha1=\$sha id=R etag=e"; return 0; }
 wait_server() { WAITED_MS=1; case " $2 " in *" \$3 "*) return 1 ;; esac; return 0; }
-sleep() { if [ "\${1:-}" = 7 ]; then printf '%s\n' $3 >> "\$probe_out"; else command sleep "\${1:-0}"; fi; return 0; }
+n_settle=0
+sleep() {
+    if [ "\${1:-}" != 7 ]; then command sleep "\${1:-0}"; return 0; fi
+    n_settle=\$((n_settle + 1))
+    if [ "\$n_settle" = 1 ]; then printf '%s\n' $3 >> "\$probe_out"; else printf '%s\n' ${6:-} >> "\$probe_out"; fi
+    return 0
+}
 ${5:-}
 step_ok=1
 $(step_block 8)
@@ -343,7 +351,44 @@ test_step8() {
     assert_line "ExcludedFromSync (a .DS_Store staying local) is no failed write: PASS" "-- Step 8: PASS"
 
     step8 loop "" "'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None'"
-    assert_line "four calls for one item: a retry loop, FAIL" "FAIL no retry loop (at most 3 calls per item)"
+    assert_line "four calls for one item: a retry loop, FAIL" "FAIL no retry loop (at most 3 calls per item that create, change or delete it; metadata-only modifies not counted)"
+
+    # the write calls of the live run on macOS 27.2.1: fileproviderd sends the folder's new date (fields=80,
+    # ContentModificationDate) once per child change, four times for docs; no loop
+    local live="'MODIFY id=fp1f448fcb403b2bba fields=80 error=None' 'CREATE parent=fp1f448fcb403b2bba name=l1-local.txt fields=5c7 error=None'"
+    live="$live 'MODIFY id=fp1f448fcb403b2bba fields=80 error=None' 'CREATE parent=fp1f448fcb403b2bba name=l1-dir fields=5c6 error=None'"
+    live="$live 'MODIFY id=fp1f448fcb403b2bba fields=80 error=None' 'MODIFY id=c06c248d fields=80 error=None' 'MODIFY id=e12bc6d7 fields=6 error=None'"
+    live="$live 'MODIFY id=fp1f448fcb403b2bba fields=80 error=None' 'DELETE id=c06c248d error=None'"
+    step8 live "" "$live"
+    assert_line "the live run's calls (four fields=80 modifies of docs): PASS" "-- Step 8: PASS"
+    assert_line "... no retry loop" "ok   no retry loop (at most 3 calls per item that create, change or delete it; metadata-only modifies not counted)"
+    assert_line "... nothing while idle" "ok   no retry loop while idle (at most 3 write calls per item in 7s: 0)"
+    assert_contains "... the metadata-only modifies are counted apart" "$OUT" "9 write calls (5 metadata-only)"
+
+    local meta6="" i
+    for i in 1 2 3 4 5 6; do meta6="$meta6 'MODIFY id=fpD fields=88 error=None'"; done
+    step8 metasettle "" "$clean $meta6"
+    assert_line "six metadata-only modifies of the folder right after the writes, none idle: PASS" "-- Step 8: PASS"
+
+    step8 metaidle "" "$clean" "" "" "'MODIFY id=fpD fields=80 error=None' 'MODIFY id=fpD fields=80 error=None' 'MODIFY id=fpD fields=80 error=None' 'MODIFY id=fpD fields=80 error=None'"
+    assert_line "four metadata-only modifies of one folder while idle: a loop, FAIL" "FAIL no retry loop while idle (at most 3 write calls per item in 7s: 4)"
+    assert_line "... the step fails" "-- Step 8: FAIL"
+    step8 metaidle3 "" "$clean" "" "" "'MODIFY id=fpD fields=80 error=None' 'MODIFY id=fpD fields=80 error=None' 'MODIFY id=fpD fields=80 error=None'"
+    assert_line "three while idle: at the threshold, PASS" "-- Step 8: PASS"
+
+    local content5=""
+    for i in 1 2 3 4 5; do content5="$content5 'MODIFY id=fpL fields=81 error=None'"; done
+    step8 contentidle "" "$clean" "" "" "$content5"
+    assert_line "the same content modify five times while idle: FAIL" "-- Step 8: FAIL"
+    assert_line "... a retry loop" "FAIL no retry loop (at most 3 calls per item that create, change or delete it; metadata-only modifies not counted)"
+    assert_line "... while idle" "FAIL no retry loop while idle (at most 3 write calls per item in 7s: 5)"
+
+    local failing5=""
+    for i in 1 2 3 4 5; do failing5="$failing5 'CREATE parent=fpD name=l1-local.txt fields=5c7 error=CannotSynchronize'"; done
+    step8 failingcreates "" "$failing5"
+    assert_line "five failing creates of one file: FAIL" "-- Step 8: FAIL"
+    assert_contains "... as failed calls" "$OUT" "FAIL no write call failed (failed: CREATE parent=fpD name=l1-local.txt fields=5c7 error=CannotSynchronize;"
+    assert_line "... and a retry loop" "FAIL no retry loop (at most 3 calls per item that create, change or delete it; metadata-only modifies not counted)"
 
     step8 serverchanged "" "$clean" other
     assert_line "the server's report.txt changed: FAIL" "FAIL the server's docs/report.txt is unchanged (SHA1)"
