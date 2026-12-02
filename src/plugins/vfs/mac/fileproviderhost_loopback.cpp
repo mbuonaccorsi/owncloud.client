@@ -148,6 +148,17 @@ void LoopbackFileProviderHost::evictItem(const QString &id, std::function<void(c
     completion({});
 }
 
+void LoopbackFileProviderHost::waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion)
+{
+    _calls.append(QStringLiteral("waitForChangesBelow(%1)").arg(id));
+    completion(_waitForChangesError);
+}
+
+void LoopbackFileProviderHost::setWaitForChangesError(const QString &error)
+{
+    _waitForChangesError = error;
+}
+
 void LoopbackFileProviderHost::requestDownload(const QString &id)
 {
     _calls.append(QStringLiteral("requestDownload(%1)").arg(id));

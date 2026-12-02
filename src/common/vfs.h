@@ -232,6 +232,19 @@ public:
      */
     virtual void openProviderSettings() {}
 
+    /** Where the last removal of the plugin's provider data for this folder's account kept the user's unsynced files; empty
+     * when none (see preservedUserDataLocation()). Kept by the plugin until the account's next such removal, also after the
+     * folder is gone and across restarts. The default implementation returns an empty string.
+     */
+    virtual QString lastPreservedUserDataLocation() const { return {}; }
+
+    /** Finishes removals of the plugin's provider data that a quit interrupted, for an account none of whose folders uses this
+     * plugin any more (nothing else would run them). Call at startup on an instance made for the purpose
+     * (VfsPluginManager::createVfsFromPlugin()), once per such account; the instance may be deleted right after: the work
+     * goes on without it. The default implementation does nothing.
+     */
+    virtual void resumeInterruptedRemovals(Account *account) { Q_UNUSED(account); }
+
 
     /** Whether the socket api should show pin state options
      *
@@ -321,6 +334,13 @@ Q_SIGNALS:
 
     /// The backend of a plugin that doesn't use the sync engine changed its state (see usesSyncEngine())
     void backendStateChanged(OCC::Vfs::BackendState state);
+
+    /** Removing the plugin's provider data (a folder's or account's removal, leaving the plugin's mode) kept the user's
+     * unsynced files at path, for the user to look at. Only from plugins that don't use the sync engine; emitted by every
+     * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned, and
+     * may be none: lastPreservedUserDataLocation() keeps it.
+     */
+    void preservedUserDataLocation(const QString &path);
 
 protected:
     /** Update placeholder metadata during discovery.

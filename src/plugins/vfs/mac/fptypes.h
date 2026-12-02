@@ -195,6 +195,12 @@ inline bool decodePageToken(const QByteArray &token, QByteArray *storeUuid, qint
     return true;
 }
 
+/// Mirrors OCFP_ACTION_PIN_IDENTIFIER and OCFP_ACTION_UNPIN_IDENTIFIER, the Finder actions' identifiers.
+namespace ActionId {
+    constexpr char Pin[] = "com.owncloud.fileprovider.action.pin";
+    constexpr char Unpin[] = "com.owncloud.fileprovider.action.unpin";
+}
+
 /// Mirrors NSFileProviderItemFields (raw NSUInteger on the wire).
 namespace ItemField {
     constexpr quint64 Contents = 1ull << 0;

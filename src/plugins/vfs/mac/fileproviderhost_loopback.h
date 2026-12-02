@@ -25,6 +25,7 @@ namespace OCC::FileProvider {
  *   requestDownload(<id>)               disconnectDomain(<reason>, temporary|permanent)
  *   reconnectDomain()                   signalErrorResolved(<ErrorCode name>)
  *   reportTransferProgress(<transferId>, <completed>, <total>)
+ *   waitForChangesBelow(<id>)
  *   requestExtensionTermination(<reason>)
  *   domainUserEnabled()                 openProviderSettings()
  *
@@ -47,6 +48,8 @@ public:
     void signalEnumerator(const QString &containerId) override;
     void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
     void requestDownload(const QString &id) override;
+    /// Completes at once: with the error of setWaitForChangesError(), empty (success) by default.
+    void waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion) override;
     void disconnectDomain(const QString &reason, bool temporary) override;
     void reconnectDomain() override;
     void signalErrorResolved(ErrorCode code) override;
@@ -73,6 +76,9 @@ public:
      */
     void setUserEnabled(bool enabled);
 
+    /// What waitForChangesBelow() completes with from now on (empty: success).
+    void setWaitForChangesError(const QString &error);
+
     /// The name of an error code, as recorded by signalErrorResolved().
     static QString errorCodeName(ErrorCode code);
 
@@ -84,6 +90,7 @@ private:
     BackendService *_backend = nullptr;
     bool _domainAdded = false;
     bool _userEnabled = true;
+    QString _waitForChangesError;
 };
 
 } // namespace OCC::FileProvider

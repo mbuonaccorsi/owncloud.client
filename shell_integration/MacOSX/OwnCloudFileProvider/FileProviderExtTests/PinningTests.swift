@@ -193,6 +193,16 @@ final class PinningTests: XCTestCase {
         return Dictionary(uniqueKeysWithValues: try actions.map { (try XCTUnwrap($0["NSExtensionFileProviderActionIdentifier"] as? String), $0) })
     }
 
+    /// One source for the identifiers: OCFileProviderKeys.h, which the app's backend mirrors (static_asserted in
+    /// xpcbackendadapter_mac.mm, SpaceBackend's test checks the plist too); Info.plist can't include it and spells them out.
+    func testActionIdentifiersAreTheSharedHeadersInSwiftAndInfoPlist() throws {
+        XCTAssertEqual(CustomAction.pin.rawValue, OCFPActionPinIdentifier)
+        XCTAssertEqual(CustomAction.unpin.rawValue, OCFPActionUnpinIdentifier)
+        XCTAssertEqual(OCFPActionPinIdentifier, "com.owncloud.fileprovider.action.pin")
+        XCTAssertEqual(OCFPActionUnpinIdentifier, "com.owncloud.fileprovider.action.unpin")
+        XCTAssertEqual(Set(try actionEntries().keys), [OCFPActionPinIdentifier, OCFPActionUnpinIdentifier])
+    }
+
     func testInfoPlistDeclaresBothActionsWithTheirNames() throws {
         let entries = try actionEntries()
 

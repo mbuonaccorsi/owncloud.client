@@ -62,6 +62,14 @@ Error naming(Error error, const QString &id)
     return error;
 }
 
+/** A children_etag that no server etag equals: the folder counts as listed (opened), but the next scan that reaches it and a
+ * recursive delete of it list it again. For a folder MKCOL created without an etag, and one whose listing is no longer trusted.
+ */
+QString toBeListedAgain()
+{
+    return QStringLiteral("<to be listed again>");
+}
+
 /// The item could not be recorded (a database error, or its parent is gone meanwhile): the system retries.
 Error storeFailed()
 {
@@ -390,16 +398,19 @@ struct SpaceBackend::Write
     int fd = -1;
     /// the contents' modification time (X-OC-Mtime, the conflict copy's name), seconds since the epoch
     qint64 mtime = 0;
-    /// modifyItem: the content version the local edit started from (empty: unknown), and its options
+    /// modifyItem: the content version the local edit started from (empty: unknown); the request's options
     QByteArray baseContentVersion;
     quint64 options = 0;
+    /// createItem
+    bool isCreate = false;
     /// modifyItem: the edit was sent again once after the item seemed gone (see onEditOfDeleted())
     bool editRetried = false;
     /// modifyItem: the parent and name the system has the item at (with the request's changes)
     QString requestedParentId;
     QString requestedName;
-    /** modifyItem saved as an edit of a deleted file (onEditOfDeleted()): the item's id. A reply under another id makes the
-     * system merge the item away; if the store has the id live after all (a listing found it elsewhere), it is announced again.
+    /** modifyItem: the item's id. A reply under another id (an edit of a deleted file, onEditOfDeleted(); a conflict whose
+     * server item at the path has another id) makes the system merge the item away; if the store has the id live after all (a
+     * listing found it elsewhere, e.g. moved by another user), it is announced again.
      */
     QString supersededId;
     /// PUTs that must not overwrite and found the name taken (412): bounded by MaxNameTakenRetries
@@ -409,6 +420,9 @@ struct SpaceBackend::Write
      * its new name
      */
     std::optional<StoredItem> taken;
+    /// the item a NoSuchItem without Error::missingId names (the extension's rule): the parent of a create, the new parent
+    /// of a move to another folder, else the item modified
+    QString impliedMissingId;
     WriteCompletion completion;
 
     Write() = default;
@@ -436,7 +450,10 @@ SpaceBackend::SpaceBackend(Account *account, const SpaceRow &space, ItemStore *s
     , _transfers(new TransferManager(this))
     , _scanner(new RemoteChangeScanner(account, space.spaceId, store, this))
     , _retryTimer(new QTimer(this))
+    , _fullPassTimer(new QTimer(this))
 {
+    _fullPassTimer->setInterval(DefaultFullPassInterval);
+    connect(_fullPassTimer, &QTimer::timeout, this, &SpaceBackend::onFullPassDue);
     _retryTimer->setSingleShot(true);
     connect(_retryTimer, &QTimer::timeout, this, [this] {
         qCInfo(lcFpSpace) << "Retrying the scan of Space" << _space.spaceId;
@@ -472,6 +489,31 @@ void SpaceBackend::setRetryBackoff(std::chrono::milliseconds first, std::chrono:
 bool SpaceBackend::isRetryScheduled() const
 {
     return _retryTimer->isActive();
+}
+
+void SpaceBackend::setFullPassInterval(std::chrono::milliseconds interval)
+{
+    _fullPassTimer->setInterval(std::max(interval, std::chrono::milliseconds(1)));
+    if (_fullPassTimer->isActive()) {
+        _fullPassTimer->start();
+    }
+}
+
+void SpaceBackend::onFullPassDue()
+{
+    qCInfo(lcFpSpace) << "A full scan of Space" << _space.spaceId << "is due";
+    _fullPassDue = true;
+    requestScan();
+}
+
+QString SpaceBackend::actionPinId()
+{
+    return QString::fromLatin1(ActionId::Pin);
+}
+
+QString SpaceBackend::actionUnpinId()
+{
+    return QString::fromLatin1(ActionId::Unpin);
 }
 
 void SpaceBackend::setPageSize(int pageSize)
@@ -627,6 +669,11 @@ void SpaceBackend::start(std::function<void(const Error &error, const Item &root
         }
         _space = spaceRow;
         _started = true;
+        // interrupted TUS uploads continue where the server stopped, also after a restart
+        _transfers->setResumeStore(_store, _space.spaceId);
+        if (!_fullPassTimer->isActive()) {
+            _fullPassTimer->start();
+        }
         qCInfo(lcFpSpace) << "Started Space" << _space.spaceId << "root" << self.id;
 
         QPointer<SpaceBackend> guard(this);
@@ -646,6 +693,7 @@ void SpaceBackend::stop()
     _stopped = true;
     _scanQueued = false;
     _retryTimer->stop();
+    _fullPassTimer->stop();
     _scanner->abort();
     abortPending({ErrorCode::ServerUnreachable, tr("The Space was shut down"), {}});
 }
@@ -693,7 +741,8 @@ void SpaceBackend::runScan()
     // this pass is the retry; it schedules the next one if it fails too
     _retryTimer->stop();
     _scanQueued = false;
-    _scanner->start();
+    _runningFullPass = _fullPassDue;
+    _scanner->start(_runningFullPass);
 }
 
 void SpaceBackend::onScanFinished(const Error &error, bool changed)
@@ -706,8 +755,17 @@ void SpaceBackend::onScanFinished(const Error &error, bool changed)
         // the pass skipped what changed while it walked
         _scanQueued = true;
     }
+    // what a guard skipped is the normal follow-up's: the etags were not trusted once, that is what was due
+    if (std::exchange(_runningFullPass, false) && !error) {
+        qCInfo(lcFpSpace) << "Full scan of Space" << _space.spaceId << "done";
+        _fullPassDue = false;
+    }
     if (changed) {
         signalWorkingSet();
+    }
+    if (!error) {
+        // the store has caught up with the server: what the system dropped and the store has is announced again
+        announceDropped();
     }
     if (error && error.code != ErrorCode::NotAuthenticated) {
         // nothing else rescans a quiet Space: SpacesManager only reports a new drive etag
@@ -777,6 +835,95 @@ void SpaceBackend::signalWorkingSet()
     }
 }
 
+void SpaceBackend::afterError(const Error &error, const QString &impliedId)
+{
+    if (_stopped) {
+        return;
+    }
+    if (error.code == ErrorCode::DeletionRejected && error.item) {
+        // the system takes the reply's item; a change it got before may be newer: it gets the current one after it
+        if (_store->touch({error.item->id}) > 0) {
+            signalWorkingSet();
+        }
+        return;
+    }
+    if (error.code != ErrorCode::NoSuchItem) {
+        return;
+    }
+    const QString id = error.missingId.isEmpty() ? impliedId : error.missingId;
+    if (id.isEmpty() || !_store->item(id) || !_store->relativePath(id)) {
+        // gone here too: the system and the store agree
+        return;
+    }
+    // the system drops it with what it has below it, the store has them: where they are now, a scan tells (what is below may
+    // have moved out by then, so each is noted)
+    qCInfo(lcFpSpace) << "The system drops" << id << "which the store has: announced again after the next scan";
+    for (const auto &row : _store->subtreeChangedAfter(id, -1)) {
+        _droppedLive.insert(row.id);
+    }
+    if (!_scanner->isRunning()) {
+        // a pass running now ends after this reply: it announces the item
+        requestScan();
+    }
+}
+
+void SpaceBackend::announceDropped()
+{
+    if (_droppedLive.isEmpty() || unavailable() || !_account) {
+        // the next complete pass
+        return;
+    }
+    const auto dropped = std::exchange(_droppedLive, {});
+    // the items as the store has them now, each checked at its place once: a noted item whose folder is noted too goes with it
+    QStringList roots;
+    for (const auto &id : dropped) {
+        const auto row = _store->item(id);
+        if (!row || !_store->relativePath(id)) {
+            // gone, or below a folder that is: the system has it right
+            continue;
+        }
+        if (!dropped.contains(row->parentId) || !_store->relativePath(row->parentId)) {
+            roots.append(id);
+        }
+    }
+    for (const auto &id : std::as_const(roots)) {
+        const auto relPath = _store->relativePath(id);
+        if (!relPath) {
+            continue;
+        }
+        // the store may be stale where no scan looks (below a folder nobody listed): only what the server has there comes back
+        const quint64 requestId = addPending([this, id](const Error &) {
+            // ended by stop() or leaving Online: the next complete pass
+            _droppedLive.insert(id);
+        });
+        list(requestId, *relPath, PropfindJob::Depth::Zero, [this, requestId, id](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+            takePending(requestId);
+            if (error && error.code != ErrorCode::NoSuchItem) {
+                _droppedLive.insert(id);
+                return;
+            }
+            if (error || self.id != id) {
+                // not at its place: gone, or moved where no scan sees it (as a scan would take it), like the system did
+                qCInfo(lcFpSpace) << "Dropped" << id << "is not at its place on the server any more";
+                forget(id);
+                return;
+            }
+            // parents first: by path
+            QMap<QString, QString> byPath;
+            for (const auto &row : _store->subtreeChangedAfter(id, -1)) {
+                if (const auto path = _store->relativePath(row.id)) {
+                    byPath.insert(*path, row.id);
+                }
+            }
+            const QStringList ids = byPath.values();
+            qCInfo(lcFpSpace) << "Announcing" << ids.size() << "items again that the system dropped";
+            if (!ids.isEmpty() && _store->touch(ids) > 0) {
+                signalWorkingSet();
+            }
+        });
+    }
+}
+
 void SpaceBackend::forget(const QString &id)
 {
     if (id == _space.rootItemId) {
@@ -803,8 +950,16 @@ void SpaceBackend::itemForIdentifier(const QString &id, ItemCompletion completio
     completion({}, toItem(*row, writable()));
 }
 
-void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &page, EnumerateItemsCompletion completion)
+void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &page, EnumerateItemsCompletion reply)
 {
+    const EnumerateItemsCompletion completion = [this, containerId, reply = std::move(reply)](
+                                                    const Error &error, const QList<Item> &items, const QByteArray &nextPage) {
+        QPointer<SpaceBackend> guard(this);
+        reply(error, items, nextPage);
+        if (guard && error) {
+            afterError(error, containerId);
+        }
+    };
     if (const auto error = unavailable()) {
         completion(error, {}, {});
         return;
@@ -915,8 +1070,15 @@ void SpaceBackend::servePage(const QString &containerId, const QString &afterId,
     completion({}, items, nextPage);
 }
 
-void SpaceBackend::fetchContents(const QString &id, const QByteArray &requestedVersion, int fd, const QString &transferId, ItemCompletion completion)
+void SpaceBackend::fetchContents(const QString &id, const QByteArray &requestedVersion, int fd, const QString &transferId, ItemCompletion reply)
 {
+    const ItemCompletion completion = [this, id, reply = std::move(reply)](const Error &error, const Item &item) {
+        QPointer<SpaceBackend> guard(this);
+        reply(error, item);
+        if (guard && error) {
+            afterError(error, id);
+        }
+    };
     if (const auto error = unavailable()) {
         closeDescriptor(fd);
         completion(error, {});
@@ -1117,6 +1279,9 @@ void SpaceBackend::finishWrite(const WriteRef &write, const Error &error, const 
     const auto taken = error || !write->taken || write->taken->id == item.id ? std::nullopt : write->taken;
     QPointer<SpaceBackend> guard(this);
     write->complete(error, item, shouldFetchContent);
+    if (guard && error) {
+        afterError(error, write->impliedMissingId);
+    }
     // after the reply: the system has merged the item away by now
     if (guard && !superseded.isEmpty()) {
         announceAgain(superseded);
@@ -1170,6 +1335,16 @@ void SpaceBackend::announceAgain(const QString &id)
         return;
     }
     signalWorkingSet();
+}
+
+StoredItem SpaceBackend::placedNow(const StoredItem &row)
+{
+    StoredItem placed = row;
+    if (const auto current = _store->item(row.id)) {
+        placed.parentId = current->parentId;
+        placed.name = current->name;
+    }
+    return placed;
 }
 
 std::optional<QString> SpaceBackend::pathOfEdited(const WriteRef &write, const StoredItem &row)
@@ -1256,7 +1431,8 @@ void SpaceBackend::runWrite(quint64 requestId, WriteVerb verb, const QString &re
     });
 }
 
-void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done)
+void SpaceBackend::upload(
+    const WriteRef &write, const QString &relPath, const QString &parentId, const std::optional<QString> &ifMatchEtag, bool createOnly, UploadDone done)
 {
     // the write keeps its own descriptor: a conflict copy or a re-creation sends the content again
     const int fd = write->fd >= 0 ? ::dup(write->fd) : -1;
@@ -1265,24 +1441,74 @@ void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const s
         return;
     }
     const quint64 requestId = write->requestId;
-    _transfers->upload(_account, _space.davUrl, relPath, fd, write->mtime, ifMatchEtag, createOnly, write->transferId,
-        [this, requestId, done = std::move(done)](const Error &error, const QString &etag, const QString &fileId, int) {
+    // the parent id makes it resumable: the same content to the same target continues the server's upload
+    _transfers->upload(_account, _space.davUrl, relPath, parentId, fd, write->mtime, ifMatchEtag, createOnly, write->transferId,
+        [this, requestId, done = std::move(done)](const Error &error, const TransferManager::UploadResult &result) {
             if (!_pending.count(requestId)) {
                 // answered by stop()
                 return;
             }
-            done(error, etag, fileId);
+            done(error, result.fileId, Uploaded{result.etag, result.checksum});
         });
 }
 
-void SpaceBackend::replyWithServerRow(
-    const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId, const QString &putEtag, const StoredItem &fallback)
+std::optional<bool> SpaceBackend::sameAsUploaded(const Uploaded &uploaded, const RemoteItem &server)
+{
+    if (!uploaded.etag.isEmpty()) {
+        return server.etag == uploaded.etag;
+    }
+    // no etag (a TUS upload on oCIS): the checksum sent against the server's of the same type
+    const auto sent = ChecksumHeader::parseChecksumHeader(uploaded.checksum);
+    if (!sent.isValid()) {
+        return std::nullopt;
+    }
+    for (const auto &entry : server.checksums.split(' ')) {
+        const auto has = ChecksumHeader::parseChecksumHeader(entry.trimmed());
+        if (has.isValid() && has.type() == sent.type()) {
+            return has.checksum().compare(sent.checksum(), Qt::CaseInsensitive) == 0;
+        }
+    }
+    return std::nullopt;
+}
+
+bool SpaceBackend::changedSinceUpload(const Uploaded &uploaded, const RemoteItem &server)
+{
+    // nothing to compare with: the system fetches what the server has, the bytes sent are on the server or in its history
+    return !sameAsUploaded(uploaded, server).value_or(false);
+}
+
+void SpaceBackend::replyWithServerRow(const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId,
+    const std::optional<Uploaded> &uploaded, const StoredItem &fallback)
 {
     list(write->requestId, relPath, PropfindJob::Depth::Zero,
-        [this, write, parentId, relPath, expectedId, putEtag, fallback](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+        [this, write, parentId, relPath, expectedId, uploaded, fallback](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
             if (error.code == ErrorCode::Cancelled) {
                 finishWrite(write, error);
                 return;
+            }
+            // a folder MKCOL created was empty: listed at the MKCOL's etag, so that a scan walks it once something is put in it, and
+            // a recursive delete checks what others put in it. Without that etag, a mark no etag equals: walked by the next scan that
+            // reaches it (the listing's etag may already include what another user put in it since)
+            const auto markCreatedFolder = [this, &uploaded, &fallback](const StoredItem &stored) {
+                const QString etag = fallback.etag.isEmpty() ? toBeListedAgain() : fallback.etag;
+                if (!uploaded && stored.isDir && stored.id == fallback.id && stored.childrenEtag.isNull()) {
+                    _store->setChildrenEtag(stored.id, etag);
+                }
+            };
+            bool createConfirmed = false;
+            if (!error && uploaded && write->isCreate && expectedId.isEmpty() && !self.isDir) {
+                // a create the server didn't name (TUS on oCIS, a resumed upload that was complete): what has the name may be
+                // another user's, put there since. Without a usable checksum, as classic discovery: equal size and mtime
+                const bool ours = sameAsUploaded(*uploaded, self)
+                                      .value_or(write->fd >= 0 && self.size == sizeOf(write->fd) && write->mtime > 0 && self.mtime == write->mtime);
+                if (!ours) {
+                    // ruling 6a: the local bytes go up under a conflict name, the other item is revealed once the system has that
+                    qCInfo(lcFpSpace) << relPath << "has another item than was uploaded:" << self.id << ": the local file takes a conflict name";
+                    write->taken = rowFrom(self, parentId, fallback.name);
+                    createUnderConflictName(write, parentId, fallback.name, /*isDir=*/false, write->options);
+                    return;
+                }
+                createConfirmed = true;
             }
             if (!error && (expectedId.isEmpty() || self.id == expectedId)) {
                 bool othersChanged = false;
@@ -1291,11 +1517,15 @@ void SpaceBackend::replyWithServerRow(
                     finishWrite(write, storeFailed());
                     return;
                 }
+                markCreatedFolder(*stored);
                 if (othersChanged) {
                     signalWorkingSet();
                 }
-                // changed again between the PUT and the listing: the system fetches what the server has (ruling 13)
-                const bool changedSince = !putEtag.isEmpty() && self.etag != putEtag;
+                // changed again between the upload and the listing: the system fetches what the server has (ruling 13)
+                const bool changedSince = uploaded && !createConfirmed && changedSinceUpload(*uploaded, self);
+                if (changedSince) {
+                    qCInfo(lcFpSpace) << relPath << "is not what was uploaded, or that can't be told: the system fetches the server's";
+                }
                 finishWrite(write, {}, toItem(*stored, writable()), changedSince);
                 return;
             }
@@ -1316,6 +1546,7 @@ void SpaceBackend::replyWithServerRow(
                 finishWrite(write, storeFailed());
                 return;
             }
+            markCreatedFolder(*stored);
             if (othersChanged) {
                 signalWorkingSet();
             }
@@ -1371,6 +1602,9 @@ void SpaceBackend::createItem(const Item &itemTemplate, quint64 fields, int fd, 
     auto write = std::make_shared<Write>();
     write->transferId = transferId;
     write->fd = fd;
+    write->impliedMissingId = itemTemplate.parentId;
+    write->isCreate = true;
+    write->options = options;
     write->completion = std::move(completion);
     addWrite(write);
     if (!(fields & ItemField::Contents) || itemTemplate.isDir) {
@@ -1418,7 +1652,7 @@ void SpaceBackend::createDirectory(const WriteRef &write, const QString &parentI
             fallback.name = lastSegment(relPath);
             fallback.isDir = true;
             fallback.etag = reply.etag;
-            replyWithServerRow(write, parentId, relPath, reply.fileId, QString(), fallback);
+            replyWithServerRow(write, parentId, relPath, reply.fileId, std::nullopt, fallback);
             return;
         }
         if (reply.httpStatus == 405) {
@@ -1462,8 +1696,8 @@ void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, co
                 return;
             }
             // never over a file created since the look (If-None-Match: *)
-            upload(write, relPath, std::nullopt, /*createOnly=*/true,
-                [this, write, parentId, relPath, templateSize, options](const Error &error, const QString &etag, const QString &fileId) {
+            upload(write, relPath, parentId, std::nullopt, /*createOnly=*/true,
+                [this, write, parentId, relPath, templateSize, options](const Error &error, const QString &fileId, const Uploaded &uploaded) {
                     if (error.code == ErrorCode::VersionConflict) {
                         // the name was taken meanwhile: a collision after all, decided by the usual rules
                         if (++write->nameTakenRetries > MaxNameTakenRetries) {
@@ -1489,8 +1723,8 @@ void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, co
                     fallback.name = lastSegment(relPath);
                     fallback.size = sizeOf(write->fd);
                     fallback.mtime = write->mtime;
-                    fallback.etag = etag;
-                    replyWithServerRow(write, parentId, relPath, fileId, etag, fallback);
+                    fallback.etag = uploaded.etag;
+                    replyWithServerRow(write, parentId, relPath, fileId, uploaded, fallback);
                 });
         });
 }
@@ -1573,7 +1807,7 @@ void SpaceBackend::createUnderConflictName(const WriteRef &write, const QString 
                             fallback.name = copyName;
                             fallback.isDir = true;
                             fallback.etag = reply.etag;
-                            replyWithServerRow(write, parentId, copyPath, reply.fileId, QString(), fallback);
+                            replyWithServerRow(write, parentId, copyPath, reply.fileId, std::nullopt, fallback);
                             return;
                         }
                         if (reply.httpStatus == 405) {
@@ -1590,8 +1824,8 @@ void SpaceBackend::createUnderConflictName(const WriteRef &write, const QString 
                 return;
             }
             // never over what took the name since the look (If-None-Match: *, where the server honours it)
-            upload(write, copyPath, std::nullopt, /*createOnly=*/true,
-                [this, write, parentId, copyPath, copyName, nextName](const Error &error, const QString &etag, const QString &fileId) {
+            upload(write, copyPath, parentId, std::nullopt, /*createOnly=*/true,
+                [this, write, parentId, copyPath, copyName, nextName](const Error &error, const QString &fileId, const Uploaded &uploaded) {
                     if (error.code == ErrorCode::VersionConflict) {
                         nextName();
                         return;
@@ -1610,8 +1844,8 @@ void SpaceBackend::createUnderConflictName(const WriteRef &write, const QString 
                     fallback.name = copyName;
                     fallback.size = sizeOf(write->fd);
                     fallback.mtime = write->mtime;
-                    fallback.etag = etag;
-                    replyWithServerRow(write, parentId, copyPath, fileId, etag, fallback);
+                    fallback.etag = uploaded.etag;
+                    replyWithServerRow(write, parentId, copyPath, fileId, uploaded, fallback);
                 });
         },
         [this, write, parentId, isDir, nextName](const QString &copyName, const RemoteItem &existing) {
@@ -1696,6 +1930,8 @@ void SpaceBackend::modifyItem(
     write->options = options;
     write->requestedParentId = item.parentId;
     write->requestedName = item.name;
+    write->impliedMissingId = (changedFields & ItemField::ParentItemIdentifier) ? item.parentId : item.id;
+    write->supersededId = item.id;
     write->completion = std::move(completion);
     addWrite(write);
     if (!(changedFields & ItemField::Contents)) {
@@ -1996,17 +2232,19 @@ void SpaceBackend::storeMoved(
     next(*stored);
 }
 
-void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool knownConflict, quint64 options)
+void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &edited, bool knownConflict, quint64 options)
 {
     if (knownConflict) {
-        qCInfo(lcFpSpace) << "The edit of" << row.id << row.name << "is based on another version than the server's";
-        onEditConflict(write, row, options);
+        qCInfo(lcFpSpace) << "The edit of" << edited.id << edited.name << "is based on another version than the server's";
+        onEditConflict(write, edited, options);
         return;
     }
-    const auto relPath = pathOfEdited(write, row);
+    const auto relPath = pathOfEdited(write, edited);
     if (!relPath) {
         return;
     }
+    // what is listed and uploaded is at relPath, where the store has the item now
+    const StoredItem row = placedNow(edited);
     if (row.etag.isEmpty()) {
         // no etag for If-Match (an unconditional PUT could overwrite anything): the server's item decides
         list(write->requestId, *relPath, PropfindJob::Depth::Zero,
@@ -2038,8 +2276,8 @@ void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool
             });
         return;
     }
-    upload(write, *relPath, row.etag, /*createOnly=*/false,
-        [this, write, row, options, path = *relPath](const Error &error, const QString &etag, const QString &) {
+    upload(write, *relPath, row.parentId, row.etag, /*createOnly=*/false,
+        [this, write, row, options, path = *relPath](const Error &error, const QString &, const Uploaded &uploaded) {
             if (error.code == ErrorCode::VersionConflict) {
                 onEditConflict(write, row, options);
                 return;
@@ -2053,20 +2291,22 @@ void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool
                 return;
             }
             StoredItem fallback = row;
-            fallback.etag = etag;
+            fallback.etag = uploaded.etag;
             fallback.size = sizeOf(write->fd);
             fallback.mtime = write->mtime;
             fallback.checksum.clear();
-            replyWithServerRow(write, row.parentId, path, row.id, etag, fallback);
+            replyWithServerRow(write, row.parentId, path, row.id, uploaded, fallback);
         });
 }
 
-void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options)
+void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &edited, quint64 options)
 {
-    const auto relPath = pathOfEdited(write, row);
+    const auto relPath = pathOfEdited(write, edited);
     if (!relPath) {
         return;
     }
+    // what is listed is at relPath, where the store has the item now
+    const StoredItem row = placedNow(edited);
     // what the server has at the item's path now: the original, or what replaced it
     list(write->requestId, *relPath, PropfindJob::Depth::Zero,
         [this, write, row, options](const Error &error, const RemoteItem &server, const QList<RemoteItem> &) {
@@ -2143,8 +2383,8 @@ void SpaceBackend::uploadConflictCopy(
         [this, write, parentId, name, server, copied, nextName](const QString &copyName, const QString &copyPath) {
             qCInfo(lcFpSpace) << "Conflict on" << name << ": the local version goes to the server as" << copyName;
             // never over another copy that came since the look (If-None-Match: *, where the server honours it)
-            upload(write, copyPath, std::nullopt, /*createOnly=*/true,
-                [this, write, parentId, server, copyPath, copyName, copied, nextName](const Error &error, const QString &etag, const QString &fileId) {
+            upload(write, copyPath, parentId, std::nullopt, /*createOnly=*/true,
+                [this, write, parentId, server, copyPath, copyName, copied, nextName](const Error &error, const QString &fileId, const Uploaded &uploaded) {
                     if (error.code == ErrorCode::VersionConflict) {
                         // the name is taken (another copy of the same second): the next one
                         nextName();
@@ -2160,7 +2400,8 @@ void SpaceBackend::uploadConflictCopy(
                     }
                     // the copy, as the server has it: the system learns it through the working set
                     list(write->requestId, copyPath, PropfindJob::Depth::Zero,
-                        [this, write, parentId, server, copyName, etag, fileId, copied](const Error &error, const RemoteItem &copy, const QList<RemoteItem> &) {
+                        [this, write, parentId, server, copyName, etag = uploaded.etag, fileId, copied](
+                            const Error &error, const RemoteItem &copy, const QList<RemoteItem> &) {
                             if (error.code == ErrorCode::Cancelled) {
                                 finishWrite(write, error);
                                 return;
@@ -2249,8 +2490,8 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                     // deleted on the server while edited here: the edit comes back as a new file (plan §4.7 row 5)
                     qCInfo(lcFpSpace) << row.id << row.name << "was deleted on the server: uploading the edit as a new file";
                     // never over what may have come meanwhile (If-None-Match: *)
-                    upload(write, relPath, std::nullopt, /*createOnly=*/true,
-                        [this, write, row, relPath](const Error &error, const QString &etag, const QString &fileId) {
+                    upload(write, relPath, row.parentId, std::nullopt, /*createOnly=*/true,
+                        [this, write, row, relPath](const Error &error, const QString &fileId, const Uploaded &uploaded) {
                             if (error.code == ErrorCode::VersionConflict) {
                                 // something has the name now: look again (the same item, or another one for a copy)
                                 if (++write->nameTakenRetries > MaxNameTakenRetries) {
@@ -2281,9 +2522,9 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                             fallback.name = row.name;
                             fallback.size = sizeOf(write->fd);
                             fallback.mtime = write->mtime;
-                            fallback.etag = etag;
+                            fallback.etag = uploaded.etag;
                             fallback.perms = row.perms;
-                            replyWithServerRow(write, row.parentId, relPath, fileId, etag, fallback);
+                            replyWithServerRow(write, row.parentId, relPath, fileId, uploaded, fallback);
                         });
                 });
         });
@@ -2315,7 +2556,13 @@ void SpaceBackend::adoptOrCopyAfterEditOfDeleted(const WriteRef &write, const St
 
 void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion, quint64 options, ErrorCompletion completion)
 {
-    const quint64 requestId = addPending([completion](const Error &error) { completion(error); });
+    const quint64 requestId = addPending([this, id, completion](const Error &error) {
+        QPointer<SpaceBackend> guard(this);
+        completion(error);
+        if (guard && error) {
+            afterError(error, id);
+        }
+    });
     if (const auto error = writeUnavailable()) {
         endPending(requestId, error);
         return;
@@ -2449,11 +2696,17 @@ void SpaceBackend::rejectDelete(quint64 requestId, const StoredItem &folder, con
     endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(current->name), toItem(*current, writable())});
 }
 
+bool SpaceBackend::neverOpened(const QString &id)
+{
+    const auto row = _store->item(id);
+    return !row || (row->isDir && row->childrenEtag.isNull() && !row->materialized);
+}
+
 void SpaceBackend::walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk)
 {
-    // TODO(W5-A): "known to the system" is approximated by "stored": a scan may have stored a new remote
-    // file that fileproviderd has not fetched yet (acknowledged anchors / own-reply seqs would tell);
-    // such a file goes with the folder, and only the server's trash bin can restore it.
+    // "known to the system" is "stored" here; that the system was given every stored row in the folder is DomainController's
+    // check before it routes the delete (the anchor check). A folder never opened has nothing in it the system was given:
+    // what the server has there goes with it, as when the user deletes a folder in the classic client
     if (walk->queue.isEmpty()) {
         qCInfo(lcFpSpace) << "Everything in" << walk->folder.id << walk->folder.name << "is known: deleting it";
         sendDelete(requestId, walk->folder, walk->folderEtag, walk->baseVersion, false);
@@ -2485,8 +2738,16 @@ void SpaceBackend::walkBeforeDelete(quint64 requestId, const std::shared_ptr<Del
                 return;
             }
             // read only: the store is not written; folder etags don't count, every entry's place, type and content do
+            const bool opened = !neverOpened(dirId);
             for (const auto &child : children) {
                 const auto stored = _store->item(child.id);
+                if (!opened && !stored) {
+                    // never given to the system: deleted with the folder it never opened
+                    if (child.isDir) {
+                        walk->queue.append({joinPath(path, child.name), child.id});
+                    }
+                    continue;
+                }
                 const bool known = stored && stored->parentId == dirId && stored->name == child.name && stored->isDir == child.isDir
                     && (child.isDir || versionOf(*stored).contentVersion == versionOf(rowFrom(child, dirId, child.name)).contentVersion);
                 if (!known) {
@@ -2534,13 +2795,15 @@ void SpaceBackend::sendDelete(quint64 requestId, const StoredItem &row, const QS
     });
 }
 
-void SpaceBackend::recheckDelete(quint64 requestId, const StoredItem &row, const ItemVersion &baseVersion, bool retried)
+void SpaceBackend::recheckDelete(quint64 requestId, const StoredItem &toDelete, const ItemVersion &baseVersion, bool retried)
 {
-    const auto relPath = _store->relativePath(row.id);
+    const auto relPath = _store->relativePath(toDelete.id);
     if (!relPath) {
-        endPending(requestId, noSuchItem(row.id));
+        endPending(requestId, noSuchItem(toDelete.id));
         return;
     }
+    // what is listed is at relPath, where the store has the item now
+    const StoredItem row = placedNow(toDelete);
     list(requestId, *relPath, PropfindJob::Depth::Zero,
         [this, requestId, row, baseVersion, retried](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
             if (error.code == ErrorCode::NoSuchItem) {
@@ -2593,8 +2856,19 @@ void SpaceBackend::onDeleteNotFound(quint64 requestId, const StoredItem &row)
         return;
     }
     list(requestId, *parentPath, PropfindJob::Depth::Zero, [this, requestId, row](const Error &error, const RemoteItem &parent, const QList<RemoteItem> &) {
+        const auto current = _store->item(row.id);
+        if (!error && parent.id == row.parentId && current && (current->parentId != row.parentId || current->name != row.name)) {
+            // not at the path asked because a listing found it elsewhere meanwhile (renamed or moved): not gone
+            qCInfo(lcFpSpace) << "Not deleting" << row.id << row.name << ": it is" << current->name << "now";
+            endPending(requestId, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(row.name), {}});
+            return;
+        }
         if (!error && parent.id == row.parentId) {
-            // 404 in its own folder: gone already, which is what was asked
+            // 404 in its own folder: gone already, which is what was asked. Nothing was deleted, so the folder's etag stays: it is
+            // listed again before it is trusted (the item may be back at its name by now)
+            if (const auto folder = _store->item(row.parentId); folder && !folder->childrenEtag.isNull()) {
+                _store->setChildrenEtag(folder->id, toBeListedAgain());
+            }
             onDeleted(requestId, row.id);
             return;
         }
@@ -2622,10 +2896,45 @@ void SpaceBackend::onDeleted(quint64 requestId, const QString &id)
     endPending(requestId, {});
 }
 
-void SpaceBackend::performAction(const QString &, const QStringList &, ErrorCompletion completion)
+void SpaceBackend::performAction(const QString &actionId, const QStringList &itemIds, ErrorCompletion completion)
 {
-    // pinning arrives in Wave 5
-    completion({ErrorCode::Unsupported, tr("This action is not supported yet"), {}});
+    const bool pin = actionId == actionPinId();
+    if (!pin && actionId != actionUnpinId()) {
+        qCWarning(lcFpSpace) << "Unknown action" << actionId;
+        completion({ErrorCode::Unsupported, tr("The action %1 is not supported").arg(actionId), {}});
+        return;
+    }
+    // the pin is ours to keep: no server, no host state needed
+    for (const auto &id : itemIds) {
+        if (!_store->item(id)) {
+            completion(noSuchItem(id));
+            return;
+        }
+    }
+    const PinState state = pin ? PinState::AlwaysLocal : PinState::Inherited;
+    bool changed = false;
+    ItemStore::Transaction transaction(*_store);
+    bool ok = true;
+    for (const auto &id : itemIds) {
+        const qint64 seq = _store->setPin(id, state);
+        ok = ok && seq >= 0;
+        changed = changed || seq > 0;
+    }
+    if (!ok || !transaction.commit()) {
+        completion({ErrorCode::CannotSynchronize, tr("Could not record the change, please try again"), {}});
+        return;
+    }
+    qCInfo(lcFpSpace) << (pin ? "Pinned" : "Unpinned") << itemIds;
+    if (changed) {
+        // the new content policy reaches the system through the change feed
+        signalWorkingSet();
+    }
+    if (pin && _host && !_stopped) {
+        for (const auto &id : itemIds) {
+            _host->requestDownload(id);
+        }
+    }
+    completion({});
 }
 
 void SpaceBackend::cancelTransfer(const QString &transferId)

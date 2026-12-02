@@ -892,6 +892,21 @@ void MacFileProviderHost::requestDownload(const QString &id)
     });
 }
 
+void MacFileProviderHost::waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion)
+{
+    Private::withManager(this, [id, completion](NSFileProviderManager *manager, NSError *error) {
+        if (!manager) {
+            completion(describe(error));
+            return;
+        }
+        [manager waitForChangesOnItemsBelowItemWithIdentifier:id.toNSString()
+                                            completionHandler:^(NSError *waitError) {
+                                                const QString message = describe(waitError);
+                                                onMainThread([completion, message] { completion(message); });
+                                            }];
+    });
+}
+
 void MacFileProviderHost::disconnectDomain(const QString &reason, bool temporary)
 {
     Private::withManager(this, [reason, temporary](NSFileProviderManager *manager, NSError *error) {

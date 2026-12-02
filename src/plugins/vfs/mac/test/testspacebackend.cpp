@@ -17,6 +17,7 @@
 #include <QBuffer>
 #include <QFileInfo>
 #include <QRandomGenerator>
+#include <QXmlStreamReader>
 #include <QtTest>
 
 #include <algorithm>
@@ -528,6 +529,137 @@ void refuseTakenNames(Space &space, const FakeAM::Override &extra = {})
     });
 }
 
+/** A TUS server on the Space's FakeAM, as oCIS answers (a compact FakeTus of testtransfermanager.cpp): creation-with-upload POST,
+ * then HEAD and PATCH to <account>/tus/<n>. A finished upload becomes a file in the remote tree with oc:checksums of
+ * checksumType ("SHA1"), and its reply has an OC-FileID but no etag. W5-A: SpaceBackend's uploads are resumable.
+ */
+class TusServer
+{
+public:
+    struct Upload
+    {
+        QString path;
+        qint64 length = 0;
+        qint64 mtime = 0;
+        QByteArray data;
+        bool done = false;
+    };
+
+    explicit TusServer(Space &space, qint64 maxChunkSize)
+        : _space(space)
+    {
+        auto capabilities = TestUtils::testCapabilities(CheckSums::Algorithm::SHA1);
+        capabilities[QStringLiteral("files")] = QVariantMap{{QStringLiteral("tus_support"),
+            QVariantMap{{QStringLiteral("version"), QStringLiteral("1.0.0")}, {QStringLiteral("resumable"), QStringLiteral("1.0.0")},
+                {QStringLiteral("extension"), QStringLiteral("creation,creation-with-upload")}, {QStringLiteral("max_chunk_size"), maxChunkSize}}}};
+        space.account()->setCapabilities({space.account()->url(), capabilities});
+        space.recordRequests([this](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) { return serve(op, request, body); });
+    }
+
+    QStringList verbs;
+    QMap<QString, Upload> uploads;
+    /// the type of the oc:checksums a finished upload gets: "SHA1", or e.g. "MD5" for a server without the type sent
+    QByteArray checksumType = "SHA1";
+    /// a finished upload's reply names the file (OC-FileID)
+    bool sendFileId = true;
+    /// the answer to this request (verb, its number among those of the verb) is lost after it took effect
+    std::function<bool(const QByteArray &verb, int count)> loseReply;
+    /// runs before a HEAD is answered
+    std::function<void()> beforeHead;
+
+private:
+    QNetworkReply *serve(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body)
+    {
+        auto *am = fakeAm(_space.account());
+        QByteArray verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+        if (verb.isEmpty()) {
+            verb = op == QNetworkAccessManager::PostOperation ? "POST" : op == QNetworkAccessManager::HeadOperation ? "HEAD" : "";
+        }
+        if (verb != "POST" && verb != "HEAD" && verb != "PATCH") {
+            return nullptr;
+        }
+        verbs.append(QString::fromUtf8(verb));
+        const int count = static_cast<int>(verbs.count(QString::fromUtf8(verb)));
+        QNetworkReply *reply = nullptr;
+        if (verb == "POST") {
+            QMap<QByteArray, QByteArray> metadata;
+            for (const auto &pair : request.rawHeader("Upload-Metadata").split(',')) {
+                const auto parts = pair.split(' ');
+                metadata[parts.value(0)] = QByteArray::fromBase64(parts.value(1));
+            }
+            const QString path = QString::fromUtf8(metadata.value("filename"));
+            if (request.rawHeader("If-None-Match") == "*" && _space.remote().find(path)) {
+                return new FakeErrorReply(op, request, am, 412);
+            }
+            const QString location = _space.account()->url().toString() + QStringLiteral("/tus/") + QString::number(uploads.size() + 1);
+            Upload &upload = uploads[location];
+            upload.path = path;
+            upload.length = request.rawHeader("Upload-Length").toLongLong();
+            upload.mtime = metadata.value("mtime").toLongLong();
+            reply = accept(op, request, location, body ? body->readAll() : QByteArray(), 201);
+        } else {
+            const QString location = request.url().toString();
+            if (!uploads.contains(location)) {
+                return new FakeErrorReply(op, request, am, 404);
+            }
+            const Upload &upload = uploads[location];
+            if (verb == "HEAD") {
+                if (beforeHead) {
+                    beforeHead();
+                }
+                reply = new ScriptedReply(op, request, am, 200, {},
+                    {{"Upload-Offset", QByteArray::number(upload.data.size())}, {"Upload-Length", QByteArray::number(upload.length)},
+                        {"Tus-Resumable", "1.0.0"}});
+            } else if (request.rawHeader("Upload-Offset").toLongLong() != upload.data.size()) {
+                return new FakeErrorReply(op, request, am, 409);
+            } else {
+                reply = accept(op, request, location, body ? body->readAll() : QByteArray(), 204);
+            }
+        }
+        if (loseReply && loseReply(verb, count)) {
+            delete reply;
+            auto *lost = new FakeErrorReply(op, request, am, 0);
+            lost->setError(QNetworkReply::RemoteHostClosedError, QStringLiteral("lost"));
+            return lost;
+        }
+        return reply;
+    }
+
+    QNetworkReply *accept(QNetworkAccessManager::Operation op, const QNetworkRequest &request, const QString &location, const QByteArray &payload, int status)
+    {
+        auto *am = fakeAm(_space.account());
+        Upload &upload = uploads[location];
+        upload.data.append(payload);
+        QList<std::pair<QByteArray, QByteArray>> headers{{"Upload-Offset", QByteArray::number(upload.data.size())}, {"Tus-Resumable", "1.0.0"}};
+        if (status == 201) {
+            headers.append({"Location", location.toUtf8()});
+        }
+        if (upload.data.size() == upload.length && !upload.done) {
+            upload.done = true;
+            FileInfo &root = _space.remote();
+            FileInfo *info = root.find(upload.path);
+            if (info) {
+                info->contentSize = upload.length;
+                info->contentChar = upload.data.at(0);
+            } else {
+                info = root.create(upload.path, upload.length, upload.data.at(0));
+            }
+            info->fileSize = info->contentSize;
+            info->setLastModifiedFromSecondsUTC(upload.mtime);
+            const auto algorithm = checksumType == "SHA1" ? CheckSums::Algorithm::SHA1 : CheckSums::Algorithm::MD5;
+            info->checksums = checksumType + ':' + checksumOf(QByteArray(upload.length, upload.data.at(0)), algorithm);
+            root.find(upload.path, /*invalidate_etags=*/true);
+            // as oCIS: an OC-FileID (when it sends one), no etag
+            if (sendFileId) {
+                headers.append({"OC-FileID", info->fileId});
+            }
+        }
+        return new ScriptedReply(op, request, am, status, {}, headers);
+    }
+
+    Space &_space;
+};
+
 /// A server item as it was: what ruling 6a protects (its id, name, type and bytes).
 struct ServerItemState
 {
@@ -639,6 +771,8 @@ public:
         /// routed to its Space by DomainController::modifyItem() (see routeModify())
         bool editOfTombstoned = false;
         QString lastError;
+        /// _otherMoves when this attempt was launched
+        int otherMovesAtLaunch = 0;
     };
 
     WriteModel(quint32 seed, bool checksums)
@@ -906,6 +1040,7 @@ private:
             if (const Entry *entry = any()) {
                 if (const QString name = freeIn(parentPathOf(entry->path)); !name.isEmpty()) {
                     remote().rename(entry->path, join(parentPathOf(entry->path), name));
+                    _movedByOther[entry->id] = ++_otherMoves;
                     trace(QStringLiteral("  other renames %1 to %2").arg(entry->path, name));
                     ++_stats["other-rename"];
                 }
@@ -916,6 +1051,7 @@ private:
                 if (dir != parentPathOf(entry->path) && !isWithin(dir, entry->path)) {
                     if (const QString name = freeIn(dir); !name.isEmpty()) {
                         remote().rename(entry->path, join(dir, name));
+                        _movedByOther[entry->id] = ++_otherMoves;
                         trace(QStringLiteral("  other moves %1 to %2").arg(entry->path, join(dir, name)));
                         ++_stats["other-move"];
                     }
@@ -1176,6 +1312,25 @@ private:
         }
     }
 
+    /** Whether the server folder dirId, or a folder above it up to topId, is one the system never opened (SpaceBackend::neverOpened():
+     * not stored, or stored unlisted and not materialised), as the store has it now.
+     */
+    bool belowNeverOpened(const QString &dirId, const QString &topId)
+    {
+        QString current = dirId;
+        for (int depth = 0; depth < 64; ++depth) {
+            const auto row = _space.store.item(current);
+            if (!row || (row->isDir && row->childrenEtag.isNull() && !row->materialized)) {
+                return true;
+            }
+            if (current == topId) {
+                return false;
+            }
+            current = row->parentId;
+        }
+        return false;
+    }
+
     /// A DELETE that the server accepts: it must delete what the system asked to delete, as the system knew it.
     void onServerDelete(const QString &path, const FileInfo &target, bool hasIfMatch)
     {
@@ -1218,6 +1373,11 @@ private:
             const bool stored = row && row->parentId == entry.parentId && row->name == nameOf(entry.path) && row->isDir == entry.isDir
                 && (entry.isDir || row->size == entry.size);
             if (!stored) {
+                if (!row && belowNeverOpened(entry.parentId, id)) {
+                    // W5-A: a folder the system never opened goes with whatever the server has in it, none of which the system was given
+                    ++_stats["delete-took-never-opened-content"];
+                    continue;
+                }
                 const QString message = QStringLiteral("DELETE of the folder %1 %2 took %3 (%4) with it, which the system did not know").arg(path, folderState, entry.path, entry.id);
                 const auto parentRow = _space.store.item(entry.parentId);
                 // the store claims to have listed the entry's folder as the server has it now
@@ -1613,6 +1773,7 @@ private:
         op.retry = false;
         op.completions = 0;
         ++op.attempts;
+        op.otherMovesAtLaunch = _otherMoves;
         op.transferId = QStringLiteral("t%1.%2").arg(op.number).arg(op.attempts);
         trace(QStringLiteral("launch op %1 (%2) attempt %3 options %4 name %5").arg(op.number).arg(describe(op)).arg(op.attempts).arg(op.options).arg(op.name));
         const int fd = op.hasContents ? _space.newSource(tokenContent(op.token)) : -1;
@@ -1918,7 +2079,12 @@ private:
         }
         if (!op.create && !shouldFetch && item.id == op.itemId
             && (((op.fields & ItemField::ParentItemIdentifier) && item.parentId != op.parentId) || ((op.fields & ItemField::Filename) && !nameAsAsked))) {
-            fail(what + QStringLiteral(": not moved as asked"));
+            if (_movedByOther.value(op.itemId, 0) > op.otherMovesAtLaunch) {
+                // another user moved it after this attempt began (after an earlier attempt's move): the reply has it where the server has it
+                ++_stats["reply-at-a-place-another-user-moved-it-to"];
+            } else {
+                fail(what + QStringLiteral(": not moved as asked"));
+            }
         }
         if (isConflictNameOf(item.name, op.name) && (op.isDir != item.isDir)) {
             fail(what + QStringLiteral(": a conflict name of another type"));
@@ -2107,11 +2273,8 @@ private:
         for (const auto &row : _space.store.workingSet({}, -1)) {
             const auto path = _space.store.relativePath(row.id);
             if (!path) {
-                if (!_orphans.contains(row.id)) {
-                    fail(QStringLiteral("the stored %1 has no path").arg(row.name));
-                    return;
-                }
-                continue;
+                fail(QStringLiteral("the stored %1 has no path%2").arg(row.name, _orphans.contains(row.id) ? QStringLiteral(" (an orphan)") : QString()));
+                return;
             }
             stored[*path] = {row.id, row.isDir, row.isDir ? 0 : row.size};
             const FileInfo *info = serverAt(*path);
@@ -2120,20 +2283,25 @@ private:
             }
         }
         if (stored != tree) {
+            for (const auto &row : _space.store.workingSet({}, -1)) {
+                trace(QStringLiteral("  store: %1 %2/%3 dir %4 etag %5 children_etag %6 seq %7")
+                          .arg(row.id, row.parentId, row.name)
+                          .arg(row.isDir)
+                          .arg(row.etag, row.childrenEtag.isNull() ? QStringLiteral("NULL") : row.childrenEtag)
+                          .arg(row.changeSeq));
+            }
+            trace(QStringLiteral("  server: root etag %1, last_root_etag %2").arg(QString::fromUtf8(remote().etag), _space.store.space(spaceId)->lastRootEtag));
+            for (const auto &entry : walk()) {
+                trace(QStringLiteral("  server: %1 %2 dir %3 etag %4").arg(entry.path, entry.id).arg(entry.isDir).arg(QString::fromUtf8(entry.etag)));
+            }
             fail(QStringLiteral("the store is not the server's tree: ") + diff(stored, tree));
             return;
         }
-        if (!_stale.isEmpty()) {
-            // the system was told an old name for a folder, and gets no event for the new one: its tree differs from the server's by that
-            return;
-        }
+        // strict (W5-A): a DeletionRejected's item and what a NoSuchItem dropped are announced again, so the system ends where the server is
         std::map<QString, std::tuple<QString, bool, qint64>> known;
         for (const auto &[id, item] : _replica) {
             const auto path = replicaPath(id);
             if (!path) {
-                if (_orphans.contains(id)) {
-                    continue;
-                }
                 fail(QStringLiteral("the system has %1 %2 without a place").arg(id, item.name));
                 return;
             }
@@ -2195,6 +2363,9 @@ private:
     QSet<QString> _everIds;
     QSet<QString> _orphans;
     QSet<QString> _stale;
+    /// moves and renames by the other user: per item, the count when it was last moved
+    int _otherMoves = 0;
+    QHash<QString, int> _movedByOther;
     QSet<QString> _reportedOrphans;
     // the system
     std::map<QString, Item> _replica;
@@ -3626,10 +3797,22 @@ private Q_SLOTS:
         QVERIFY(space.store.item(d1));
         QCOMPARE(space.store.relativePath(d1), QStringLiteral("A/E/d1"));
         QVERIFY(!space.store.item(d)->childrenEtag.isNull());
-        const auto batch = space.store.changesSince(anchor, 100);
-        QVERIFY(batch.deletedIds.isEmpty());
-        QCOMPARE(batch.updated.size(), 1);
-        QCOMPARE(batch.updated.first().id, d);
+        // the NoSuchItem made the system drop D with d1: both come back through the feed (W5-A), D under its new name, once D was
+        // found at its place
+        QStringList expected{d, d1};
+        expected.sort();
+        const auto updatedIds = [&] {
+            QStringList updated;
+            for (const auto &row : space.store.changesSince(anchor, 100).updated) {
+                updated.append(row.id);
+            }
+            updated.sort();
+            return updated;
+        };
+        QTRY_COMPARE(updatedIds(), expected);
+        QVERIFY(space.store.changesSince(anchor, 100).deletedIds.isEmpty());
+        QVERIFY(space.propfinds().contains(QStringLiteral("A/E@0")));
+        QCOMPARE(space.store.item(d)->name, QStringLiteral("E"));
         QCOMPARE(namesOf(space.enumerateAll(d)), QStringList({QStringLiteral("d1")}));
     }
 
@@ -7352,56 +7535,93 @@ private Q_SLOTS:
 
     // ---- what the write model found, and the servers whose answers the backend relies on (W4-A test review) ----
 
-    /** The recursive delete of a folder nobody listed: the etag a scan stores for it (from the parent's listing) says nothing of
-     * what is in it, so the backend walks it, and what another user added there and nobody delivered keeps the folder alive.
-     * (Found by testModelBasedWrites as known-delete-with-an-unchanged-etag-took-unseen-content; fixed.)
+    /** The recursive delete of a folder the system never opened (W5-A, lifting the Wave 4 rule that rejected it): the system was
+     * given nothing of what is in it, so what the server has there goes with it, as in the classic client. The backend walks it
+     * (the etag a scan stores for it says nothing of what is in it) within the same limits; a folder that is listed, or that the
+     * system holds (materialised), still keeps alive what nobody delivered. (The Wave 4 version of this test was
+     * testRecursiveDeleteOfAnUnlistedFolderKeepsWhatNobodyDelivered.)
      */
-    void testRecursiveDeleteOfAnUnlistedFolderKeepsWhatNobodyDelivered()
+    void testRecursiveDeleteOfANeverOpenedFolder()
     {
         Space space(FileInfo::A12_B12_C12_S12());
         QVERIFY(space.opened());
         QVERIFY(!space.start()->error);
         QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
         const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
         // A is stored and was never listed
         QVERIFY(space.store.item(a)->childrenEtag.isNull());
         const ItemVersion base = space.versionOfStored(a);
 
         space.remote().insert(QStringLiteral("A/theirs"), 3_B);
-        QVERIFY(space.scan());
-        QVERIFY(!space.scans.last());
-        // the scan refreshed the folder's etag from the root's listing, and knows nothing of what is in the folder
-        QCOMPARE(space.store.item(a)->etag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
-        QVERIFY(!space.store.childByName(a, QStringLiteral("theirs")));
-
-        space.requests.clear();
-        const int scansBefore = space.scans.size();
-        const auto outcome = space.remove(a, base, DeleteOption::Recursive);
-        QCOMPARE(outcome->calls, 1);
-        QCOMPARE(outcome->error.code, ErrorCode::DeletionRejected);
-        QVERIFY(outcome->error.item);
-        QCOMPARE(outcome->error.item->id, a);
-        // looked into, not deleted
-        QCOMPARE(space.propfinds().mid(0, 2), QStringList({QStringLiteral("A@0"), QStringLiteral("A@1")}));
-        QVERIFY(space.writes().isEmpty());
-        QVERIFY(space.remote().find(QStringLiteral("A/theirs")));
-        QVERIFY(space.remote().find(QStringLiteral("A/a1")));
-        QTRY_VERIFY(space.scans.size() > scansBefore);
-
-        // a listed folder whose subfolder nobody listed: the same
-        // (a1, a2, theirs)
-        QCOMPARE(space.enumerateAll(a).size(), 3);
         space.remote().mkdir(QStringLiteral("A/sub"));
         space.remote().insert(QStringLiteral("A/sub/deep"), 3_B);
-        QCOMPARE(space.enumerateAll(a).size(), 4);
-        const QString sub = space.idOf(QStringLiteral("A/sub"));
-        QVERIFY(space.store.item(sub)->childrenEtag.isNull());
-        QCOMPARE(space.store.item(a)->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.store.childByName(a, QStringLiteral("theirs")));
+
+        // listed inside the delete, every folder of it, and deleted with what is in it
         space.requests.clear();
-        const auto nested = space.remove(a, space.versionOfStored(a), DeleteOption::Recursive);
-        QCOMPARE(nested->error.code, ErrorCode::DeletionRejected);
+        const auto outcome = space.remove(a, base, DeleteOption::Recursive);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QCOMPARE(space.propfinds(), QStringList({QStringLiteral("A@0"), QStringLiteral("A@1"), QStringLiteral("A/sub@1")}));
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("DELETE A")}));
+        // conditional on the folder as walked
+        QVERIFY(!space.lastRequest("DELETE")->ifMatch.isEmpty());
+        QVERIFY(!space.remote().find(QStringLiteral("A")));
+        QVERIFY(!space.store.item(a));
+        QVERIFY(!space.store.item(a1));
+
+        // beyond the limits: rejected, nothing deleted
+        const QString b = space.idOf(QStringLiteral("B"));
+        QVERIFY(space.store.item(b)->childrenEtag.isNull());
+        space.backend->setDeleteWalkLimits(SpaceBackend::DefaultMaxDeleteWalkFolders, 1);
+        space.requests.clear();
+        const auto tooMany = space.remove(b, space.versionOfStored(b), DeleteOption::Recursive);
+        QCOMPARE(tooMany->error.code, ErrorCode::DeletionRejected);
         QVERIFY(space.writes().isEmpty());
-        QVERIFY(space.remote().find(QStringLiteral("A/sub/deep")));
+        QVERIFY(space.remote().find(QStringLiteral("B/b1")));
+        space.backend->setDeleteWalkLimits(1, SpaceBackend::DefaultMaxDeleteWalkEntries);
+        space.remote().mkdir(QStringLiteral("B/sub"));
+        const auto tooDeep = space.remove(b, space.versionOfStored(b), DeleteOption::Recursive);
+        QCOMPARE(tooDeep->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(space.writes().isEmpty());
+        space.backend->setDeleteWalkLimits(SpaceBackend::DefaultMaxDeleteWalkFolders, SpaceBackend::DefaultMaxDeleteWalkEntries);
+
+        // a folder the system holds (materialised) was opened: what nobody delivered keeps it alive
+        const QString c = space.idOf(QStringLiteral("C"));
+        QVERIFY(space.store.setMaterialized({c}));
+        space.remote().insert(QStringLiteral("C/theirs"), 3_B);
+        space.requests.clear();
+        const auto held = space.remove(c, space.versionOfStored(c), DeleteOption::Recursive);
+        QCOMPARE(held->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(space.writes().isEmpty());
+        QVERIFY(space.remote().find(QStringLiteral("C/theirs")));
+
+        // a listed folder whose subfolder nobody listed: what is in that subfolder goes, what is new in the listed one doesn't
+        const QString s = space.idOf(QStringLiteral("S"));
+        QVERIFY(!space.enumerateAll(s).isEmpty());
+        space.remote().mkdir(QStringLiteral("S/sub"));
+        space.remote().insert(QStringLiteral("S/sub/deep"), 3_B);
+        QVERIFY(!space.enumerateAll(s).isEmpty());
+        QVERIFY(space.store.item(space.idOf(QStringLiteral("S/sub")))->childrenEtag.isNull());
+        space.remote().insert(QStringLiteral("S/sub/deeper"), 3_B);
+        space.requests.clear();
+        const auto nested = space.remove(s, space.versionOfStored(s), DeleteOption::Recursive);
+        QVERIFY2(!nested->error, qPrintable(nested->error.message));
+        QVERIFY(!space.remote().find(QStringLiteral("S")));
+
+        space.remote().mkdir(QStringLiteral("C2"));
+        QVERIFY(space.scan());
+        const QString c2 = space.idOf(QStringLiteral("C2"));
+        QVERIFY(!space.enumerateAll(space.idOf({})).isEmpty());
+        QVERIFY(space.enumerateAll(c2).isEmpty());
+        // listed (empty), then something new in it: the folder was opened, so it keeps that alive
+        space.remote().insert(QStringLiteral("C2/theirs"), 3_B);
+        const auto listed = space.remove(c2, space.versionOfStored(c2), DeleteOption::Recursive);
+        QCOMPARE(listed->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(space.remote().find(QStringLiteral("C2/theirs")));
     }
 
     /** A file another user creates between createItem's look and its PUT is not overwritten: the PUT carries If-None-Match: *,
@@ -7681,6 +7901,345 @@ private Q_SLOTS:
         // no retry of its own
         QTest::qWait(100);
         QCOMPARE(deletes, 3 * deletesPerAttempt);
+    }
+
+    // ---- W5-A ----
+
+    Error action(Space &space, const QString &actionId, const QStringList &ids)
+    {
+        Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+        int calls = 0;
+        space.backend->performAction(actionId, ids, [&](const Error &error) {
+            ++calls;
+            result = error;
+        });
+        [&] { QCOMPARE(calls, 1); }();
+        return result;
+    }
+
+    /// "Always Keep Downloaded" and its inverse: the pin, meta_rev and change_seq, the working set, the download; the pin is ours.
+    void testPinAndUnpin()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const StoredItem before = *space.store.item(a1);
+        const QByteArray anchor = space.store.currentAnchor();
+        space.host.clearCalls();
+        space.requests.clear();
+
+        QVERIFY(!action(space, SpaceBackend::actionPinId(), {a1, a}));
+        const StoredItem pinned = *space.store.item(a1);
+        QCOMPARE(pinned.pin, PinState::AlwaysLocal);
+        QCOMPARE(pinned.metaRev, before.metaRev + 1);
+        QVERIFY(pinned.changeSeq > before.changeSeq);
+        QCOMPARE(space.store.item(a)->pin, PinState::AlwaysLocal);
+        const Item item = toItem(pinned, true);
+        QVERIFY(item.pinned);
+        QCOMPARE(item.policy, ContentPolicy::EagerKeep);
+        QVERIFY(item.metadataVersion != toItem(before, true).metadataVersion);
+        QCOMPARE(space.host.calls(),
+            QStringList({QStringLiteral("signalEnumerator(%1)").arg(workingSetId()), QStringLiteral("requestDownload(%1)").arg(a1),
+                QStringLiteral("requestDownload(%1)").arg(a)}));
+        // no server: the pin is ours
+        QVERIFY(space.requests.isEmpty());
+        QStringList fed;
+        for (const auto &row : space.store.changesSince(anchor, 100).updated) {
+            fed.append(row.id);
+        }
+        QCOMPARE(fed, QStringList({a1, a}));
+
+        // the pin survives a remote change of the file
+        space.remote().setContents(QStringLiteral("A/a1"), 9_B, 'X');
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QCOMPARE(space.store.item(a1)->size, 9);
+        QCOMPARE(space.store.item(a1)->pin, PinState::AlwaysLocal);
+        QVERIFY(toItem(*space.store.item(a1), true).pinned);
+
+        // the inverse: downloaded on demand again, nothing to download
+        space.host.clearCalls();
+        QVERIFY(!action(space, SpaceBackend::actionUnpinId(), {a1}));
+        QCOMPARE(space.store.item(a1)->pin, PinState::Inherited);
+        QCOMPARE(toItem(*space.store.item(a1), true).policy, ContentPolicy::Inherited);
+        QCOMPARE(space.host.calls(), QStringList({QStringLiteral("signalEnumerator(%1)").arg(workingSetId())}));
+        // unpinning what isn't pinned changes nothing, signals nothing
+        space.host.clearCalls();
+        const qint64 seq = space.store.currentSeq();
+        QVERIFY(!action(space, SpaceBackend::actionUnpinId(), {a1}));
+        QCOMPARE(space.store.currentSeq(), seq);
+        QVERIFY(space.host.calls().isEmpty());
+
+        // an unknown item: NoSuchItem naming it, and nothing changes
+        const auto missing = action(space, SpaceBackend::actionPinId(), {a1, QStringLiteral("unknown")});
+        QCOMPARE(missing.code, ErrorCode::NoSuchItem);
+        QCOMPARE(missing.missingId, QStringLiteral("unknown"));
+        QCOMPARE(space.store.item(a1)->pin, PinState::Inherited);
+        // another action
+        QCOMPARE(action(space, QStringLiteral("com.example.other"), {a1}).code, ErrorCode::Unsupported);
+        // offline: still ours to keep
+        space.backend->setHostState(Vfs::HostState::Offline);
+        QVERIFY(!action(space, SpaceBackend::actionPinId(), {a1}));
+        QCOMPARE(space.store.item(a1)->pin, PinState::AlwaysLocal);
+    }
+
+    /// The action identifiers of the backend are those of the extension's Info.plist (Swift's come from OCFileProviderKeys.h, as the backend's
+    /// mirror does: xpcbackendadapter_mac.mm static_asserts them, PinningTests checks the plist against Swift's).
+    void testActionIdsMatchTheInfoPlist()
+    {
+        QFile plist(QStringLiteral(SOURCEDIR "/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/Info.plist"));
+        QVERIFY(plist.open(QIODevice::ReadOnly));
+        QXmlStreamReader xml(&plist);
+        QStringList identifiers;
+        bool next = false;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (!xml.isStartElement()) {
+                continue;
+            }
+            if (xml.name() == QLatin1String("key")) {
+                next = xml.readElementText() == QLatin1String("NSExtensionFileProviderActionIdentifier");
+            } else if (xml.name() == QLatin1String("string") && next) {
+                identifiers.append(xml.readElementText());
+                next = false;
+            }
+        }
+        QVERIFY(!xml.hasError());
+        QCOMPARE(identifiers, QStringList({SpaceBackend::actionPinId(), SpaceBackend::actionUnpinId()}));
+        QCOMPARE(SpaceBackend::actionPinId(), QStringLiteral("com.owncloud.fileprovider.action.pin"));
+        QCOMPARE(SpaceBackend::actionUnpinId(), QStringLiteral("com.owncloud.fileprovider.action.unpin"));
+    }
+
+    /// Plan risk 6: a change whose etag didn't propagate to the folders above is found by the forced full pass, not by an ordinary one.
+    void testFullPassFindsAChangeWhoseEtagDidNotPropagate()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        QVERIFY(space.scan());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const qint64 size = space.store.item(a1)->size;
+        QVERIFY(!space.backend->isFullPassDue());
+
+        // another client's change: the file's etag moved, A's and the root's didn't
+        FileInfo *info = space.remote().find(QStringLiteral("A/a1"));
+        info->contentSize = info->fileSize = 77;
+        info->etag = "etag-that-did-not-propagate";
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QCOMPARE(space.store.item(a1)->size, size);
+        QCOMPARE(space.propfinds(), QStringList({QStringLiteral("@1")}));
+
+        // due: the next pass lists every listed folder, whatever its etag says
+        space.requests.clear();
+        space.backend->setFullPassInterval(5ms);
+        QTRY_COMPARE(space.store.item(a1)->size, 77);
+        space.backend->setFullPassInterval(std::chrono::hours(1));
+        QVERIFY(space.propfinds().contains(QStringLiteral("A@1")));
+        QCOMPARE(space.store.item(a1)->etag, QStringLiteral("etag-that-did-not-propagate"));
+        QVERIFY(space.workingSetSignals() > 0);
+        // a complete full pass: not due until the interval is over again
+        QVERIFY(space.scan());
+        QVERIFY(!space.backend->isFullPassDue());
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QCOMPARE(space.propfinds(), QStringList({QStringLiteral("@1")}));
+    }
+
+    /// A full pass whose commit skipped a row written while it walked is done all the same: the follow-up is an ordinary pass.
+    void testFullPassWithAFollowUpIsDone()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        QVERIFY(space.scan());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        bool touched = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!touched && request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "PROPFIND"
+                && getFilePathFromUrl(request.url()) == QLatin1String("A") && request.rawHeader("Depth") == "1") {
+                // a write while the full pass walks A: its commit skips the row
+                touched = true;
+                space.backend->setFullPassInterval(std::chrono::hours(1));
+                [&] { QCOMPARE(space.store.touch({a1}), 1); }();
+            }
+            return nullptr;
+        });
+        const auto scans = space.scans.size();
+        space.backend->setFullPassInterval(5ms);
+        QTRY_VERIFY(touched);
+        // the full pass, then its follow-up
+        QTRY_VERIFY(space.scans.size() >= scans + 2);
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.backend->isFullPassDue());
+        QCOMPARE(space.propfinds().count(QStringLiteral("A@1")), 1);
+    }
+
+    /** A DeletionRejected reply: the system takes the reply's item, which a change it was given before may have overtaken: the item
+     * is announced again (a new change_seq, the working set signalled).
+     */
+    void testDeletionRejectedAnnouncesTheItemAgain()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        space.remote().setContents(QStringLiteral("A/a1"), 9_B, 'X');
+        QVERIFY(space.scan());
+        const qint64 seq = space.store.item(a1)->changeSeq;
+        const int signalsBefore = space.workingSetSignals();
+
+        const auto outcome = space.remove(a1, base);
+        QCOMPARE(outcome->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(space.store.item(a1)->changeSeq > seq);
+        QCOMPARE(space.workingSetSignals(), signalsBefore + 1);
+        QVERIFY(space.remote().find(QStringLiteral("A/a1")));
+    }
+
+    /** Resumable uploads (W5-B's TUS through SpaceBackend): a TUS upload that ends without an etag (oCIS) is compared with the listing by
+     * the checksum it sent. Equal: the server has the local bytes. Another value of that type: changed since, the system fetches. No value
+     * of that type: unknown, the system fetches. And the case W5-B pinned (testTusResumedUploadAlreadyCompleteIsNotVerified): a resumed
+     * upload that the server had whole completes on the HEAD alone, whatever has the name since; the listing tells.
+     */
+    void testTusUploadWithoutEtagIsComparedByChecksum()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        TusServer tus(space, 10);
+        const QByteArray content(25, 'T');
+        constexpr qint64 mtime = 1700000000;
+
+        // the checksum sent is the server's: the local bytes are there
+        auto created = space.create(Space::newItem(a, QStringLiteral("big.bin"), false, mtime), space.newSource(content));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        QVERIFY(space.writes().filter(QStringLiteral("PUT")).isEmpty());
+        QVERIFY(!created->shouldFetchContent);
+        QCOMPARE(created->item.size, 25);
+        QCOMPARE(created->item.id, space.idOf(QStringLiteral("A/big.bin")));
+
+        // the server has no checksum of the type sent: unknown, the system fetches
+        tus.checksumType = "MD5";
+        tus.verbs.clear();
+        created = space.create(Space::newItem(a, QStringLiteral("other.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w2"));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        QCOMPARE(tus.verbs.first(), QStringLiteral("POST"));
+        QVERIFY(created->shouldFetchContent);
+        tus.checksumType = "SHA1";
+
+        // the reply to the last chunk is lost: the server has the file whole, the upload's row stays
+        tus.verbs.clear();
+        const QByteArray mine(25, 'M');
+        tus.loseReply = [](const QByteArray &verb, int count) { return verb == "PATCH" && count == 2; };
+        auto lost = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w3"));
+        QCOMPARE(lost->error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'M');
+        QVERIFY(space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+        tus.loseReply = {};
+
+        // another user deletes it, and creates their own at the name right after the retried create looked: the resumed upload completes
+        // on the HEAD alone, without an etag, with the checksum of what was sent then
+        space.remote().remove(QStringLiteral("A/mine.bin"));
+        tus.beforeHead = [&space] {
+            space.remote().insert(QStringLiteral("A/mine.bin"), 25_B, 'Z');
+            space.remote().find(QStringLiteral("A/mine.bin"))->checksums = "SHA1:" + checksumOf(QByteArray(25, 'Z'), CheckSums::Algorithm::SHA1);
+        };
+        tus.verbs.clear();
+        // the resumed upload is found complete on the HEAD alone: no success (TransferManager, W5-A review 2), the system tries again
+        const auto found = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w4"));
+        QCOMPARE(found->error.code, ErrorCode::CannotSynchronize);
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("HEAD")}));
+        QVERIFY(!space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'Z');
+        tus.verbs.clear();
+        const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w6"));
+        QVERIFY2(!retried->error, qPrintable(retried->error.message));
+        // the other user's file has the name: ruling 6a, the local bytes go up under a conflict name, that is the reply, and the other
+        // user's file keeps its name and bytes (a create never fetches over local bytes)
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        QVERIFY(!retried->shouldFetchContent);
+        QVERIFY2(retried->item.name.startsWith(QStringLiteral("mine (conflicted copy ")), qPrintable(retried->item.name));
+        QCOMPARE(retried->item.size, 25);
+        const FileInfo *copy = space.remote().find(QStringLiteral("A/") + retried->item.name);
+        QVERIFY(copy);
+        QCOMPARE(copy->contentChar, 'M');
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'Z');
+        QVERIFY(!space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+        // the other user's file is revealed once the system has the local one under its new name
+        QTRY_VERIFY(space.child(a, QStringLiteral("mine.bin")) && space.child(a, QStringLiteral("mine.bin"))->id == space.idOf(QStringLiteral("A/mine.bin")));
+
+        // a create the server names no item for, with no checksum of the type sent: equal size and mtime are what was uploaded
+        tus.beforeHead = {};
+        tus.sendFileId = false;
+        tus.checksumType = "MD5";
+        tus.verbs.clear();
+        created = space.create(Space::newItem(a, QStringLiteral("unnamed.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w5"));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        QCOMPARE(tus.verbs, QStringList({QStringLiteral("POST"), QStringLiteral("PATCH"), QStringLiteral("PATCH")}));
+        QVERIFY(!created->shouldFetchContent);
+        QCOMPARE(created->item.name, QStringLiteral("unnamed.bin"));
+        QCOMPARE(created->item.id, space.idOf(QStringLiteral("A/unnamed.bin")));
+
+        // ... and another user's file put at the name between the upload's end and the listing, which no etag or id tells apart:
+        // the collision path (ruling 6a), not a fetch over the local bytes
+        tus.checksumType = "SHA1";
+        tus.verbs.clear();
+        tus.loseReply = [&space](const QByteArray &verb, int count) {
+            if (verb == "PATCH" && count == 2) {
+                FileInfo *info = space.remote().find(QStringLiteral("A/raced.bin"));
+                info->contentChar = 'Q';
+                info->checksums = "SHA1:" + checksumOf(QByteArray(25, 'Q'), CheckSums::Algorithm::SHA1);
+                space.remote().find(QStringLiteral("A/raced.bin"), /*invalidateEtags=*/true);
+            }
+            return false;
+        };
+        const auto raced = space.create(Space::newItem(a, QStringLiteral("raced.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w7"));
+        tus.loseReply = {};
+        QVERIFY2(!raced->error, qPrintable(raced->error.message));
+        QVERIFY(!raced->shouldFetchContent);
+        QVERIFY2(raced->item.name.startsWith(QStringLiteral("raced (conflicted copy ")), qPrintable(raced->item.name));
+        QCOMPARE(space.remote().find(QStringLiteral("A/") + raced->item.name)->contentChar, 'T');
+        QCOMPARE(space.remote().find(QStringLiteral("A/raced.bin"))->contentChar, 'Q');
+    }
+
+    /** Through SpaceBackend, a TUS upload whose last reply was lost (the server has the file whole, the upload's row stays): the system's retry
+     * finds the file under the name before it uploads anything and adopts it (no HEAD, no second copy, no conflict copy of the user's own
+     * file) when nobody changed it, and when another user's file took the name between that look and the HEAD, the resumed upload that the
+     * HEAD calls complete is not a success (testTusUploadWithoutEtagIsComparedByChecksum pins that case, W5-A review 2).
+     */
+    void testTusRetryAfterALostLastReplyAdoptsTheCompleteFile()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        TusServer tus(space, 10);
+        const QByteArray mine(25, 'M');
+        constexpr qint64 mtime = 1700000000;
+        tus.loseReply = [](const QByteArray &verb, int count) { return verb == "PATCH" && count == 2; };
+        const auto lost = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w1"));
+        tus.loseReply = {};
+        QCOMPARE(lost->error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+
+        tus.verbs.clear();
+        const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w2"));
+        QVERIFY2(!retried->error, qPrintable(retried->error.message));
+        QVERIFY(!retried->shouldFetchContent);
+        QCOMPARE(retried->item.name, QStringLiteral("mine.bin"));
+        QCOMPARE(retried->item.id, space.idOf(QStringLiteral("A/mine.bin")));
+        // nothing was uploaded again, and the user's own file was not renamed into a copy
+        QVERIFY(!tus.verbs.contains(QStringLiteral("POST")));
+        QVERIFY(!tus.verbs.contains(QStringLiteral("PATCH")));
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'M');
+        QVERIFY(space.duplicateNames().isEmpty());
+        QCOMPARE(space.remote().find(QStringLiteral("A"))->children.size(), 3);
     }
 
     /** Writes against a server that other people change, with failures: a simulated fileproviderd, and the checks of WriteModel.

@@ -723,7 +723,11 @@ private Q_SLOTS:
             QStringLiteral("ERROR command pin: beta/deep/a/b/c/leaf.txt is not in the item store (list its directory first)"));
         QCOMPARE(command(QStringLiteral("download alpha docs/report.txt extra")), QStringLiteral("ERROR command download: expected <space> <path>"));
         QCOMPARE(command(QStringLiteral("unpin gamma x")).left(27), QStringLiteral("ERROR command unpin: no Spa"));
-        QCOMPARE(loopback()->calls().size(), 2);
+        // the pin and unpin themselves (W5-A): the new pin state signalled, the pinned item's download asked for
+        QCOMPARE(loopback()->calls(),
+            (QStringList{QStringLiteral("evictItem(%1)").arg(report.id), QStringLiteral("requestDownload(%1)").arg(report.id),
+                QStringLiteral("signalEnumerator(%1)").arg(workingSetId()), QStringLiteral("requestDownload(%1)").arg(report.id),
+                QStringLiteral("signalEnumerator(%1)").arg(workingSetId())}));
     }
 
     void testPinActionIds_areTheExtensionsActions()
@@ -1513,13 +1517,19 @@ private Q_SLOTS:
             const int mark = _events.size();
             _probe->handleCommand(line);
             // an item command's reply may come later; the first event of the command is the reply of fail, hold and the errors
-            if (_events.size() == mark && (verb.toLower() == QLatin1String("pin") || verb.toLower() == QLatin1String("unpin"))) {
+            const bool pinning = lower == QLatin1String("pin") || lower == QLatin1String("unpin");
+            int replyAt = mark;
+            // the backend signals a pin's new state (W5-A) before it answers
+            while (pinning && replyAt < _events.size() && _events.at(replyAt).startsWith(QStringLiteral("SIGNAL "))) {
+                ++replyAt;
+            }
+            if (_events.size() == replyAt && pinning) {
                 // an accepted pin is answered by the backend, later
                 ++accepted;
                 continue;
             }
-            QVERIFY2(_events.size() > mark, qPrintable(line));
-            const QString first = _events.at(mark);
+            QVERIFY2(_events.size() > replyAt, qPrintable(line));
+            const QString first = _events.at(replyAt);
             bool known = false;
             for (const auto &prefix : replyPrefixes) {
                 known = known || first.startsWith(prefix);

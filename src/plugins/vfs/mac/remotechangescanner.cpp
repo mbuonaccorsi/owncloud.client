@@ -406,10 +406,11 @@ RemoteChangeScanner::~RemoteChangeScanner()
     abort();
 }
 
-void RemoteChangeScanner::start()
+void RemoteChangeScanner::start(bool full)
 {
     Q_ASSERT(!_running);
     _running = true;
+    _full = full;
     ++_pass;
     _queue.clear();
     _listings.clear();
@@ -433,7 +434,7 @@ void RemoteChangeScanner::start()
         return;
     }
     _space = *space;
-    qCDebug(lcFpScanner) << "Scanning Space" << _spaceId;
+    qCDebug(lcFpScanner) << "Scanning Space" << _spaceId << (_full ? "(full)" : "");
     list(QString(), _space.rootItemId, QString());
 }
 
@@ -505,7 +506,7 @@ void RemoteChangeScanner::onListed(const QString &relPath, const DirectoryListin
 
     DirectoryListing listing = listed;
     if (isRoot) {
-        if (!_space.lastRootEtag.isEmpty() && listing.self.etag == _space.lastRootEtag) {
+        if (!_full && !_space.lastRootEtag.isEmpty() && listing.self.etag == _space.lastRootEtag) {
             qCDebug(lcFpScanner) << "Space" << _spaceId << "unchanged";
             finish({}, false);
             return;
@@ -525,8 +526,8 @@ void RemoteChangeScanner::onListed(const QString &relPath, const DirectoryListin
                 continue;
             }
             const auto stored = _store->item(child.id);
-            // only directories somebody has listed, and only when they changed since
-            if (stored && stored->isDir && !stored->childrenEtag.isNull() && stored->childrenEtag != child.etag) {
+            // only directories somebody has listed, and only when they changed since (a full pass: changed or not)
+            if (stored && stored->isDir && !stored->childrenEtag.isNull() && (_full || stored->childrenEtag != child.etag)) {
                 _queue.append({joinPath(relPath, child.name), child.id, dirId});
             }
         }

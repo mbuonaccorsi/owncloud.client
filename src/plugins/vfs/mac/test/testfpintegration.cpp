@@ -755,13 +755,19 @@ private Q_SLOTS:
         QPointer<QObject> host = domain.host();
         QTRY_COMPARE(rootListing(backend).size(), 2);
 
-        // the first: its Space leaves the domain
+        // the first, while the other stays: its Space drains (the barrier on its root passes at once here), then its items go as
+        // deletions; the domain stays
+        domain.host()->clearCalls();
         folderMan->removeFolderFromGui(personal);
         QVERIFY(!folderMan->folder(account->uuid(), QStringLiteral("space-a")));
-        QCOMPARE(names(rootListing(backend)), QStringList({QStringLiteral("Project")}));
+        QTRY_COMPARE(names(rootListing(backend)), QStringList({QStringLiteral("Project")}));
         QVERIFY(QFileInfo::exists(itemsDbPath(account)));
         QVERIFY(QFileInfo(domainRoot(account)).isDir());
-        QCOMPARE(domain.host()->calls().filter(QStringLiteral("removeDomain(")).size(), 0);
+        const QStringList first = domain.host()->calls();
+        QCOMPARE(first.filter(QStringLiteral("waitForChangesBelow(")).size(), 1);
+        QCOMPARE(first.filter(QStringLiteral("removeDomain(")).size(), 0);
+        QVERIFY(first.contains(QStringLiteral("signalEnumerator(%1)").arg(workingSetId())));
+        QVERIFY(project->isReady());
 
         // the last: the domain is removed, keeping unsynced data, and the store deleted
         folderMan->removeFolderFromGui(project);

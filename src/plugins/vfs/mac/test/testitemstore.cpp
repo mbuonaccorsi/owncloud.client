@@ -1609,6 +1609,32 @@ private Q_SLOTS:
         QCOMPARE(_store->setPin(QStringLiteral("c"), PinState::AlwaysLocal), 0);
     }
 
+    /// W5-A: the live subtree changed after a seq (deliver before delete), and touch() (announcing items again).
+    void testSubtreeChangedAfterAndTouch()
+    {
+        addTree();
+        const qint64 seq = _store->currentSeq();
+        QCOMPARE(idsOf(_store->subtreeChangedAfter(QStringLiteral("docs"), seq)), QStringList());
+        // in id order of the tree: docs, a, sub, b
+        QCOMPARE(_store->subtreeChangedAfter(QStringLiteral("docs"), 0).size(), 4);
+
+        const QByteArray anchor = _store->currentAnchor();
+        const qint64 metaRev = _store->item(QStringLiteral("b"))->metaRev;
+        QCOMPARE(_store->touch({QStringLiteral("b"), QStringLiteral("unknown")}), 1);
+        QCOMPARE(_store->item(QStringLiteral("b"))->metaRev, metaRev + 1);
+        QCOMPARE(_store->item(QStringLiteral("b"))->changeSeq, seq + 1);
+        QCOMPARE(idsOf(_store->changesSince(anchor, 10).updated), QStringList{QStringLiteral("b")});
+        QCOMPARE(idsOf(_store->subtreeChangedAfter(QStringLiteral("docs"), seq)), QStringList{QStringLiteral("b")});
+        QCOMPARE(idsOf(_store->subtreeChangedAfter(QStringLiteral("sub"), seq)), QStringList{QStringLiteral("b")});
+        QCOMPARE(idsOf(_store->subtreeChangedAfter(QStringLiteral("c"), seq)), QStringList());
+
+        // tombstones are skipped, and the walk stops at them
+        QVERIFY(_store->tombstone(QStringLiteral("sub")) > 0);
+        QCOMPARE(idsOf(_store->subtreeChangedAfter(QStringLiteral("docs"), seq + 1)), QStringList());
+        QCOMPARE(_store->touch({QStringLiteral("sub")}), 0);
+        QVERIFY(_store->subtreeChangedAfter(QStringLiteral("unknown"), 0).isEmpty());
+    }
+
     void testSetChildrenEtag()
     {
         addTree();

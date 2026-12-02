@@ -150,6 +150,21 @@ static NSString *const OCFPBaseVersionContentVersionKey = @"contentVersion";
 /// NSData: the metadata version the change is based on.
 static NSString *const OCFPBaseVersionMetadataVersionKey = @"metadataVersion";
 
+#pragma mark - Actions
+
+/* The Finder actions (performActionWithIdentifier:onItemsWithIdentifiers:). The identifiers are fixed strings, the same
+ * in every branded build. Info.plist (NSExtensionFileProviderActions) can't include this header: it spells them out, and
+ * PinningTests checks it against these. The C strings are mirrored by OCC::FileProvider::ActionId (fptypes.h),
+ * static_asserted in xpcbackendadapter_mac.mm. */
+
+/// "Always Keep Downloaded": the items' content policy becomes "download eagerly and keep downloaded".
+#define OCFP_ACTION_PIN_IDENTIFIER "com.owncloud.fileprovider.action.pin"
+/// Its inverse: the items are downloaded on demand again.
+#define OCFP_ACTION_UNPIN_IDENTIFIER "com.owncloud.fileprovider.action.unpin"
+
+static NSString *const OCFPActionPinIdentifier = @OCFP_ACTION_PIN_IDENTIFIER;
+static NSString *const OCFPActionUnpinIdentifier = @OCFP_ACTION_UNPIN_IDENTIFIER;
+
 #pragma mark - Container identifiers
 
 /// Raw value of NSFileProviderRootContainerItemIdentifier.

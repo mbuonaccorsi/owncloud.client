@@ -9,6 +9,9 @@
 #include "spaceservice.h"
 #include "vfs_mac.h"
 
+#include "common/fileproviderpreserveddata.h"
+#include "configfile.h"
+
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
 
@@ -96,7 +99,7 @@ public:
     void removeDomain(RemovalMode, std::function<void(const QString &, const QString &)> completion) override
     {
         calls.append(QStringLiteral("removeDomain"));
-        run([completion] { completion({}, {}); });
+        run([this, completion] { completion({}, preservedPath); });
     }
     void domainRootPath(std::function<void(const QString &error, const QString &path)> completion) override
     {
@@ -134,6 +137,8 @@ public:
 
     bool deferred = false;
     QString addDomainError;
+    /// where removeDomain() says the unsynced data went
+    QString preservedPath;
     bool userEnabled = true;
     QStringList calls;
     QList<std::function<void()>> pending;
@@ -431,6 +436,147 @@ private Q_SLOTS:
         // a second unregister does nothing
         project.unregisterFolder();
         QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+    }
+
+    /// Pins need the Space: before start() nothing is known.
+    void testPinStateBeforeStart()
+    {
+        VfsMac vfs;
+        QVERIFY(!vfs.setPinState(QStringLiteral("docs"), PinState::AlwaysLocal));
+        QVERIFY(!vfs.pinState(QStringLiteral("docs")));
+        QCOMPARE(vfs.availability(QStringLiteral("docs")).error(), Vfs::AvailabilityError::NoSuchItem);
+    }
+
+    /// setPinState(), pinState() and availability() resolve the Space-relative path through the account's store (DomainController).
+    void testPinStateByPath()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            return new RecordingSpaceService(row, parent);
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        VfsMac vfs;
+        QSignalSpy started(&vfs, &Vfs::started);
+        vfs.start(setupParams(account, QStringLiteral("Personal")));
+        QCOMPARE(started.count(), 1);
+
+        auto *controller = qobject_cast<DomainController *>(vfs.domainController());
+        QVERIFY(controller);
+        ItemStore *store = controller->store();
+        SpaceRow space = *store->space(QStringLiteral("space-id"));
+        space.rootItemId = QStringLiteral("root");
+        QVERIFY(store->upsertSpace(space));
+        const auto row = [](const QString &id, const QString &parentId, const QString &name, bool isDir) {
+            StoredItem item;
+            item.id = id;
+            item.spaceId = QStringLiteral("space-id");
+            item.parentId = parentId;
+            item.name = name;
+            item.isDir = isDir;
+            item.etag = id + QStringLiteral("-etag");
+            return item;
+        };
+        QVERIFY(store->upsert(row(QStringLiteral("root"), rootContainerId(), QStringLiteral("Personal"), true)) > 0);
+        QVERIFY(store->upsert(row(QStringLiteral("docs"), QStringLiteral("root"), QStringLiteral("docs"), true)) > 0);
+        QVERIFY(store->upsert(row(QStringLiteral("a"), QStringLiteral("docs"), QStringLiteral("a.txt"), false)) > 0);
+        QVERIFY(store->setMaterialized({QStringLiteral("root"), QStringLiteral("docs"), QStringLiteral("a")}));
+
+        QVERIFY(vfs.setPinState(QStringLiteral("docs"), PinState::AlwaysLocal));
+        QCOMPARE(store->item(QStringLiteral("docs"))->pin, PinState::AlwaysLocal);
+        QCOMPARE(*vfs.pinState(QStringLiteral("docs/a.txt")), PinState::AlwaysLocal);
+        QCOMPARE(*vfs.pinState(QString()), PinState::Unspecified);
+        QCOMPARE(*vfs.availability(QStringLiteral("docs")), VfsItemAvailability::AlwaysLocal);
+        QCOMPARE(*vfs.availability(QString()), VfsItemAvailability::AllHydrated);
+        // unknown paths
+        QVERIFY(!vfs.setPinState(QStringLiteral("docs/nothing"), PinState::AlwaysLocal));
+        QVERIFY(!vfs.pinState(QStringLiteral("nothing")));
+        QCOMPARE(vfs.availability(QStringLiteral("nothing")).error(), Vfs::AvailabilityError::NoSuchItem);
+        // free up space: unpinned
+        QVERIFY(vfs.setPinState(QStringLiteral("docs"), PinState::OnlineOnly));
+        QCOMPARE(store->item(QStringLiteral("docs"))->pin, PinState::Inherited);
+    }
+
+    /// Removing the domain kept unsynced files: every VfsMac of the account still there says where, also the one whose removal it was,
+    /// and the location is kept for the account (Vfs::lastPreservedUserDataLocation()).
+    void testPreservedDataLocationIsForwarded()
+    {
+        QPointer<RecordingHost> host;
+        DomainController::setHostFactory([&host](const QString &, QObject *parent) {
+            host = new RecordingHost(parent);
+            host->preservedPath = QStringLiteral("/preserved/here");
+            return host.data();
+        });
+        DomainController::setSpaceServiceFactory([](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            return new RecordingSpaceService(row, parent);
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        VfsMac personal;
+        VfsMac project;
+        QSignalSpy personalPreserved(&personal, &Vfs::preservedUserDataLocation);
+        QSignalSpy projectPreserved(&project, &Vfs::preservedUserDataLocation);
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
+
+        // the first folder goes while the other stays: the domain stays (its Space never had a root row here: nothing to drain)
+        personal.stop();
+        personal.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 0);
+        QCOMPARE(personalPreserved.count(), 0);
+
+        // the last one: the domain goes, keeping unsynced files; both still here hear where, and it is kept after they are gone
+        project.stop();
+        project.unregisterFolder();
+        QCOMPARE(host->calls.count(QStringLiteral("removeDomain")), 1);
+        QCOMPARE(projectPreserved.count(), 1);
+        QCOMPARE(projectPreserved.first().first().toString(), QStringLiteral("/preserved/here"));
+        QCOMPARE(personalPreserved.count(), 1);
+        QCOMPARE(project.lastPreservedUserDataLocation(), QStringLiteral("/preserved/here"));
+        auto settings = ConfigFile::makeQSettings();
+        QCOMPARE(FileProviderPreservedData::list(settings, account->uuid()).size(), 1);
+        VfsMac other;
+        QVERIFY(other.lastPreservedUserDataLocation().isEmpty());
+        FileProviderPreservedData::dismissAll(settings, account->uuid());
+        QVERIFY(project.lastPreservedUserDataLocation().isEmpty());
+    }
+
+    /// OCC::FileProviderPreservedData (src/common): a list per account of where removals kept unsynced files, for the GUI.
+    void testPreservedDataList()
+    {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const QUuid account = QUuid::createUuid();
+        const QUuid other = QUuid::createUuid();
+        QVERIFY(FileProviderPreservedData::list(settings, account).isEmpty());
+        const QDateTime first = QDateTime::fromSecsSinceEpoch(1700000000, QTimeZone::UTC);
+        const QDateTime second = QDateTime::fromSecsSinceEpoch(1700000100, QTimeZone::UTC);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/a"), first);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/b"), second);
+        FileProviderPreservedData::add(settings, account, QString(), second);
+        FileProviderPreservedData::add(settings, other, QStringLiteral("/other"), first);
+        QCOMPARE(FileProviderPreservedData::list(settings, account),
+            (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/a"), first}, {QStringLiteral("/b"), second}}));
+        // the same path again: moved to the end, with the new time
+        const QDateTime third = QDateTime::fromSecsSinceEpoch(1700000200, QTimeZone::UTC);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/a"), third);
+        QCOMPARE(FileProviderPreservedData::list(settings, account),
+            (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/b"), second}, {QStringLiteral("/a"), third}}));
+        // kept across a new settings object (a restart)
+        settings.sync();
+        QSettings reread(dir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        QCOMPARE(FileProviderPreservedData::list(reread, account).size(), 2);
+        FileProviderPreservedData::dismiss(reread, account, QStringLiteral("/b"));
+        QCOMPARE(FileProviderPreservedData::list(reread, account), (QList<FileProviderPreservedData::Entry>{{QStringLiteral("/a"), third}}));
+        FileProviderPreservedData::dismissAll(reread, account);
+        QVERIFY(FileProviderPreservedData::list(reread, account).isEmpty());
+        QVERIFY(!reread.contains(FileProviderPreservedData::key(account)));
+        QCOMPARE(FileProviderPreservedData::list(reread, other).size(), 1);
+        QCOMPARE(FileProviderPreservedData::key(account), QStringLiteral("FileProvider/%1/preservedUserData").arg(account.toString(QUuid::WithoutBraces)));
     }
 
     void testStopOvertakesStart()

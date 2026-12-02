@@ -177,8 +177,13 @@ public:
     RemoteChangeScanner(Account *account, const QString &spaceId, ItemStore *store, QObject *parent = nullptr);
     ~RemoteChangeScanner() override;
 
-    /// Starts a pass; finished() follows, never synchronously. Not while isRunning().
-    void start();
+    /** Starts a pass; finished() follows, never synchronously. Not while isRunning().
+     *
+     * full: the etags are not trusted (a server whose etags didn't propagate, plan risk 6): the root's etag equal to
+     * last_root_etag doesn't end the pass, and every listed directory is walked, changed or not. Unlisted directories
+     * stay unlisted, as in every pass.
+     */
+    void start(bool full = false);
     /// Ends a running pass: nothing more is written and nothing is emitted. No-op when idle.
     void abort();
     bool isRunning() const { return _running; }
@@ -222,6 +227,8 @@ private:
     /// the store's seq when the pass started (ApplyOptions::guardSeq)
     qint64 _guardSeq = -1;
     bool _followUpNeeded = false;
+    /// the running pass ignores the etags (start())
+    bool _full = false;
     QPointer<RemoteListingJob> _job;
     QList<QueuedDirectory> _queue;
     QList<DirectoryListing> _listings;

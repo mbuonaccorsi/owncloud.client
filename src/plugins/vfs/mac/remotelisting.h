@@ -41,6 +41,8 @@ struct RemoteItem
     /// to store (contentVersion); a download's transmission checksum must not be written into the
     /// store's checksum column.
     QByteArray checksumHeader;
+    /// oc:checksums as the server sent it (every type it has, e.g. "SHA1:... MD5:..."), empty when none.
+    QByteArray checksums;
     /// oc:permissions; IsShared is added when oc:share-types is non-empty, as in discovery.
     RemotePermissions perms;
     /// getcontentlength, never negative; 0 for directories.

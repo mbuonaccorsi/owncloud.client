@@ -7,6 +7,8 @@
 #include "fileproviderhost.h"
 
 #include "account.h"
+#include "common/fileproviderpreserveddata.h"
+#include "configfile.h"
 #include "syncfileitem.h"
 
 #include <QLoggingCategory>
@@ -56,6 +58,21 @@ void VfsMac::openProviderSettings()
     _controller->host()->openProviderSettings();
 }
 
+QString VfsMac::lastPreservedUserDataLocation() const
+{
+    if (_accountUuid.isNull()) {
+        return {};
+    }
+    auto settings = ConfigFile::makeQSettings();
+    const auto entries = FileProviderPreservedData::list(settings, _accountUuid);
+    return entries.isEmpty() ? QString() : entries.constLast().path;
+}
+
+void VfsMac::resumeInterruptedRemovals(Account *account)
+{
+    DomainController::resumeOrphanedRemovals(account);
+}
+
 QString VfsMac::backendStateMessage() const
 {
     return _backendStateMessage;
@@ -72,6 +89,8 @@ void VfsMac::stop()
     _stopped = true;
     if (_controller) {
         disconnect(_controller, nullptr, this, nullptr);
+        // the removal that may follow keeps unsynced files: where, the user is told
+        connectPreservedData(_controller);
         _controller->detachSpace(_spaceId);
     }
 }
@@ -85,10 +104,16 @@ void VfsMac::unregisterFolder()
     // the account's current controller: the one this started with may have shut down (its Space row must go all the same)
     DomainController *controller = _account ? DomainController::forAccount(_account) : _controller.data();
     if (controller && !_spaceId.isEmpty()) {
+        connectPreservedData(controller);
         controller->removeSpace(_spaceId, {});
     }
     _controller = nullptr;
     _account = nullptr;
+}
+
+void VfsMac::connectPreservedData(DomainController *controller)
+{
+    connect(controller, &DomainController::userDataPreserved, this, &Vfs::preservedUserDataLocation, Qt::UniqueConnection);
 }
 
 bool VfsMac::socketApiPinStateActionsShown() const
@@ -116,19 +141,32 @@ bool VfsMac::statTypeVirtualFile(csync_file_stat_t *, void *)
     return false;
 }
 
-bool VfsMac::setPinState(const QString &, PinState)
+bool VfsMac::setPinState(const QString &relFilePath, PinState state)
 {
-    return false;
+    if (!_controller || _spaceId.isEmpty()) {
+        qCWarning(lcVfsMac) << "Can't set the pin state of" << relFilePath << ": Space" << _spaceId << "isn't started";
+        return false;
+    }
+    return _controller->setPinState(_spaceId, relFilePath, state);
 }
 
-Optional<PinState> VfsMac::pinState(const QString &)
+Optional<PinState> VfsMac::pinState(const QString &relFilePath)
 {
+    if (!_controller || _spaceId.isEmpty()) {
+        return {};
+    }
+    if (const auto state = _controller->pinState(_spaceId, relFilePath)) {
+        return *state;
+    }
     return {};
 }
 
-Vfs::AvailabilityResult VfsMac::availability(const QString &)
+Vfs::AvailabilityResult VfsMac::availability(const QString &folderPath)
 {
-    return AvailabilityError::NoSuchItem;
+    if (!_controller || _spaceId.isEmpty()) {
+        return AvailabilityError::NoSuchItem;
+    }
+    return _controller->availability(_spaceId, folderPath);
 }
 
 QObject *VfsMac::domainController() const
@@ -149,9 +187,11 @@ void VfsMac::startImpl(const VfsSetupParams &params)
     }
     _controller = controller;
     _account = params.account;
+    _accountUuid = params.account->uuid();
     _spaceId = params.spaceId;
     _stopped = false;
 
+    connectPreservedData(controller);
     connect(controller, &DomainController::spaceStateChanged, this, [this](const QString &spaceId, Vfs::BackendState state, const QString &message) {
         if (spaceId != _spaceId) {
             return;

@@ -1401,10 +1401,11 @@ private:
             } else if (!checksumOk) {
                 fail(QStringLiteral("%1: the result's checksum %2 is not that of the bytes sent").arg(c.transferId, QString::fromLatin1(result.checksum)));
             }
-            // A resumed upload the server already holds whole (a lost reply to the last chunk) completes on the HEAD alone,
-            // whatever has been written to the name since: see testTusResumedUploadAlreadyCompleteIsNotVerified
-            const bool onlyAsked = posts == 0 && patches == 0 && puts == 0;
-            if (!c.overlapped && !onlyAsked && (!isOurs(_lastWriteOf(t.name)) || result.checksum != checksumHeaderOf(_lastWriteOf(t.name)))) {
+            // W5-A review 2: a resumed upload the server already held whole is no success (testTusResumedUploadAlreadyCompleteIsNotVerified)
+            if (!c.overlapped && posts == 0 && patches == 0 && puts == 0) {
+                fail(QStringLiteral("%1: a success without a byte sent").arg(c.transferId));
+            }
+            if (!c.overlapped && (!isOurs(_lastWriteOf(t.name)) || result.checksum != checksumHeaderOf(_lastWriteOf(t.name)))) {
                 fail(QStringLiteral("%1: success, but the server's %2 is not version %3 (a stale completion)").arg(c.transferId, t.name).arg(c.versionId));
             }
         } else {
@@ -1422,7 +1423,9 @@ private:
 
         // rows
         if (_store) {
-            checkRows(c, t, success, posts, heads + patches, touchedPreRow);
+            // a resumed upload found complete on the HEAD alone ends with CannotSynchronize and drops its row: that is its cause
+            const bool foundComplete = !success && error.code == ErrorCode::CannotSynchronize && posts == 0 && patches == 0 && puts == 0 && heads > 0;
+            checkRows(c, t, success, posts, heads + patches, touchedPreRow, foundComplete);
         }
         if (!c.overlapped) {
             if (!c.eligible && (posts + heads + patches) > 0) {
@@ -1441,7 +1444,9 @@ private:
             if (posts > 1 && !t.taint && _parkings == c.parkingsAtStart) {
                 fail(QStringLiteral("%1: %2 POSTs for one call without any cause").arg(c.transferId).arg(posts));
             }
-            if (success) {
+            // a server that takes nothing explains the next uploads' dropped rows (the no-progress guard) for as long as it does:
+            // a success meanwhile (a PUT, or a call that started before) doesn't end that
+            if (success && !(_window > 0 && _server->acceptLimit == 0)) {
                 t.taint = false;
             }
         }
@@ -1451,7 +1456,7 @@ private:
         }
     }
 
-    void checkRows(const Call &c, const Target &t, bool success, int posts, int nonPost, bool touchedPreRow)
+    void checkRows(const Call &c, const Target &t, bool success, int posts, int nonPost, bool touchedPreRow, bool foundComplete)
     {
         const auto row = _store->upload(space(), parent(), t.name);
         if (row) {
@@ -1483,7 +1488,7 @@ private:
         if (row && !sameFingerprint && (posts + nonPost) > 0) {
             fail(QStringLiteral("%1: a row of another file version outlives an upload of this one").arg(c.transferId));
         }
-        if (c.eligible && !success && !t.taint && !row && (c.resumes || nonPost > 0)) {
+        if (c.eligible && !success && !t.taint && !row && (c.resumes || nonPost > 0) && !foundComplete) {
             fail(QStringLiteral("%1: the row of resumable progress is gone after a failure (code %2) without any cause").arg(c.transferId).arg(int(c.lastError.code)));
         }
         if (c.preRow && !c.mayResume && touchedPreRow) {
@@ -4824,9 +4829,9 @@ private Q_SLOTS:
         QCOMPARE(manager.runningCount(), 0);
     }
 
-    // PINNED AS BUILT (see the report): the answer to the last chunk is lost, so the row stays although the server holds the whole file. The name is
-    // overwritten meanwhile. The write of the same content that the row fits resumes by a HEAD that says "complete", and completes as a success without
-    // a byte sent: result.checksum is that of the bytes sent by the earlier call, which is what the owner compares with the listing (ruling 13).
+    // The answer to the last chunk is lost, so the row stays although the server holds the whole file. The name is overwritten meanwhile. The write
+    // of the same content that the row fits resumes by a HEAD that says "complete": no success (W5-A review 2; it was one, unverified), as nothing
+    // tells whether the server still holds it. CannotSynchronize, the row dropped; the next call uploads anew.
     void testTusResumedUploadAlreadyCompleteIsNotVerified()
     {
         auto accountState = createDummyAccountWithFileSupport({});
@@ -4859,14 +4864,19 @@ private Q_SLOTS:
         info->contentChar = 'z';
         server.takeVerbs();
         outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
-        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
         QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD")}));
-        QCOMPARE(outcome.checksum, "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
-        QCOMPARE(outcome.httpStatus, 200);
+        QVERIFY(outcome.checksum.isEmpty());
         QVERIFY(outcome.etag.isEmpty());
-        // the server's file is not what was "uploaded"; nothing here tells
         QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("big.bin"))->contentSize, 5);
         QVERIFY(!store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin")));
+
+        // the next call sends the content again
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(server.takeVerbs().first(), QStringLiteral("POST"));
+        QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+        QCOMPARE(fakeAm(account)->currentRemoteState().find(QStringLiteral("big.bin"))->contentSize, 250);
     }
 
     void testTusResumedUrlRefused_data()

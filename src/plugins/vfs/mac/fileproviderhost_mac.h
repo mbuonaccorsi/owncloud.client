@@ -77,6 +77,7 @@ public:
     void signalEnumerator(const QString &containerId) override;
     void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
     void requestDownload(const QString &id) override;
+    void waitForChangesBelow(const QString &id, std::function<void(const QString &error)> completion) override;
     void disconnectDomain(const QString &reason, bool temporary) override;
     void reconnectDomain() override;
     void signalErrorResolved(ErrorCode code) override;

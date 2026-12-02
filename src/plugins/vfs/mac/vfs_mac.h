@@ -8,6 +8,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QUuid>
 
 namespace OCC {
 
@@ -24,8 +25,15 @@ namespace FileProvider {
  * and the user works in filesystemRoot(), not in the folder's local path.
  *
  * start() attaches the folder's Space to the account's DomainController,
- * stop() detaches it and unregisterFolder() removes it. Nothing is emitted
- * for a start that stop() overtook. started() needs no server: the Space
+ * stop() detaches it and unregisterFolder() removes it (DomainController::removeSpace(): drained while
+ * other Spaces stay, else with the domain, PreserveDirtyUserData). preservedUserDataLocation() forwards where
+ * the system kept unsynced files (DomainController::userDataPreserved()), from start() on, also after stop()
+ * and unregisterFolder(); lastPreservedUserDataLocation() keeps it for the account.
+ * Nothing is emitted for a start that stop() overtook.
+ *
+ * Pins: setPinState(), pinState() and availability() take a path relative to the Space's root and
+ * resolve it by name through the account's item store (DomainController::setPinState()); they fail
+ * (false, none, NoSuchItem) before start(). started() needs no server: the Space
  * connects in the background and reports Offline through backendStateChanged()
  * while it can't, and DisabledByUser while the user has switched the domain off
  * (openProviderSettings() shows where to switch it on).
@@ -51,6 +59,10 @@ public:
     void setHostState(HostState state) override;
     /// Forwards to the domain's host; does nothing before start().
     void openProviderSettings() override;
+    /// The newest OCC::FileProviderPreservedData entry of the account of the last start(); empty before the first.
+    QString lastPreservedUserDataLocation() const override;
+    /// DomainController::resumeOrphanedRemovals()
+    void resumeInterruptedRemovals(Account *account) override;
 
     /// Explains the last backendStateChanged(): why the Space is Offline, in Error or DisabledByUser; empty otherwise.
     QString backendStateMessage() const;
@@ -87,8 +99,13 @@ protected:
     void startImpl(const VfsSetupParams &params) override;
 
 private:
+    /// Forwards the controller's DomainController::userDataPreserved() as preservedUserDataLocation() (once per controller).
+    void connectPreservedData(FileProvider::DomainController *controller);
+
     QPointer<FileProvider::DomainController> _controller;
     QPointer<Account> _account;
+    /// the account of the last start(), also once it is gone
+    QUuid _accountUuid;
     QString _spaceId;
     QString _filesystemRoot;
     HostState _hostState = HostState::Online;
