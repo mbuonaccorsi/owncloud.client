@@ -3,6 +3,7 @@
 
 #include "domaincontroller.h"
 #include "fileproviderhost.h"
+#include "fileproviderhost_loopback.h"
 #include "fptypes.h"
 #include "itemconversion.h"
 #include "itemstore.h"
@@ -25,6 +26,7 @@
 #include <unistd.h>
 
 #include <memory>
+#include <optional>
 
 using namespace OCC;
 using namespace OCC::FileProvider;
@@ -73,6 +75,9 @@ public:
         QString preservedPath;
         /// when set, the host tracks the domain's existence and the operations in flight
         std::shared_ptr<DomainModel> model;
+        /// what domainUserEnabled() reads (the user's switch in System Settings)
+        bool userEnabled = true;
+        QString userEnabledError;
     };
 
     FakeHost(const QString &domainId, const Config &config, QObject *parent)
@@ -123,6 +128,13 @@ public:
             }
         });
     }
+    // counted, not in calls: the domain setup sequences pinned below stay as they were
+    void domainUserEnabled(std::function<void(const QString &error, bool enabled)> completion) override
+    {
+        ++userEnabledQueries;
+        complete([this, completion] { completion(config.userEnabledError, config.userEnabledError.isEmpty() && config.userEnabled); });
+    }
+    void openProviderSettings() override { calls.append(QStringLiteral("openProviderSettings()")); }
     void connectBackend(BackendService *newBackend) override
     {
         calls.append(newBackend ? QStringLiteral("connectBackend()") : QStringLiteral("connectBackend(nullptr)"));
@@ -144,6 +156,9 @@ public:
     void disconnectDomain(const QString &reason, bool temporary) override
     {
         calls.append(QStringLiteral("disconnectDomain(%1, %2)").arg(reason, temporary ? QStringLiteral("temporary") : QStringLiteral("permanent")));
+        if (onDisconnectDomain) {
+            onDisconnectDomain();
+        }
     }
     void reconnectDomain() override { calls.append(QStringLiteral("reconnectDomain()")); }
     void signalErrorResolved(ErrorCode code) override { calls.append(QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(code))); }
@@ -168,9 +183,19 @@ public:
     int count(const QString &call) const { return calls.count(call); }
     int workingSetSignals() const { return count(QStringLiteral("signalEnumerator(%1)").arg(workingSetId())); }
 
+    /// Plays the user switching the domain on or off in System Settings (the next reading, and the change signal).
+    void switchByUser(bool enabled)
+    {
+        config.userEnabled = enabled;
+        Q_EMIT domainUserEnabledChanged(enabled);
+    }
+
     QString domainId;
     Config config;
     QStringList calls;
+    int userEnabledQueries = 0;
+    /// runs inside disconnectDomain()
+    std::function<void()> onDisconnectDomain;
     BackendService *backend = nullptr;
     QList<std::function<void()>> pending;
 
@@ -2013,15 +2038,368 @@ private Q_SLOTS:
         // no transition: nothing more
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
         QCOMPARE(_host->calls.size(), 2);
+        // signed out: the domain is disconnected (testSignOutAndSignIn)
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
         QCOMPARE(a->hostStates.last(), Vfs::HostState::SignedOut);
-        QCOMPARE(_host->calls.size(), 2);
+        QCOMPARE(_host->calls.size(), 3);
+        QCOMPARE(_host->calls.last(), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"));
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QCOMPARE(_host->calls.size(), 3);
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
         QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
         QCOMPARE(a->hostStates.size(), 6);
         // started once
         QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+    }
+
+    /// Plan §4.8, sign-out row: every Space replies NotAuthenticated (its service gets the state first), the domain is
+    /// disconnected once; the sign-in reconnects, resolves both errors and scans every Space.
+    void testSignOutAndSignIn()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        QCOMPARE(a->scans, 1);
+        QCOMPARE(b->scans, 1);
+        _host->calls.clear();
+
+        // the Space has the state when the domain goes
+        std::optional<Vfs::HostState> stateAtDisconnect;
+        _host->onDisconnectDomain = [&] { stateAtDisconnect = a->hostStates.isEmpty() ? std::nullopt : std::optional(a->hostStates.last()); };
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        // (the controller outlives the test: it shuts down with a later test's aboutToQuit)
+        _host->onDisconnectDomain = {};
+        QVERIFY(stateAtDisconnect && *stateAtDisconnect == Vfs::HostState::SignedOut);
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+        // the account's other folder: its Space gets it, the domain is disconnected already
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::SignedOut);
+        QCOMPARE(b->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
+        QCOMPARE(_host->calls.size(), 1);
+        // signing in passes Offline (connecting): the domain stays disconnected, nothing is resolved
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        QCOMPARE(_host->calls.size(), 1);
+
+        // connected
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"), QStringLiteral("reconnectDomain()"),
+                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)),
+                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        // a forced scan of every Space (b's runs once its own state is Online)
+        QCOMPARE(a->scans, 2);
+        QCOMPARE(b->scans, 2);
+        QCOMPARE(a->hostStates.last(), Vfs::HostState::Online);
+        // the other Space back online: an ordinary return, NotAuthenticated is resolved once
+        controller->setHostState(QStringLiteral("space-b"), Vfs::HostState::Online);
+        QCOMPARE(_host->count(QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))), 1);
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
+        QCOMPARE(b->scans, 2);
+        // started once each
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 1);
+        QCOMPARE(b->calls.count(QStringLiteral("start")), 1);
+
+        // signed out again: disconnected again
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        QCOMPARE(_host->count(QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")), 2);
+    }
+
+    /// Signed out at launch: the domain is set up, then disconnected; the Space starts after the sign-in.
+    void testSignedOutBeforeTheDomainIsSetUp()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        QCOMPARE(a->hostStates, QList<Vfs::HostState>({Vfs::HostState::SignedOut}));
+        QVERIFY(a->calls.isEmpty());
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("addDomain(%1)").arg(domainDisplayName(account)), QStringLiteral("domainRootPath()"),
+                QStringLiteral("reconnectDomain()"), QStringLiteral("connectBackend()"),
+                QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")}));
+        // requests into the Space that isn't started: the user must sign in
+        const StoredItem file = storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-root"), QStringLiteral("f"));
+        QVERIFY(controller->store()->upsert(file) > 0);
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::NotAuthenticated);
+        _host->calls.clear();
+
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        _host->calls.removeAll(QStringLiteral("signalEnumerator(%1)").arg(workingSetId()));
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)),
+                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(a->calls.mid(0, 1), QStringList({QStringLiteral("start")}));
+        QVERIFY(a->scans >= 1);
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+    }
+
+    /// Plan §4.8, pause row: per Space; the domain stays connected and the other Space is untouched.
+    void testPausedSpaceKeepsTheDomainConnected()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        _host->calls.clear();
+
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QCOMPARE(a->hostStates, QList<Vfs::HostState>({Vfs::HostState::Paused}));
+        QVERIFY(b->hostStates.isEmpty());
+        QVERIFY(_host->calls.isEmpty());
+        QCOMPARE(_host->backend, controller);
+        // the other Space still serves
+        QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("b-file"), QStringLiteral("space-b"), FakeSpaceService::rootId(QStringLiteral("space-b")),
+                    QStringLiteral("f")))
+            > 0);
+        QVERIFY(!itemError(controller, QStringLiteral("b-file")));
+
+        // resumed: the work that failed meanwhile is retried
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QVERIFY(!_host->calls.join(QLatin1Char(' ')).contains(QStringLiteral("disconnectDomain")));
+    }
+
+    /// The domain is switched off in System Settings when it is added: every Space reports DisabledByUser, also one attached later;
+    /// what the Spaces report meanwhile is held back. Switched on: reconnect, working set, scans, the held states.
+    void testUserDisabledThenEnabled()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        _hostConfig.userEnabled = false;
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        const auto stateOf = [&](int i) { return states.at(i).at(1).value<Vfs::BackendState>(); };
+
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        // asked once, after addDomain
+        QCOMPARE(_host->userEnabledQueries, 1);
+        QVERIFY(controller->isUserDisabled());
+        QCOMPARE(states.size(), 1);
+        QCOMPARE(states.first().at(0).toString(), QStringLiteral("space-a"));
+        QCOMPARE(stateOf(0), Vfs::BackendState::DisabledByUser);
+        QVERIFY(states.first().at(2).toString().contains(QStringLiteral("System Settings")));
+        // the attach succeeded all the same and the Space started (nothing syncs, but the store is filled)
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        QCOMPARE(_host->userEnabledQueries, 1);
+        QCOMPARE(states.size(), 2);
+        QCOMPARE(states.last().at(0).toString(), QStringLiteral("space-b"));
+        QCOMPARE(stateOf(1), Vfs::BackendState::DisabledByUser);
+
+        // held back while switched off
+        Q_EMIT a->stateChanged(Vfs::BackendState::Busy, QStringLiteral("scanning"));
+        Q_EMIT a->stateChanged(Vfs::BackendState::Offline, QStringLiteral("no route"));
+        QCOMPARE(states.size(), 2);
+        const int scansA = a->scans;
+        const int scansB = b->scans;
+        _host->calls.clear();
+
+        // switched on
+        _host->switchByUser(true);
+        QVERIFY(!controller->isUserDisabled());
+        QCOMPARE(_host->calls, QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalEnumerator(%1)").arg(workingSetId())}));
+        QCOMPARE(a->scans, scansA + 1);
+        QCOMPARE(b->scans, scansB + 1);
+        // each Space's last state: a's held one, b's none (Idle)
+        QCOMPARE(states.size(), 4);
+        QCOMPARE(states.at(2).at(0).toString(), QStringLiteral("space-a"));
+        QCOMPARE(stateOf(2), Vfs::BackendState::Offline);
+        QCOMPARE(states.at(2).at(2).toString(), QStringLiteral("no route"));
+        QCOMPARE(states.at(3).at(0).toString(), QStringLiteral("space-b"));
+        QCOMPARE(stateOf(3), Vfs::BackendState::Idle);
+        // the same reading again changes nothing
+        _host->switchByUser(true);
+        QCOMPARE(states.size(), 4);
+        QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 1);
+
+        // passed through again
+        Q_EMIT a->stateChanged(Vfs::BackendState::Idle, {});
+        QCOMPARE(states.size(), 5);
+        QCOMPARE(stateOf(4), Vfs::BackendState::Idle);
+
+        // switched off while running: every Space, and no host call
+        _host->calls.clear();
+        _host->switchByUser(false);
+        QCOMPARE(states.size(), 7);
+        QCOMPARE(stateOf(5), Vfs::BackendState::DisabledByUser);
+        QCOMPARE(stateOf(6), Vfs::BackendState::DisabledByUser);
+        QVERIFY(_host->calls.isEmpty());
+        // a detached Space is not reported when switched on again
+        controller->detachSpace(QStringLiteral("space-b"));
+        _host->switchByUser(true);
+        QCOMPARE(states.size(), 8);
+        QCOMPARE(states.last().at(0).toString(), QStringLiteral("space-a"));
+        QCOMPARE(stateOf(7), Vfs::BackendState::Idle);
+    }
+
+    /// domainUserEnabled() is asked after every successful addDomain(), never after a failed one; an error leaves the state alone.
+    void testUserEnabledIsAskedAfterEveryAddDomain()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        _hostConfig.deferred = true;
+        _hostConfig.addDomainError = QStringLiteral("no domains today");
+        auto failed = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
+        _host->releaseAll();
+        QVERIFY(!failed->ok());
+        QCOMPARE(_host->userEnabledQueries, 0);
+
+        // added: asked once the domain's root is known, and the Space attaches only after the answer (an error: set up all the same)
+        _host->config.addDomainError.clear();
+        _host->config.userEnabledError = QStringLiteral("not registered");
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
+        QVERIFY(_host->releaseOne());
+        QCOMPARE(_host->userEnabledQueries, 0);
+        QVERIFY(_host->releaseOne());
+        QCOMPARE(_host->userEnabledQueries, 1);
+        QVERIFY(!result->done());
+        QVERIFY(!_host->calls.contains(QStringLiteral("connectBackend()")));
+        _host->releaseAll();
+        QVERIFY(result->ok());
+        QVERIFY(!controller->isUserDisabled());
+        QVERIFY(states.isEmpty());
+
+        // the domain goes with its last Space and comes back: asked again, and switched off this time
+        _host->config.deferred = false;
+        controller->removeSpace(QStringLiteral("space-a"), {});
+        processDeferredDeletes();
+        QVERIFY(!controller);
+        controller = DomainController::forAccount(account);
+        _hostConfig = {};
+        _hostConfig.userEnabled = false;
+        QSignalSpy laterStates(controller, &DomainController::spaceStateChanged);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QCOMPARE(_host->userEnabledQueries, 1);
+        QVERIFY(controller->isUserDisabled());
+        QCOMPARE(laterStates.size(), 1);
+        QCOMPARE(laterStates.first().at(1).value<Vfs::BackendState>(), Vfs::BackendState::DisabledByUser);
+    }
+
+    /// A Space whose start() failed is started again when SpacesManager is ready and when it announces the Space.
+    void testSpacesReadyAndSpaceAddedRetryTheStart()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        const Error offline{ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        _serviceConfigs[QStringLiteral("space-a")].startError = offline;
+        _serviceConfigs[QStringLiteral("space-b")].startError = offline;
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 1);
+        QCOMPARE(b->calls.count(QStringLiteral("start")), 1);
+        a->config.startError = {};
+
+        // the first answer of the server, naming neither Space: ready
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-x"), QStringLiteral("\"1\"")}}));
+        QSignalSpy ready(account->spacesManager(), &GraphApi::SpacesManager::ready);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(ready.size(), 1);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(a->scans, 1);
+        QCOMPARE(b->calls.count(QStringLiteral("start")), 2);
+
+        // b appears on the server: only b is tried again
+        b->config.startError = {};
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-x"), QStringLiteral("\"1\"")}, {QStringLiteral("space-b"), QStringLiteral("\"1\"")}}));
+        QSignalSpy added(account->spacesManager(), &GraphApi::SpacesManager::spaceAdded);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(added.size(), 1);
+        QCOMPARE(b->calls.count(QStringLiteral("start")), 3);
+        QCOMPARE(b->scans, 1);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(ready.size(), 1);
+    }
+
+    /// Plan §4.8 rows (sign-out, sign-in, pause, quit, relaunch) and the System Settings switch, on the loopback host's call log.
+    void testLifecycleOnTheLoopbackHost()
+    {
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        QPointer<LoopbackFileProviderHost> loopback;
+        DomainController::setHostFactory([&](const QString &domainId, QObject *parent) -> FileProviderHost * {
+            loopback = new LoopbackFileProviderHost(domainId, dir.path(), parent);
+            return loopback.data();
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        const QString spaceA = QStringLiteral("space-a");
+        const QString spaceB = QStringLiteral("space-b");
+        QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, spaceB, QStringLiteral("B"))->ok());
+        const QString signedOut = QStringLiteral("disconnectDomain(Signed out of localhost, temporary)");
+        const QString resolvedAuth = QStringLiteral("signalErrorResolved(NotAuthenticated)");
+        const QString resolvedUnreachable = QStringLiteral("signalErrorResolved(ServerUnreachable)");
+        const QStringList setup = {QStringLiteral("addDomain(%1)").arg(domainDisplayName(account)), QStringLiteral("domainRootPath()"),
+            QStringLiteral("domainUserEnabled()"), QStringLiteral("reconnectDomain()"), QStringLiteral("connectBackend()")};
+        QCOMPARE(loopback->calls().mid(0, 5), setup);
+        loopback->clearCalls();
+
+        // sign-out: both folders push it, the domain is disconnected once
+        controller->setHostState(spaceA, Vfs::HostState::SignedOut);
+        controller->setHostState(spaceB, Vfs::HostState::SignedOut);
+        QCOMPARE(loopback->calls(), QStringList({signedOut}));
+        // sign-in
+        controller->setHostState(spaceA, Vfs::HostState::Online);
+        controller->setHostState(spaceB, Vfs::HostState::Online);
+        QCOMPARE(loopback->calls(),
+            QStringList({signedOut, QStringLiteral("reconnectDomain()"), resolvedAuth, resolvedUnreachable, QStringLiteral("reconnectDomain()"),
+                resolvedUnreachable}));
+        loopback->clearCalls();
+
+        // a paused Space: nothing reaches the system until it resumes
+        controller->setHostState(spaceA, Vfs::HostState::Paused);
+        QVERIFY(loopback->calls().isEmpty());
+        controller->setHostState(spaceA, Vfs::HostState::Online);
+        QCOMPARE(loopback->calls(), QStringList({QStringLiteral("reconnectDomain()"), resolvedUnreachable}));
+        loopback->clearCalls();
+
+        // switched off and on in System Settings
+        QVERIFY(states.isEmpty());
+        loopback->setUserEnabled(false);
+        QVERIFY(loopback->calls().isEmpty());
+        QCOMPARE(states.size(), 2);
+        QCOMPARE(states.at(0).at(1).value<Vfs::BackendState>(), Vfs::BackendState::DisabledByUser);
+        QCOMPARE(states.at(1).at(1).value<Vfs::BackendState>(), Vfs::BackendState::DisabledByUser);
+        loopback->setUserEnabled(true);
+        QCOMPARE(loopback->calls(), QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalEnumerator(%1)").arg(workingSetId())}));
+        QCOMPARE(states.size(), 4);
+        QCOMPARE(states.at(3).at(1).value<Vfs::BackendState>(), Vfs::BackendState::Idle);
+        loopback->clearCalls();
+
+        // quit: one disconnect, the merged sequence
+        QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        QCOMPARE(loopback->calls(),
+            QStringList({QStringLiteral("disconnectDomain(%1 is not running, temporary)").arg(Theme::instance()->appNameGUI()),
+                QStringLiteral("connectBackend(nullptr)")}));
+        processDeferredDeletes();
+        QVERIFY(!controller);
+
+        // relaunch while signed out: set up, reconnected, served, then disconnected for the sign-out
+        controller = DomainController::forAccount(account);
+        controller->setHostState(spaceA, Vfs::HostState::SignedOut);
+        QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+        QCOMPARE(loopback->calls(), QStringList(setup) << signedOut);
+        QVERIFY(service(spaceA)->calls.isEmpty());
+        DomainController::setHostFactory({});
     }
 
     void testSpaceStateAndScanTriggers()

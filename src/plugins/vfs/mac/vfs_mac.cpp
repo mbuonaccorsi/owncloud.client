@@ -4,6 +4,7 @@
 #include "vfs_mac.h"
 
 #include "domaincontroller.h"
+#include "fileproviderhost.h"
 
 #include "account.h"
 #include "syncfileitem.h"
@@ -43,6 +44,25 @@ void VfsMac::setHostState(HostState state)
     if (_controller && !_spaceId.isEmpty()) {
         _controller->setHostState(_spaceId, state);
     }
+}
+
+void VfsMac::openProviderSettings()
+{
+    if (!_controller || !_controller->host()) {
+        qCWarning(lcVfsMac) << "Can't show the File Provider settings: Space" << _spaceId << "isn't started";
+        return;
+    }
+    _controller->host()->openProviderSettings();
+}
+
+QString VfsMac::backendStateMessage() const
+{
+    return _backendStateMessage;
+}
+
+Vfs::HostState VfsMac::hostState() const
+{
+    return _hostState;
 }
 
 void VfsMac::stop()
@@ -134,6 +154,7 @@ void VfsMac::startImpl(const VfsSetupParams &params)
             return;
         }
         qCDebug(lcVfsMac) << "Space" << spaceId << "backend state" << state << message;
+        _backendStateMessage = message;
         Q_EMIT backendStateChanged(state);
     });
     // the state pushed before start() reaches the Space's backend when it is created

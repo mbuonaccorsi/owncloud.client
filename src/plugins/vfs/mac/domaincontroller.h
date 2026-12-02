@@ -44,8 +44,9 @@ class FileProviderHost;
  * (routing rule: spaceservice.h).
  *
  * Domain setup, on the first attach (and again after a failed one): open the store at
- * accountDataDir(uuid) + "items.db", then strictly addDomain() → domainRootPath() → reconnectDomain()
- * (undoes the temporary disconnection of the last quit) → connectBackend(this).
+ * accountDataDir(uuid) + "items.db", then strictly addDomain() → domainRootPath() → domainUserEnabled()
+ * (its error only logged) → reconnectDomain() (undoes the temporary disconnection of the last quit)
+ * → connectBackend(this).
  * The domain id is the account uuid without braces, the display name "<davDisplayName> – <url host>".
  * Attaches are served one at a time, in the order they arrive; attaches arriving while one is in flight
  * are queued, and a failed domain setup fails every attach queued at that time.
@@ -55,13 +56,28 @@ class FileProviderHost;
  * state is other than Online); until it succeeded, requests routed to the Space reply ServerUnreachable.
  * A failed start() reports the Space Offline (ServerUnreachable, NotAuthenticated) or Error
  * (spaceStateChanged()) and is tried again when the Space's host state returns to Online, on
- * SpacesManager::spaceChanged for the Space, and every startRetryInterval() while it keeps failing;
- * a start() succeeding after a failure reports Idle.
+ * SpacesManager::spaceChanged and spaceAdded for the Space, on SpacesManager::ready, and every
+ * startRetryInterval() while it keeps failing; a start() succeeding after a failure reports Idle.
  *
  * The root listing, and itemForIdentifier() of a Space root, come from the stored root row of every
  * SpaceRow, attached or not (a SpaceRow whose root row isn't stored yet is left out); detaching changes
  * nothing there, removeSpace() does. A routed request for a Space that is stored but not attached, or
  * not started, replies ServerUnreachable.
+ *
+ * Switched off by the user. Third-party domains start switched off (fileproviderhost.h, domainUserEnabled()).
+ * After every successful addDomain() the controller asks whether the user switched the domain on, and follows
+ * FileProviderHost::domainUserEnabledChanged(). While it is off, every attached Space reports DisabledByUser
+ * (spaceStateChanged()) and the states its service reports are only remembered; switching it on reconnects the
+ * domain, signals the working set, asks every Space to scan and reports each Space's remembered state again
+ * (Idle when it reported none).
+ *
+ * Host states (setHostState(), pushed per Space by Folder through VfsMac). A Space that is not Online replies to
+ * requests as its service does (ServerUnreachable; NotAuthenticated when SignedOut, also while it isn't started).
+ * The first Space going SignedOut also disconnects the domain temporarily, with "Signed out of <host>" as the reason
+ * (once the domain is set up; a domain set up while a Space is signed out is disconnected right after). The first
+ * Space back Online afterwards reconnects it, resolves NotAuthenticated and ServerUnreachable and asks every Space to
+ * scan. Any other return to Online reconnects the domain and resolves ServerUnreachable. Paused and Offline only
+ * reach the Space's service: the domain stays connected.
  *
  * hello() refuses an extension speaking another protocol version; only an extension older than the app
  * is also asked to exit (best effort: it exits by itself when it learns the app is newer), never a newer
@@ -113,13 +129,17 @@ public:
 
     /** Forwards the state to the Space's service.
      *
-     * Back to Online also reconnects the domain, resolves ServerUnreachable and starts the Space if it isn't started.
+     * SignedOut also disconnects the domain (see above). Back to Online also reconnects the domain, resolves
+     * ServerUnreachable (and NotAuthenticated after a sign-out) and starts the Space if it isn't started.
      */
     void setHostState(const QString &spaceId, Vfs::HostState state);
 
     /// How long after a failed start() the Spaces that are not started try again; at least 1 ms.
     std::chrono::milliseconds startRetryInterval() const;
     void setStartRetryInterval(std::chrono::milliseconds interval);
+
+    /// The user switched the domain off in System Settings (the last reading, false before the first).
+    bool isUserDisabled() const;
 
     /// The factory for new SpaceServices; null (the default) creates a SpaceBackend.
     static void setSpaceServiceFactory(SpaceServiceFactory factory);
@@ -206,6 +226,28 @@ private:
     void onBackendConnected();
     void onBackendDisconnected();
     void onSpaceChanged(GraphApi::Space *space);
+    /// SpacesManager::ready: starts every attached Space that isn't started or starting.
+    void onSpacesReady();
+
+    /// The domain setup after domainUserEnabled(): ready, reconnected and served; then the current attach.
+    void finishDomainSetup();
+    /// Asks the host whether the user switched the domain on (after a successful addDomain()), then runs done (unless shut down).
+    void queryUserEnabled(std::function<void()> done);
+    /// A reading of the domain's user-enabled state, from the query or the host's change signal.
+    void setUserEnabled(bool enabled);
+    /** A Space's backend state: remembered, and reported (spaceStateChanged()) unless the user switched the domain off.
+     *
+     * Every state reaching the Folder goes through here, except DisabledByUser itself.
+     */
+    void reportSpaceState(const QString &spaceId, Vfs::BackendState state, const QString &message);
+    /// Reports DisabledByUser for the Space.
+    void reportUserDisabled(const QString &spaceId);
+    /// Disconnects the domain for a sign-out, unless it is already, or not set up.
+    void disconnectForSignOut();
+    /// The host state of an attached or pending Space is SignedOut.
+    bool anySpaceSignedOut() const;
+    /// Asks every attached Space to scan (they run when started and Online).
+    void scanAllSpaces();
     /// Stops everything; disconnects the domain (temporary) when disconnectDomain is set; retires.
     void shutdown(bool disconnectDomain);
     /// Drops this controller from the registry and deletes it later.
@@ -259,6 +301,12 @@ private:
 
     QMap<QString, AttachedSpace> _attached;
     QHash<QString, Vfs::HostState> _hostStates;
+    /// The last state each attached Space reported (reportSpaceState()), reported again when the user switches the domain on.
+    QHash<QString, std::pair<Vfs::BackendState, QString>> _spaceStates;
+    /// The user switched the domain off: every Space reports DisabledByUser.
+    bool _userDisabled = false;
+    /// The domain is disconnected because a Space was signed out.
+    bool _signedOutDisconnected = false;
     /// runs retryStarts() while a start() failed
     QTimer *_startRetryTimer;
     QSet<QString> _materialized;

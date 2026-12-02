@@ -7,10 +7,13 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <optional>
+
 #include "accountmanager.h"
 #include "accountstate.h"
 #include "common/vfs.h"
 #include "configfile.h"
+#include "connectionvalidator.h"
 #include "folderman.h"
 #include "folderwatcher.h"
 #include "socketapi/socketapi.h"
@@ -125,6 +128,32 @@ int definitionsForSpace(Account *account, const QString &spaceId)
         }
     }
     return count;
+}
+
+// Plays a connection check ending with status (AccountState's own slot): Connected, NetworkError, Connecting, ...
+void validated(AccountState *accountState, ConnectionValidator::Status status)
+{
+    // no server settings fetch on Connected: a second Connected would find the first one's still running
+    accountState->setSettingUp(true);
+    QVERIFY(QMetaObject::invokeMethod(accountState, "slotConnectionValidatorResult", Qt::DirectConnection, Q_ARG(OCC::ConnectionValidator::Status, status),
+        Q_ARG(QStringList, QStringList())));
+}
+
+// The host state the folder pushed last, read from the plugin (VfsMac's hostState property)
+Vfs::HostState pushedHostState(Folder *folder)
+{
+    return folder->vfs().property("hostState").value<Vfs::HostState>();
+}
+
+// Plays the plugin's DomainController reporting a backend state for the folder's Space; it reaches the folder through VfsMac
+bool reportBackendState(Folder *folder, Vfs::BackendState state, const QString &message)
+{
+    QObject *controller = nullptr;
+    if (!QMetaObject::invokeMethod(&folder->vfs(), "domainController", Qt::DirectConnection, qReturnArg(controller)) || !controller) {
+        return false;
+    }
+    return QMetaObject::invokeMethod(controller, "spaceStateChanged", Qt::DirectConnection, Q_ARG(QString, folder->spaceId()),
+        Q_ARG(OCC::Vfs::BackendState, state), Q_ARG(QString, message));
 }
 
 void saveDefinition(Account *account, const FolderDefinition &definition)
@@ -645,6 +674,191 @@ private Q_SLOTS:
         folder->setSyncPaused(false);
         QCOMPARE(folder->syncResult().status(), SyncResult::Success);
         QVERIFY(!folder->canSync());
+    }
+
+    /// The host state follows the account and the pause; Connecting keeps the last verdict (Online at first).
+    void testHostStateFollowsAccountAndPause()
+    {
+        auto accountState = createDummyAccount();
+        // the test accounts stay Connecting
+        QCOMPARE(accountState->state(), AccountState::Connecting);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Online);
+
+        const auto expect = [&](ConnectionValidator::Status status, AccountState::State accountStateValue, Vfs::HostState hostState) {
+            validated(accountState.get(), status);
+            QCOMPARE(accountState->state(), accountStateValue);
+            QCOMPARE(pushedHostState(folder), hostState);
+        };
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+        expect(ConnectionValidator::StatusNotFound, AccountState::NetworkError, Vfs::HostState::Offline);
+        expect(ConnectionValidator::CaptivePortal, AccountState::Connecting, Vfs::HostState::Offline);
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+        expect(ConnectionValidator::CaptivePortal, AccountState::Connecting, Vfs::HostState::Online);
+        expect(ConnectionValidator::Timeout, AccountState::NetworkError, Vfs::HostState::Offline);
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+        expect(ConnectionValidator::Undefined, AccountState::Disconnected, Vfs::HostState::Offline);
+        expect(ConnectionValidator::MaintenanceMode, AccountState::MaintenanceMode, Vfs::HostState::Offline);
+        expect(ConnectionValidator::ClientUnsupported, AccountState::ConfigurationError, Vfs::HostState::Offline);
+
+        // paused wins over every account state
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+        folder->setSyncPaused(true);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Paused);
+        expect(ConnectionValidator::StatusNotFound, AccountState::NetworkError, Vfs::HostState::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+
+        // signed out, also while paused; signing in stays SignedOut until connected
+        accountState->signOutByUi();
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::SignedOut);
+        folder->setSyncPaused(true);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::SignedOut);
+        accountState->signIn();
+        QVERIFY(!accountState->isSignedOut());
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::SignedOut);
+        expect(ConnectionValidator::Connected, AccountState::Connected, Vfs::HostState::Online);
+    }
+
+    /// The host state is pushed before the vfs starts: a folder of an offline account doesn't start its Space for nothing.
+    void testHostStatePushedBeforeTheStart()
+    {
+        auto accountState = createDummyAccount();
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QVERIFY(!folder->isReady());
+        // what the plugin had when it attached the Space: this runs before the folder's own started() handler
+        std::optional<Vfs::HostState> atStart;
+        const auto connection = connect(&folder->vfs(), &Vfs::started, this, [&] { atStart = pushedHostState(folder); });
+        QTRY_VERIFY(folder->isReady());
+        disconnect(connection);
+        QVERIFY(atStart && *atStart == Vfs::HostState::Offline);
+        QCOMPARE(pushedHostState(folder), Vfs::HostState::Offline);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Idle);
+    }
+
+    /// The backend's state, mapped into the folder's sync state, under pause and unavailability.
+    void testBackendStateMapping()
+    {
+        auto accountState = createDummyAccount();
+        // offline: the real backend doesn't start, so it reports nothing on its own
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        QSignalSpy stateChanged(folder, &Folder::syncStateChange);
+
+        const auto report = [&](Vfs::BackendState state, const QString &message) { QVERIFY(reportBackendState(folder, state, message)); };
+        const auto errors = [&] { return folder->syncResult().errorStrings(); };
+
+        report(Vfs::BackendState::Busy, {});
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Busy);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        // announced although the sync result is the same
+        QCOMPARE(stateChanged.count(), 1);
+        report(Vfs::BackendState::Idle, {});
+        QCOMPARE(folder->syncResult().status(), SyncResult::Success);
+        QCOMPARE(stateChanged.count(), 2);
+        // the same again: nothing
+        report(Vfs::BackendState::Idle, {});
+        QCOMPARE(stateChanged.count(), 2);
+
+        report(Vfs::BackendState::Offline, QStringLiteral("no route to host"));
+        QCOMPARE(folder->syncResult().status(), SyncResult::Offline);
+        QCOMPARE(errors(), QStringList({QStringLiteral("no route to host")}));
+        report(Vfs::BackendState::Offline, {});
+        QCOMPARE(folder->syncResult().status(), SyncResult::Offline);
+        QCOMPARE(errors(), QStringList({QStringLiteral("The server is not reachable")}));
+
+        report(Vfs::BackendState::Error, QStringLiteral("broken"));
+        QCOMPARE(folder->syncResult().status(), SyncResult::Error);
+        QCOMPARE(errors(), QStringList({QStringLiteral("broken")}));
+        // a new message alone is announced
+        const int before = stateChanged.count();
+        report(Vfs::BackendState::Error, QStringLiteral("worse"));
+        QCOMPARE(errors(), QStringList({QStringLiteral("worse")}));
+        QCOMPARE(stateChanged.count(), before + 1);
+
+        report(Vfs::BackendState::DisabledByUser, QStringLiteral("switched off, says the plugin"));
+        QCOMPARE(folder->backendState(), Vfs::BackendState::DisabledByUser);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Error);
+        QCOMPARE(errors(), QStringList({QStringLiteral("Switched off in System Settings")}));
+
+        // pause wins, and the backend state still changes underneath (announced)
+        folder->setSyncPaused(true);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        QVERIFY(errors().isEmpty());
+        const int paused = stateChanged.count();
+        report(Vfs::BackendState::Idle, {});
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Idle);
+        QCOMPARE(stateChanged.count(), paused + 1);
+        report(Vfs::BackendState::DisabledByUser, {});
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
+        folder->setSyncPaused(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Error);
+        QCOMPARE(errors(), QStringList({QStringLiteral("Switched off in System Settings")}));
+
+        // unavailability wins too
+        folder->setAvailable(false);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+        report(Vfs::BackendState::Idle, {});
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+        report(Vfs::BackendState::Offline, QStringLiteral("gone"));
+        QCOMPARE(folder->syncResult().status(), SyncResult::Unavailable);
+        // (setAvailable(true) only applies while the space is known)
+    }
+
+    /// A vfs that failed to start keeps its setup error whatever the backend reports.
+    void testBackendStateKeepsTheSetupError()
+    {
+        auto accountState = createDummyAccount();
+        const QByteArray root = qgetenv(testRootEnv);
+        qunsetenv(testRootEnv);
+        auto restoreRoot = qScopeGuard([root] { qputenv(testRootEnv, root); });
+
+        Folder *folder = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Broken"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->hasSetupError());
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::Idle);
+        QCOMPARE(folder->syncResult().status(), SyncResult::SetupError);
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
+        QCOMPARE(folder->syncResult().status(), SyncResult::SetupError);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::DisabledByUser);
+    }
+
+    /// Classic folders: no host state is pushed and the backend signal changes nothing.
+    void testClassicFolderIgnoresHostAndBackendState()
+    {
+        auto accountState = createDummyAccount();
+        FolderMan *folderMan = TestUtils::folderMan();
+        auto dir = TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+        Folder *folder = folderMan->addFolder(accountState.get(), TestUtils::createDummyFolderDefinition(accountState->account(), dir.path()));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+
+        // no connection from the account's state to the folder (a FP folder has one)
+        QVERIFY(!QObject::disconnect(accountState.get(), &AccountState::stateChanged, folder, nullptr));
+        QVERIFY(!QObject::disconnect(&folder->vfs(), &Vfs::backendStateChanged, folder, nullptr));
+        Folder *fileProvider = addFileProviderFolder(accountState.get(), QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("Personal"));
+        QVERIFY(fileProvider);
+        QVERIFY(QObject::disconnect(accountState.get(), &AccountState::stateChanged, fileProvider, nullptr));
+
+        const auto status = folder->syncResult().status();
+        Q_EMIT folder->vfs().backendStateChanged(Vfs::BackendState::DisabledByUser);
+        QCOMPARE(folder->syncResult().status(), status);
+        QCOMPARE(folder->backendState(), Vfs::BackendState::Idle);
+        folder->setSyncPaused(true);
+        validated(accountState.get(), ConnectionValidator::StatusNotFound);
+        QCOMPARE(folder->syncResult().status(), SyncResult::Paused);
     }
 
     void testSetupErrorIsKept()
