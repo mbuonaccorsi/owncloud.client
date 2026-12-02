@@ -432,15 +432,18 @@ public:
     /// The invariant: never two live rows with the same (parent, name). Lists the offending "parent/name"s.
     QStringList duplicateNames()
     {
-        QSet<QString> seen;
-        QStringList duplicates;
+        QHash<QString, QStringList> byName;
         for (const auto &row : store.workingSet({}, -1)) {
-            const QString key = row.parentId + QLatin1Char('/') + row.name;
-            if (seen.contains(key)) {
-                duplicates.append(key);
-            }
-            seen.insert(key);
+            byName[row.parentId + QLatin1Char('/') + row.name].append(row.id);
         }
+        QStringList duplicates;
+        for (auto it = byName.cbegin(); it != byName.cend(); ++it) {
+            if (it.value().size() > 1) {
+                // the ids of the rows too: which two share the name is what a trace is read for
+                duplicates.append(it.key() + QStringLiteral(" (") + it.value().join(QLatin1Char(' ')) + QLatin1Char(')'));
+            }
+        }
+        duplicates.sort();
         return duplicates;
     }
 
@@ -588,6 +591,9 @@ public:
         int completions = 0;
         /// the system believes the local content is on the server
         bool believedUploaded = false;
+        /// a modifyItem with contents, as the last launch found the store: the item tombstoned, and the request
+        /// routed to its Space by DomainController::modifyItem() (see routeModify())
+        bool editOfTombstoned = false;
         QString lastError;
     };
 
@@ -1285,6 +1291,7 @@ private:
             }
         }
         for (const auto &doomedId : doomed) {
+            trace(QStringLiteral("  the system drops %1").arg(doomedId));
             _replica.erase(doomedId);
         }
     }
@@ -1298,9 +1305,11 @@ private:
                 return;
             }
             for (const auto &row : batch.updated) {
+                trace(QStringLiteral("  feed: %1 %2/%3 size %4 etag %5").arg(row.id, row.parentId, row.name).arg(row.size).arg(row.etag));
                 _replica[row.id] = toItem(row, true);
             }
             for (const auto &id : batch.deletedIds) {
+                trace(QStringLiteral("  feed: %1 deleted").arg(id));
                 _replica.erase(id);
             }
             _anchor = batch.newAnchor;
@@ -1577,9 +1586,46 @@ private:
         } else if (op.deletes) {
             _space.backend->deleteItem(op.itemId, op.base, op.options, [this, &op](const Error &error) { onDeleteDone(op, error); });
         } else {
+            if (op.hasContents && !routeModify(op, fd)) {
+                return;
+            }
             _space.backend->modifyItem(op.item, op.base, op.fields, fd, op.options, op.transferId,
                 [this, &op, fd](const Error &error, const Item &item, quint64 remaining, bool fetch) { onWriteDone(op, fd, error, item, remaining, fetch); });
         }
+    }
+
+    /** What DomainController::modifyItem() does with an edit before its Space sees it, with the same store: an item the
+     * store has live goes to its Space as it is; a tombstoned file (not a folder, not a Space root) with contents and a
+     * descriptor goes to its Space when the folder it is in (the new one if the request moves it) is live in that Space;
+     * everything else is answered NoSuchItem naming the item, without the Space. Returns false when it answered.
+     */
+    bool routeModify(Op &op, int fd)
+    {
+        op.editOfTombstoned = false;
+        if (_space.store.item(op.itemId)) {
+            return true;
+        }
+        const auto deleted = _space.store.item(op.itemId, /*includeDeleted=*/true);
+        if (deleted && !deleted->isDir && deleted->parentId != rootContainerId()) {
+            const QString parentId = (op.fields & ItemField::ParentItemIdentifier) ? op.parentId : deleted->parentId;
+            if (_space.store.spaceIdFor(parentId) == deleted->spaceId) {
+                op.editOfTombstoned = true;
+                ++_stats["edit-of-tombstoned-routed"];
+                trace(QStringLiteral("  routed to the Space: %1 is tombstoned, its folder %2 is live").arg(op.itemId, parentId));
+                return true;
+            }
+        }
+        ++_stats["edit-of-tombstoned-not-routed"];
+        trace(QStringLiteral("  DomainController: NoSuchItem %1 (tombstoned or unknown, no live folder for it)").arg(op.itemId));
+        // the controller closes the descriptor with its answer, and the Space is not asked
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        Error error{ErrorCode::NoSuchItem, QStringLiteral("No such item"), {}};
+        error.missingId = op.itemId;
+        // answered at once, as DomainController::fail() does
+        onWriteDone(op, fd, error, {}, 0, false);
+        return false;
     }
 
     void release(Op &op)
@@ -1603,7 +1649,24 @@ private:
         switch (error.code) {
         case ErrorCode::NoSuchItem: {
             const QString missing = error.missingId.isEmpty() ? (op.create ? op.parentId : op.itemId) : error.missingId;
-            if (const auto path = serverPathOf(missing)) {
+            const bool editOfItem = !op.create && !op.deletes && op.hasContents && missing == op.itemId;
+            if (editOfItem && op.editOfTombstoned) {
+                // the invariant of W4-I: an edit with contents to a tombstoned file whose folder is live is saved (as a new file,
+                // adopted, or as a conflict copy), never dropped with NoSuchItem. The one NoSuchItem naming the file that
+                // is right: a folder took its name on the server, and the content is in the copy next to it.
+                if (!_everWritten.contains(op.token)) {
+                    _violations.append(QStringLiteral("op %1 (%2): an edit of the tombstoned %3, whose folder is live, was answered NoSuchItem, and its content is on no server file")
+                                           .arg(op.number)
+                                           .arg(describe(op), missing));
+                } else {
+                    ++_stats["edit-of-tombstoned-saved-then-no-such-item"];
+                }
+            } else if (editOfItem && !_everWritten.contains(op.token) && _space.store.item(op.parentId) && _space.store.relativePath(op.parentId)) {
+                // the item was live when the edit started and a scan tombstoned it while the edit was on its way (the Space
+                // looks up the item's path again after each server answer): its folder is live, yet the edit is dropped
+                knownLimit(QStringLiteral("known-no-such-item-for-an-edit-whose-item-was-tombstoned-in-flight"),
+                    QStringLiteral("op %1 (%2): NoSuchItem names %3, whose folder %4 is live").arg(op.number).arg(describe(op), missing, op.parentId));
+            } else if (const auto path = serverPathOf(missing)) {
                 // moved on the server, to a folder nobody listed (the scanner can only see that it left) or since the last scan
                 knownLimit(inListedFolders(*path) ? QStringLiteral("known-no-such-item-for-an-item-moved-since-the-scan")
                                                   : QStringLiteral("known-no-such-item-for-an-item-moved-into-an-unlisted-folder"),
@@ -1725,6 +1788,9 @@ private:
             return;
         }
         ++_stats[QStringLiteral("ok-%1%2").arg(op.create ? "create" : "modify").arg(shouldFetch ? "-fetch" : "")];
+        if (op.editOfTombstoned) {
+            ++_stats[item.id == op.itemId ? "edit-of-tombstoned-saved-in-place" : shouldFetch ? "edit-of-tombstoned-saved-as-copy" : "edit-of-tombstoned-saved-as-new-file"];
+        }
         checkReply(op, item, shouldFetch);
         if (!_failure.isEmpty()) {
             op.inFlight = false;
@@ -1763,6 +1829,7 @@ private:
             }
             op.inFlight = false;
             op.finished = true;
+            trace(QStringLiteral("  fetch of op %1 done: %2 %3 size %4 etag %5").arg(op.number).arg(static_cast<int>(error.code)).arg(item.id).arg(item.size).arg(QString::fromUtf8(item.contentVersion)));
             if (error) {
                 // the feed brings the row, a later download the content
                 ++_stats["fetch-failed"];
@@ -1822,6 +1889,9 @@ private:
     {
         const auto rows = _space.store.workingSet({}, -1);
         if (const auto duplicates = _space.duplicateNames(); !duplicates.isEmpty()) {
+            for (const auto &row : rows) {
+                trace(QStringLiteral("  store: %1 %2/%3 etag %4 size %5").arg(row.id, row.parentId, row.name, row.etag).arg(row.size));
+            }
             fail(QStringLiteral("two live rows share a name: ") + duplicates.join(QLatin1Char(',')));
         }
         QSet<QString> ids;
@@ -2019,6 +2089,12 @@ private:
             known[*path] = {id, item.isDir, item.isDir ? 0 : item.size};
         }
         if (known != tree) {
+            for (const auto &[id, item] : _replica) {
+                trace(QStringLiteral("  system: %1 %2/%3 size %4").arg(id, item.parentId, item.name).arg(item.size));
+            }
+            for (const auto &row : _space.store.workingSet({}, -1)) {
+                trace(QStringLiteral("  store: %1 %2/%3 size %4 etag %5").arg(row.id, row.parentId, row.name).arg(row.size).arg(row.etag));
+            }
             fail(QStringLiteral("what the system has is not the server's tree: ") + diff(known, tree));
         }
     }
@@ -3599,6 +3675,67 @@ private Q_SLOTS:
         QCOMPARE(kept->name, QStringLiteral("a1"));
         QVERIFY(space.store.item(outcome->item.id));
         QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** DEFECT, pinned as it is: the row kept alive by testEditOfDeletedKeepsARowRevivedMeanwhile() is never announced again.
+     *
+     * The reply names the edit's new file; the system merges the item it had (the old id, which it learned at its new place
+     * from the listing of B, before the reply) into the new one, so the old id is gone from the system. The store keeps the old
+     * id live, and nothing touches its row afterwards: the change feed carries only the new file. The system never learns of
+     * the moved file again, until its row changes by chance. The model (testModelBasedWrites) ends with "what the system has is
+     * not the server's tree: missing <path>" (and sometimes with two live rows of one name) in about one run in 200 because of it.
+     * When this is fixed (the kept row announced again, e.g. upserted), flip the last two checks.
+     */
+    void testKnownKeptRowIsNotAnnouncedAfterTheEditMergedItAway()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString b = space.idOf(QStringLiteral("B"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const Item edited = space.stored(a1);
+        const ItemVersion base = space.versionOfStored(a1);
+        space.remote().rename(QStringLiteral("A/a1"), QStringLiteral("B/a1"));
+        QVERIFY(space.scan());
+        QVERIFY(!space.store.item(a1));
+
+        bool held = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!held && getFilePathFromUrl(request.url()) == QStringLiteral("A") && request.rawHeader("Depth") == "0") {
+                held = true;
+                return delayedPropfind(fakeAm(space.account()), op, request, 500ms);
+            }
+            return nullptr;
+        });
+        const auto outcome = space.requestModify(edited, base, ItemField::Contents, space.newSource(QByteArray(6, 'E')));
+        QTRY_VERIFY(held);
+        const auto listedB = space.enumerateAll(b);
+        QVERIFY(std::any_of(listedB.cbegin(), listedB.cend(), [&](const Item &item) { return item.id == a1; }));
+        // the system has heard of the old id at B/a1 by now
+        const QByteArray anchor = space.store.currentAnchor();
+        QTRY_COMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        const QString newId = outcome->item.id;
+        QVERIFY(newId != a1);
+        QVERIFY(space.store.item(a1));
+
+        QStringList announced;
+        QStringList removed;
+        for (auto batch = space.store.changesSince(anchor, 100);; batch = space.store.changesSince(batch.newAnchor, 100)) {
+            QVERIFY(!batch.expired);
+            for (const auto &row : batch.updated) {
+                announced.append(row.id);
+            }
+            removed += batch.deletedIds;
+            if (!batch.moreComing) {
+                break;
+            }
+        }
+        // the new file is there for the system to merge into ...
+        QVERIFY(space.store.item(newId));
+        // ... and the old id, which it merged away and which the server still has at B/a1, is neither re-announced nor deleted
+        QVERIFY2(!announced.contains(a1), "fixed: the kept row is announced again; make this the requirement");
+        QVERIFY(!removed.contains(a1));
     }
 
     /// A tombstoned file without contents to save, or whose folder is gone too: NoSuchItem, and nothing reaches the server.
@@ -5579,6 +5716,19 @@ private Q_SLOTS:
             QTextStream(stderr) << "MODEL " << model.summary() << Qt::endl;
         }
         QVERIFY2(model.failure().isEmpty(), qPrintable(model.failure()));
+
+        // the runs together must have exercised the routing of edits of tombstoned files, or the invariant checked nothing
+        static int runs = 0;
+        static int routed = 0;
+        static int saved = 0;
+        ++runs;
+        routed += model.stat("edit-of-tombstoned-routed");
+        saved += model.stat("edit-of-tombstoned-saved-in-place") + model.stat("edit-of-tombstoned-saved-as-copy") + model.stat("edit-of-tombstoned-saved-as-new-file");
+        const int wide = qEnvironmentVariableIntValue("FP_WRITE_MODEL_SEEDS");
+        if (runs == 2 * (wide > 0 ? wide : 16) && !qEnvironmentVariableIsSet("FP_WRITE_MODEL_ITERATIONS")) {
+            QVERIFY2(routed > 0, "no run issued an edit of a tombstoned file that was routed to its Space");
+            QVERIFY2(saved > 0, "no edit of a tombstoned file was saved");
+        }
     }
 };
 

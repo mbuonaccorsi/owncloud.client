@@ -227,6 +227,8 @@ public:
         bool deferAction = false;
         /// stop() leaves a pending start() pending, as a service that ignores the contract would: finishStart() answers it late
         bool keepStartOnStop = false;
+        /// setHostState() to a state other than Online ends a pending start() with ServerUnreachable at once, as SpaceBackend does
+        bool endStartWhenLeavingOnline = false;
     };
 
     FakeSpaceService(const SpaceRow &row, ItemStore *store, const Config &config, QObject *parent)
@@ -288,7 +290,15 @@ public:
         }
     }
     void requestScan() override { ++scans; }
-    void setHostState(Vfs::HostState state) override { hostStates.append(state); }
+    void setHostState(Vfs::HostState state) override
+    {
+        hostStates.append(state);
+        if (config.endStartWhenLeavingOnline && state != Vfs::HostState::Online) {
+            if (auto completion = std::exchange(pendingStart, {})) {
+                completion({ErrorCode::ServerUnreachable, QStringLiteral("the host is not online"), {}}, {});
+            }
+        }
+    }
     QString spaceId() const override { return row.spaceId; }
     bool writable() const override { return config.writable; }
 
@@ -1068,6 +1078,69 @@ private Q_SLOTS:
         QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
         QCOMPARE(a->scans, 1);
         QCOMPARE(states.count(), 0);
+    }
+
+    /** A start() the service ends because the host state left Online is no failure of the Space: nothing is reported, no timer
+     * is armed for it, the start runs again when Online returns. A genuine failure while Online is reported and retried.
+     */
+    void testStartInterruptedByTheHostStateIsNotAFailure()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        const QString id = QStringLiteral("space-a");
+        _serviceConfigs[id].deferStart = true;
+        _serviceConfigs[id].endStartWhenLeavingOnline = true;
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        QVERIFY(attach(controller, account, id, QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(id);
+        const auto starts = [&] { return a->calls.count(QStringLiteral("start")); };
+        QCOMPARE(starts(), 1);
+
+        // every way of leaving Online ends the pending start; none is reported or retried by the timer, each Online starts it again
+        int expectedStarts = 1;
+        for (const auto state : {Vfs::HostState::Offline, Vfs::HostState::Paused, Vfs::HostState::SignedOut}) {
+            controller->setHostState(id, state);
+            QVERIFY(!a->pendingStart);
+            QTest::qWait(60);
+            QCOMPARE(starts(), expectedStarts);
+            QCOMPARE(states.count(), 0);
+            controller->setHostState(id, Vfs::HostState::Online);
+            QCOMPARE(starts(), ++expectedStarts);
+            QVERIFY(a->pendingStart);
+        }
+        // it finishes: started and scanned, and nothing was ever reported
+        a->config.startError = {};
+        a->finishStart();
+        QVERIFY(a->scans >= 1);
+        QCOMPARE(states.count(), 0);
+        QTest::qWait(60);
+        QCOMPARE(starts(), expectedStarts);
+
+        // a genuine failure while Online is reported, and the timer retries it
+        a->calls.clear();
+        controller->detachSpace(id);
+        processDeferredDeletes();
+        QVERIFY(attach(controller, account, id, QStringLiteral("A"))->ok());
+        a = service(id);
+        a->config.startError = {ErrorCode::CannotSynchronize, QStringLiteral("broken"), {}};
+        a->finishStart();
+        QCOMPARE(states.count(), 1);
+        QCOMPARE(states.last().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Error);
+        QCOMPARE(states.last().at(2).toString(), QStringLiteral("broken"));
+        QTRY_COMPARE(a->calls.count(QStringLiteral("start")), 2);
+        // its retry is interrupted: not reported again, and Online brings the next attempt (which, succeeding, reports Idle)
+        controller->setHostState(id, Vfs::HostState::Paused);
+        QCOMPARE(states.count(), 1);
+        QTest::qWait(60);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        controller->setHostState(id, Vfs::HostState::Online);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 3);
+        a->config.startError = {};
+        a->finishStart();
+        QCOMPARE(states.count(), 2);
+        QCOMPARE(states.last().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Idle);
     }
 
     void testSpaceChangedRetriesTheStart()
@@ -2954,6 +3027,47 @@ private Q_SLOTS:
         QCOMPARE(materialized(), QStringList({QStringLiteral("f1"), QStringLiteral("f2")}));
     }
 
+    /** The batches of one connection's set are one set, however the host's connected signal falls between them, and a lost
+     * connection (not only a new hello) drops what an earlier one left.
+     */
+    void testMaterializedSetAcrossBatchesWithLateConnectedSignals()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        for (const auto &id : {QStringLiteral("f1"), QStringLiteral("f2"), QStringLiteral("f3"), QStringLiteral("f4")}) {
+            QVERIFY(store->upsert(storedItem(id, QStringLiteral("space-a"), rootA, id)) > 0);
+        }
+        const QString domainId = account->uuid().toString(QUuid::WithoutBraces);
+        const auto materialized = [&] {
+            auto ids = store->materializedDescendants(rootA);
+            ids.sort();
+            return ids;
+        };
+        const auto hello = [&] {
+            bool accepted = false;
+            controller->hello(DomainController::protocolVersion, domainId, [&](const Error &, bool ok, const QString &) { accepted = ok; });
+            return accepted;
+        };
+
+        QVERIFY(hello());
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        Q_EMIT _host->backendConnected();
+        controller->materializedItemsChanged({QStringLiteral("f2")}, false, [] { });
+        Q_EMIT _host->backendConnected();
+        controller->materializedItemsChanged({QStringLiteral("f3")}, true, [] { });
+        QCOMPARE(materialized(), QStringList({QStringLiteral("f1"), QStringLiteral("f2"), QStringLiteral("f3")}));
+
+        // the connection is lost with a set half sent: the next connection's set stands alone, hello or not
+        controller->materializedItemsChanged({QStringLiteral("f1")}, false, [] { });
+        Q_EMIT _host->backendDisconnected();
+        controller->materializedItemsChanged({QStringLiteral("f4")}, true, [] { });
+        QCOMPARE(materialized(), QStringList({QStringLiteral("f4")}));
+    }
+
     // Randomised sequences
 
     void testLifecycleSequences_data()
@@ -3075,6 +3189,27 @@ private Q_SLOTS:
         QVERIFY(okSeeds && okBase);
         for (quint32 seed = base; seed < base + static_cast<quint32>(seeds); ++seed) {
             runModelSequence(seed);
+            if (QTest::currentTestFailed()) {
+                qWarning() << "failed with seed" << seed << "(OCFP_MODEL_SEEDS=1 OCFP_MODEL_SEED_BASE=" << seed << ")";
+                return;
+            }
+            cleanup();
+            init();
+        }
+    }
+
+    /** A start() that the service ends because the Space's host state left Online (a pause, a sign-out, the account going
+     * offline, the folder's removal) is no failure of the Space: nothing is reported, no retry is armed for it, and the start
+     * runs again when the host state is Online again. A genuine failure while Online is reported and retried, as before.
+     * Random sequences over two Spaces whose start() waits, against a model of that rule.
+     * OCFP_MODEL_SEEDS (default 30) seeds from OCFP_MODEL_SEED_BASE (default 1).
+     */
+    void testInterruptedStartModelSequences()
+    {
+        const int seeds = std::max(1, qEnvironmentVariable("OCFP_MODEL_SEEDS", QStringLiteral("30")).toInt());
+        const quint32 base = qEnvironmentVariable("OCFP_MODEL_SEED_BASE", QStringLiteral("1")).toUInt();
+        for (quint32 seed = base; seed < base + static_cast<quint32>(seeds); ++seed) {
+            runInterruptedStartSequence(seed);
             if (QTest::currentTestFailed()) {
                 qWarning() << "failed with seed" << seed << "(OCFP_MODEL_SEEDS=1 OCFP_MODEL_SEED_BASE=" << seed << ")";
                 return;
@@ -4015,6 +4150,201 @@ private:
             const QStringList heardLast = _host ? connectionCalls(_host->calls).mid(std::max<qsizetype>(0, connectionCalls(_host->calls).size() - 8)) : QStringList();
             QFAIL(qPrintable(context + QStringLiteral(": ") + problem + QStringLiteral("\n  ") + tail.join(QStringLiteral("\n  ")) + QStringLiteral("\n  host: ")
                 + heardLast.join(QStringLiteral(" | "))));
+        }
+        processDeferredDeletes();
+    }
+
+    void runInterruptedStartSequence(quint32 seed)
+    {
+        using HS = Vfs::HostState;
+        using BS = Vfs::BackendState;
+        QRandomGenerator rng(seed);
+        const QString context = QStringLiteral("seed %1").arg(seed);
+        const QStringList spaces = {QStringLiteral("space-a"), QStringLiteral("space-b")};
+        for (const auto &id : spaces) {
+            _serviceConfigs[id].deferStart = true;
+            _serviceConfigs[id].endStartWhenLeavingOnline = true;
+        }
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        _host = nullptr;
+        DomainController *controller = DomainController::forAccount(account);
+        const auto retryInterval = std::chrono::milliseconds(3);
+        controller->setStartRetryInterval(retryInterval);
+        using Report = std::pair<QString, std::pair<BS, QString>>;
+        QList<Report> reports;
+        connect(controller, &DomainController::spaceStateChanged, this,
+            [&reports](const QString &spaceId, Vfs::BackendState state, const QString &message) { reports.append({spaceId, {state, message}}); });
+
+        // --- the model
+        struct SpaceModel
+        {
+            HS host = HS::Online;
+            bool starting = false;
+            bool started = false;
+            bool failed = false;
+            int starts = 0;
+        };
+        QHash<QString, SpaceModel> model;
+        bool timerArmed = false;
+        QList<Report> expected;
+        QStringList trace;
+        QString problem;
+        const auto fail = [&](const QString &what) {
+            if (problem.isEmpty()) {
+                problem = what;
+            }
+        };
+        const auto tryStart = [&](const QString &id) {
+            SpaceModel &m = model[id];
+            if (m.host == HS::Online && !m.started && !m.starting) {
+                m.starting = true;
+                ++m.starts;
+            }
+        };
+        const auto startsMatch = [&] {
+            return std::all_of(spaces.cbegin(), spaces.cend(), [&](const QString &other) { return service(other)->calls.count(QStringLiteral("start")) == model[other].starts; });
+        };
+        const auto describe = [](const QList<Report> &list) {
+            QStringList parts;
+            for (const auto &[id, report] : list) {
+                parts.append(QStringLiteral("%1=%2(%3)").arg(id).arg(static_cast<int>(report.first)).arg(report.second));
+            }
+            return parts.join(QLatin1Char(' '));
+        };
+
+        for (const auto &id : spaces) {
+            model[id] = {};
+            QVERIFY(attach(controller, account, id, id)->ok());
+            tryStart(id);
+        }
+
+        const HS hostStates[] = {HS::Online, HS::Online, HS::Offline, HS::SignedOut, HS::Paused};
+        for (int step = 0; step < 60 && problem.isEmpty(); ++step) {
+            reports.clear();
+            expected.clear();
+            const int dice = rng.bounded(100);
+            const QString id = spaces.at(rng.bounded(spaces.size()));
+            SpaceModel &m = model[id];
+            if (dice < 40) {
+                const HS state = hostStates[rng.bounded(5)];
+                trace.append(QStringLiteral("%1: %2 host state %3").arg(step).arg(id).arg(static_cast<int>(state)));
+                const bool changed = state != m.host;
+                m.host = state;
+                if (state != HS::Online) {
+                    // the service ends what is in flight: not a failure, nothing reported
+                    m.starting = false;
+                } else if (changed) {
+                    tryStart(id);
+                }
+                controller->setHostState(id, state);
+            } else if (dice < 62) {
+                // a pending start ends well
+                if (!m.starting) {
+                    trace.append(QStringLiteral("%1: %2 (no start to finish)").arg(step).arg(id));
+                    continue;
+                }
+                trace.append(QStringLiteral("%1: %2 start succeeds").arg(step).arg(id));
+                m.starting = false;
+                m.started = true;
+                if (std::exchange(m.failed, false)) {
+                    expected.append({id, {BS::Idle, QString()}});
+                }
+                service(id)->config.startError = {};
+                service(id)->finishStart();
+            } else if (dice < 80) {
+                // a genuine failure, while Online
+                if (!m.starting) {
+                    trace.append(QStringLiteral("%1: %2 (no start to fail)").arg(step).arg(id));
+                    continue;
+                }
+                const ErrorCode codes[] = {ErrorCode::ServerUnreachable, ErrorCode::NotAuthenticated, ErrorCode::CannotSynchronize};
+                const ErrorCode code = codes[rng.bounded(3)];
+                trace.append(QStringLiteral("%1: %2 start fails with %3 while Online").arg(step).arg(id).arg(static_cast<int>(code)));
+                m.starting = false;
+                m.failed = true;
+                timerArmed = true;
+                expected.append({id, {code == ErrorCode::CannotSynchronize ? BS::Error : BS::Offline, QStringLiteral("it failed at step %1").arg(step)}});
+                service(id)->config.startError = {code, QStringLiteral("it failed at step %1").arg(step), {}};
+                service(id)->finishStart();
+            } else {
+                // the retry timer runs out: every failed Space that is Online starts again
+                trace.append(QStringLiteral("%1: wait for the retry timer%2").arg(step).arg(timerArmed ? QString() : QStringLiteral(" (not armed)")));
+                if (timerArmed) {
+                    timerArmed = false;
+                    for (const auto &other : spaces) {
+                        if (model[other].failed && !model[other].starting) {
+                            tryStart(other);
+                        }
+                    }
+                    QTest::qWaitFor(startsMatch, 2000);
+                } else {
+                    // nothing is to start: the timer is not running (and a start nobody asked for would show)
+                    QTest::qWait(10);
+                }
+            }
+
+            // a retry that failed again re-arms the timer (within the timer's own run, not in a step of the model): the failed
+            // starts the timer runs are finished by later steps of the model like any other start
+            for (const auto &other : spaces) {
+                const SpaceModel &om = model[other];
+                const auto *svc = service(other);
+                if (static_cast<int>(svc->calls.count(QStringLiteral("start"))) != om.starts) {
+                    fail(QStringLiteral("step %1: %2 was started %3 times, expected %4").arg(step).arg(other).arg(svc->calls.count(QStringLiteral("start"))).arg(om.starts));
+                }
+                if (svc->pendingStart && !om.starting) {
+                    fail(QStringLiteral("step %1: %2 has a start under way, the model has none").arg(step).arg(other));
+                }
+                if (!svc->pendingStart && om.starting) {
+                    fail(QStringLiteral("step %1: %2 has no start under way, the model has one").arg(step).arg(other));
+                }
+            }
+            if (reports != expected) {
+                fail(QStringLiteral("step %1: reported [%2], expected [%3]").arg(step).arg(describe(reports), describe(expected)));
+            }
+        }
+        if (!problem.isEmpty()) {
+            QFAIL(qPrintable(context + QStringLiteral(": ") + problem + QStringLiteral("\n  ") + trace.mid(std::max<qsizetype>(0, trace.size() - 14)).join(QStringLiteral("\n  "))));
+        }
+        // every Space that is Online ends up started, by the next Online or by the retry timer
+        for (const auto &id : spaces) {
+            SpaceModel &m = model[id];
+            if (m.host != HS::Online) {
+                controller->setHostState(id, HS::Online);
+                m.host = HS::Online;
+                tryStart(id);
+            }
+        }
+        for (int round = 0; round < 8; ++round) {
+            bool any = false;
+            for (const auto &id : spaces) {
+                if (model[id].starting) {
+                    any = true;
+                    model[id].starting = false;
+                    model[id].started = true;
+                    model[id].failed = false;
+                    service(id)->config.startError = {};
+                    service(id)->finishStart();
+                }
+            }
+            if (timerArmed) {
+                // a failed Space is started by the timer
+                any = true;
+                timerArmed = false;
+                for (const auto &id : spaces) {
+                    if (model[id].failed && !model[id].starting) {
+                        tryStart(id);
+                    }
+                }
+                QTest::qWaitFor(startsMatch, 2000);
+            }
+            if (!any) {
+                break;
+            }
+        }
+        for (const auto &id : spaces) {
+            QVERIFY2(model[id].started, qPrintable(context + QStringLiteral(": ") + id + QStringLiteral(" is not started at the end")));
+            QVERIFY2(service(id)->calls.count(QStringLiteral("start")) >= 1, qPrintable(context));
         }
         processDeferredDeletes();
     }
