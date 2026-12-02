@@ -105,8 +105,13 @@ class TransferManager;
  *   the base → DeletionRejected with the stored item; else DELETE with If-Match: <stored etag>, a
  *   412 lists it: content still the base's → DELETE again with the new etag (once), else
  *   DeletionRejected with the server's item. A directory without Recursive: live stored children,
- *   or children in a depth-1 listing → DirectoryNotEmpty; else DELETE without If-Match. 404 is
- *   success; success tombstones the subtree.
+ *   or children in a depth-1 listing → DirectoryNotEmpty; else DELETE with If-Match: <its etag>.
+ *   A recursive one: listed first; another id there → CannotSynchronize; its stored etag →
+ *   DELETE with If-Match; another etag (maybe our own writes inside) → a read-only depth-1 walk
+ *   (at most DefaultMaxDeleteWalkFolders folders and DefaultMaxDeleteWalkEntries entries) in which
+ *   every entry must have a live row with its id, parent, name, type and, for files, content
+ *   version; then DELETE with If-Match: <the walked etag>. Anything else, and a 412 on a folder →
+ *   DeletionRejected with the stored folder, and a scan. 404 is success; success tombstones the subtree.
  * - performAction(): Unsupported (pinning is Wave 5).
  * - Status mapping beyond TransferManager's: 507 → InsufficientQuota, 403 → NotPermitted.
  */
@@ -157,6 +162,11 @@ public:
     /// Items per enumerateItems page; at least 1.
     void setPageSize(int pageSize);
     int pageSize() const { return _pageSize; }
+
+    /// The bounds of the check before a recursive delete of a changed folder (see deleteItem() above), for tests.
+    void setDeleteWalkLimits(int maxFolders, int maxEntries);
+    static constexpr int DefaultMaxDeleteWalkFolders = 200;
+    static constexpr int DefaultMaxDeleteWalkEntries = 5000;
 
     /// The transfers of this Space (e.g. for their timeout and concurrency).
     TransferManager *transferManager() const { return _transfers; }
@@ -250,6 +260,11 @@ private:
      * content → DELETE with the listed etag, unless retried; else DeletionRejected with the server's item.
      */
     void recheckDelete(quint64 requestId, const StoredItem &row, const ItemVersion &baseVersion, bool retried);
+    struct DeleteWalk;
+    /// Lists the next folder of a recursive delete's check; all known as the server has them → DELETE (If-Match), else rejectDelete().
+    void walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk);
+    /// DeletionRejected with the stored folder, and a scan.
+    void rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason);
     /// The item is gone from the server: tombstones it with its subtree, completes the delete.
     void onDeleted(quint64 requestId, const QString &id);
 
@@ -297,6 +312,8 @@ private:
     quint64 _nextRequestId = 0;
     /// per directory id: the names withheld in its last listing
     QMap<QString, QStringList> _withheld;
+    int _maxDeleteWalkFolders = DefaultMaxDeleteWalkFolders;
+    int _maxDeleteWalkEntries = DefaultMaxDeleteWalkEntries;
     /// the client's ignore lists, loaded on the first create
     std::unique_ptr<ExcludedFiles> _excludes;
 };

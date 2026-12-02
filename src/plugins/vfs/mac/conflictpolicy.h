@@ -98,6 +98,8 @@ struct CollisionSide
     /// Whether the side has contents at all: false for a file the system found dataless (createItem
     /// without contents). Directories and the server side always have.
     bool hasContents = true;
+    /// Modification time, seconds since the epoch; 0 when unknown.
+    qint64 mtime = 0;
 };
 
 /// Row 3.
@@ -119,8 +121,9 @@ enum class CreateCollisionAction {
  * Two files:
  * - with the same content (sameContent()): adopt;
  * - CreateOption::MayAlreadyExist (a re-import): adopt when the local file has no contents (found
- *   dataless: nothing local to lose), else, content different or unknown, UploadConflictCopy, so
- *   that local bytes never uploaded are neither taken for the server's nor lost;
+ *   dataless: nothing local to lose), or when the server has no usable checksum and size and mtime
+ *   (both known) are equal (classic discovery's rule); else, content different or unknown,
+ *   UploadConflictCopy, so that local bytes never uploaded are neither taken for the server's nor lost;
  * - otherwise (different or unknown content): FilenameCollision.
  */
 CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSide &local, const CollisionSide &server);

@@ -344,6 +344,19 @@ private:
     bool _finished = false;
 };
 
+/// The read-only walk of a folder before its recursive delete (see walkBeforeDelete()).
+struct SpaceBackend::DeleteWalk
+{
+    StoredItem folder;
+    ItemVersion baseVersion;
+    /// the folders still to list: (Space-relative path, id)
+    QList<std::pair<QString, QString>> queue;
+    int folders = 0;
+    int entries = 0;
+    /// the folder's etag from its own listing: the DELETE's If-Match
+    QString folderEtag;
+};
+
 /// The state of one createItem or modifyItem: its descriptor and completion.
 struct SpaceBackend::Write
 {
@@ -1354,8 +1367,8 @@ void SpaceBackend::resolveCreateCollision(
     const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options)
 {
     const auto decide = [this, write, parentId, server, localIsDir, localSize, options](const QByteArray &localChecksum) {
-        const auto action = ConflictPolicy::onCreateCollision(
-            options, {localIsDir, localSize, localChecksum, localIsDir || write->fd >= 0}, {server.isDir, server.size, server.checksumHeader});
+        const auto action = ConflictPolicy::onCreateCollision(options, {localIsDir, localSize, localChecksum, localIsDir || write->fd >= 0, write->mtime},
+            {server.isDir, server.size, server.checksumHeader, true, server.mtime});
         if (action == ConflictPolicy::CreateCollisionAction::UploadConflictCopy) {
             // a re-import whose local bytes may never have reached the server: they go up as a copy,
             // the server's file stays and is fetched (plan §4.7 row 1)
@@ -1933,14 +1946,17 @@ void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion,
                     return;
                 }
                 if (self.etag != row.etag) {
-                    // something changed inside since it was listed: the user sees it before deleting it
-                    qCInfo(lcFpSpace) << "Not deleting" << row.id << row.name << ": changed on the server";
-                    requestScan();
-                    endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(row.name), toItem(row, writable())});
+                    // something changed inside since it was listed, maybe only by our own writes: everything
+                    // in it must be known to the system as the server has it
+                    auto walk = std::make_shared<DeleteWalk>();
+                    walk->folder = row;
+                    walk->baseVersion = baseVersion;
+                    walk->queue.append({_store->relativePath(row.id).value_or(QString()), row.id});
+                    walkBeforeDelete(requestId, walk);
                     return;
                 }
-                // what is in it goes with it, as in the classic client
-                sendDelete(requestId, row, QString(), baseVersion, false);
+                // what is in it goes with it, as in the classic client; nothing may change in it meanwhile
+                sendDelete(requestId, row, self.etag, baseVersion, false);
             });
         return;
     }
@@ -1969,7 +1985,76 @@ void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion,
                 endPending(requestId, {ErrorCode::DirectoryNotEmpty, tr("%1 is not empty").arg(row.name), {}});
                 return;
             }
-            sendDelete(requestId, row, QString(), baseVersion, false);
+            sendDelete(requestId, row, self.etag, baseVersion, false);
+        });
+}
+
+void SpaceBackend::setDeleteWalkLimits(int maxFolders, int maxEntries)
+{
+    _maxDeleteWalkFolders = std::max(1, maxFolders);
+    _maxDeleteWalkEntries = std::max(0, maxEntries);
+}
+
+void SpaceBackend::rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason)
+{
+    qCInfo(lcFpSpace) << "Not deleting" << folder.id << folder.name << ":" << reason;
+    // the user sees what is there now before deleting it
+    requestScan();
+    endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(folder.name), toItem(folder, writable())});
+}
+
+void SpaceBackend::walkBeforeDelete(quint64 requestId, const std::shared_ptr<DeleteWalk> &walk)
+{
+    // TODO(W5-A): "known to the system" is approximated by "stored": a scan may have stored a new remote
+    // file that fileproviderd has not fetched yet (acknowledged anchors / own-reply seqs would tell);
+    // such a file goes with the folder, and only the server's trash bin can restore it.
+    if (walk->queue.isEmpty()) {
+        qCInfo(lcFpSpace) << "Everything in" << walk->folder.id << walk->folder.name << "is known: deleting it";
+        sendDelete(requestId, walk->folder, walk->folderEtag, walk->baseVersion, false);
+        return;
+    }
+    if (walk->folders >= _maxDeleteWalkFolders) {
+        rejectDelete(requestId, walk->folder, QStringLiteral("more than %1 folders to check").arg(_maxDeleteWalkFolders));
+        return;
+    }
+    const auto [path, dirId] = walk->queue.takeFirst();
+    ++walk->folders;
+    list(requestId, path, PropfindJob::Depth::One,
+        [this, requestId, walk, path = path, dirId = dirId](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) {
+            if (error) {
+                rejectDelete(requestId, walk->folder, QStringLiteral("could not list %1: %2").arg(path, error.message));
+                return;
+            }
+            if (self.id != dirId) {
+                rejectDelete(requestId, walk->folder, QStringLiteral("%1 is another item now").arg(path));
+                return;
+            }
+            if (dirId == walk->folder.id) {
+                // the DELETE's If-Match: the folder as walked
+                walk->folderEtag = self.etag;
+            }
+            walk->entries += children.size();
+            if (walk->entries > _maxDeleteWalkEntries) {
+                rejectDelete(requestId, walk->folder, QStringLiteral("more than %1 entries to check").arg(_maxDeleteWalkEntries));
+                return;
+            }
+            // read only: the store is not written; folder etags don't count, every entry's place, type and content do
+            for (const auto &child : children) {
+                const auto stored = _store->item(child.id);
+                const bool known = stored && stored->parentId == dirId && stored->name == child.name && stored->isDir == child.isDir
+                    && (child.isDir || versionOf(*stored).contentVersion == versionOf(rowFrom(child, dirId, child.name)).contentVersion);
+                if (!known) {
+                    if (!stored && _withheld.value(dirId).contains(child.name)) {
+                        qCInfo(lcFpSpace) << "The withheld" << child.name << "(a name clash) blocks deleting" << walk->folder.name;
+                    }
+                    rejectDelete(requestId, walk->folder, QStringLiteral("%1 is not known as the server has it").arg(joinPath(path, child.name)));
+                    return;
+                }
+                if (child.isDir) {
+                    walk->queue.append({joinPath(path, child.name), child.id});
+                }
+            }
+            walkBeforeDelete(requestId, walk);
         });
 }
 
@@ -1986,7 +2071,12 @@ void SpaceBackend::sendDelete(quint64 requestId, const StoredItem &row, const QS
             onDeleted(requestId, row.id);
             return;
         }
-        if (reply.httpStatus != 412 || row.isDir) {
+        if (reply.httpStatus == 412 && row.isDir) {
+            // changed inside since it was checked
+            rejectDelete(requestId, row, QStringLiteral("changed on the server meanwhile (412)"));
+            return;
+        }
+        if (reply.httpStatus != 412) {
             endPending(requestId, error);
             return;
         }

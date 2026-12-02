@@ -125,7 +125,15 @@ CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSi
     }
     if (createOptions & CreateOption::MayAlreadyExist) {
         // a re-import: a dataless file has nothing to lose; local bytes that may differ go up as a copy
-        return local.hasContents ? CreateCollisionAction::UploadConflictCopy : CreateCollisionAction::AdoptServerItem;
+        if (!local.hasContents) {
+            return CreateCollisionAction::AdoptServerItem;
+        }
+        // without a checksum to compare, as classic discovery: equal size and mtime count as the same file
+        if (checksumTypeToCompare(server.checksumHeader) == CheckSums::Algorithm::NONE && local.size == server.size && local.mtime > 0
+            && local.mtime == server.mtime) {
+            return CreateCollisionAction::AdoptServerItem;
+        }
+        return CreateCollisionAction::UploadConflictCopy;
     }
     return CreateCollisionAction::FailWithFilenameCollision;
 }

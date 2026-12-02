@@ -239,6 +239,22 @@ private Q_SLOTS:
         QTest::newRow("mayAlreadyExist, different content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(9, "SHA1:fff") << copy;
         QTest::newRow("mayAlreadyExist, unknown content") << mayExist << fileSide(5, {}) << fileSide(5, {}) << copy;
         QTest::newRow("mayAlreadyExist, server without checksum") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, {}) << copy;
+        // a server without checksums: equal size and mtime count as the same file (classic discovery)
+        const auto withMtime = [](CollisionSide side, qint64 mtime) {
+            side.mtime = mtime;
+            return side;
+        };
+        QTest::newRow("mayAlreadyExist, no checksum, same size and mtime")
+            << mayExist << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << adopt;
+        QTest::newRow("mayAlreadyExist, no checksum, other mtime")
+            << mayExist << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000001) << copy;
+        QTest::newRow("mayAlreadyExist, no checksum, other size")
+            << mayExist << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(6, {}), 1700000000) << copy;
+        QTest::newRow("mayAlreadyExist, no checksum, mtimes unknown") << mayExist << fileSide(5, {}) << fileSide(5, {}) << copy;
+        QTest::newRow("mayAlreadyExist, server checksum differs, same size and mtime")
+            << mayExist << withMtime(fileSide(5, "SHA1:abc"), 1700000000) << withMtime(fileSide(5, "SHA1:abd"), 1700000000) << copy;
+        QTest::newRow("no checksum, same size and mtime, not a re-import")
+            << quint64(0) << withMtime(fileSide(5, {}), 1700000000) << withMtime(fileSide(5, {}), 1700000000) << collide;
         QTest::newRow("mayAlreadyExist, same content") << mayExist << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abc") << adopt;
         // found dataless: nothing local to lose
         QTest::newRow("mayAlreadyExist, dataless") << mayExist << datalessSide(5) << fileSide(9, "SHA1:fff") << adopt;

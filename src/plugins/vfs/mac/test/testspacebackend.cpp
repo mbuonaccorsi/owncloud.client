@@ -187,7 +187,17 @@ public:
                     request.rawHeader("X-OC-Mtime"), request.rawHeader("OC-Checksum"),
                     request.hasRawHeader("Destination") ? getFilePathFromUrl(QUrl::fromEncoded(request.rawHeader("Destination"))) : QString(),
                     request.rawHeader("Overwrite")});
-                return extra ? extra(op, request, device) : nullptr;
+                if (auto *reply = extra ? extra(op, request, device) : nullptr) {
+                    return reply;
+                }
+                // as a real server, a DELETE (also of a folder) with a stale If-Match gets 412 (FakeAM checks PUTs only)
+                if (verb == "DELETE" && request.hasRawHeader("If-Match")) {
+                    const FileInfo *target = remote().find(getFilePathFromUrl(request.url()));
+                    if (target && Utility::normalizeEtag(QString::fromUtf8(request.rawHeader("If-Match"))) != QString::fromUtf8(target->etag)) {
+                        return new FakeErrorReply(op, request, fakeAm(account()), 412);
+                    }
+                }
+                return nullptr;
             });
     }
 
@@ -2112,12 +2122,12 @@ private Q_SLOTS:
         QVERIFY(space.writes().isEmpty());
         QVERIFY(space.remote().find(QStringLiteral("B/b1")));
 
-        // empty on the server: deleted, without If-Match (folders go as in the classic client)
+        // empty on the server: deleted, as long as nothing arrives in it meanwhile (If-Match)
         const QString e = space.idOf(QStringLiteral("E"));
         const auto empty = space.remove(e, space.versionOfStored(e));
         QVERIFY2(!empty->error, qPrintable(empty->error.message));
         QCOMPARE(space.writes(), QStringList({QStringLiteral("DELETE E")}));
-        QVERIFY(space.lastRequest("DELETE")->ifMatch.isEmpty());
+        QVERIFY(!space.lastRequest("DELETE")->ifMatch.isEmpty());
         QVERIFY(!space.store.item(e));
 
         // recursive: deleted with what is in it
@@ -2450,6 +2460,154 @@ private Q_SLOTS:
             QVERIFY(edit->shouldFetchContent);
             QCOMPARE(remove->error.code, ErrorCode::DeletionRejected);
             QVERIFY(space.remote().find(QStringLiteral("A/a2")));
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    // Review round 2
+
+    /// A recursive delete of a folder whose etag moved: our own writes inside don't block it, anything else does.
+    void testRecursiveDeleteAfterWritesInside_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<bool>("deleted");
+        QTest::addRow("own writes only") << QStringLiteral("none") << true;
+        QTest::addRow("remote new file") << QStringLiteral("new") << false;
+        QTest::addRow("remote edit, one level down") << QStringLiteral("edit") << false;
+        QTest::addRow("remote rename") << QStringLiteral("rename") << false;
+        QTest::addRow("too many folders") << QStringLiteral("folders") << false;
+        QTest::addRow("too many entries") << QStringLiteral("entries") << false;
+        QTest::addRow("412 on the DELETE") << QStringLiteral("412") << false;
+    }
+
+    void testRecursiveDeleteAfterWritesInside()
+    {
+        QFETCH(QString, change);
+        QFETCH(bool, deleted);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        // a folder made here, and filled here (as a build or a git checkout would)
+        const auto folder = space.create(Space::newItem(a, QStringLiteral("D"), true), -1);
+        QVERIFY2(!folder->error, qPrintable(folder->error.message));
+        const QString d = folder->item.id;
+        QVERIFY(!space.create(Space::newItem(d, QStringLiteral("f.txt")), space.newSource("fffff"))->error);
+        const auto sub = space.create(Space::newItem(d, QStringLiteral("sub"), true), -1);
+        QVERIFY(!sub->error);
+        QVERIFY(!space.create(Space::newItem(sub->item.id, QStringLiteral("g.txt")), space.newSource("ggg"))->error);
+        // our writes moved the folder's etag on the server, not in the store
+        QVERIFY(space.store.item(d)->etag != QString::fromUtf8(space.remote().find(QStringLiteral("A/D"))->etag));
+
+        if (change == QLatin1String("new")) {
+            space.remote().insert(QStringLiteral("A/D/theirs"), 3_B);
+        } else if (change == QLatin1String("edit")) {
+            space.remote().setContents(QStringLiteral("A/D/sub/g.txt"), 9_B, 'R');
+        } else if (change == QLatin1String("rename")) {
+            space.remote().rename(QStringLiteral("A/D/f.txt"), QStringLiteral("A/D/f2.txt"));
+        } else if (change == QLatin1String("folders")) {
+            space.backend->setDeleteWalkLimits(1, SpaceBackend::DefaultMaxDeleteWalkEntries);
+        } else if (change == QLatin1String("entries")) {
+            space.backend->setDeleteWalkLimits(SpaceBackend::DefaultMaxDeleteWalkFolders, 1);
+        }
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (change == QLatin1String("412") && op == QNetworkAccessManager::DeleteOperation) {
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 412);
+            }
+            return nullptr;
+        });
+        const QString folderEtag = QString::fromUtf8(space.remote().find(QStringLiteral("A/D"))->etag);
+        const int scansBefore = space.scans.size();
+
+        const auto outcome = space.remove(d, space.versionOfStored(d), DeleteOption::Recursive);
+        QCOMPARE(outcome->calls, 1);
+        // read only: walked with depth-1 listings
+        QVERIFY(space.propfinds().contains(QStringLiteral("A/D@1")));
+        if (deleted) {
+            QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+            QCOMPARE(space.propfinds().mid(0, 3), QStringList({QStringLiteral("A/D@0"), QStringLiteral("A/D@1"), QStringLiteral("A/D/sub@1")}));
+            QCOMPARE(space.writes(), QStringList({QStringLiteral("DELETE A/D")}));
+            // conditional on the folder as walked
+            QCOMPARE(space.lastRequest("DELETE")->ifMatch, QByteArray('"' + folderEtag.toUtf8() + '"'));
+            QVERIFY(!space.remote().find(QStringLiteral("A/D")));
+            QVERIFY(!space.store.item(d));
+            QVERIFY(!space.store.item(sub->item.id));
+            return;
+        }
+        QCOMPARE(outcome->error.code, ErrorCode::DeletionRejected);
+        QVERIFY(outcome->error.item);
+        QCOMPARE(outcome->error.item->id, d);
+        QCOMPARE(space.writes(), change == QLatin1String("412") ? QStringList({QStringLiteral("DELETE A/D")}) : QStringList());
+        QVERIFY(space.remote().find(QStringLiteral("A/D")));
+        QVERIFY(space.store.item(d));
+        // the user sees what is there now
+        QTRY_VERIFY(space.scans.size() > scansBefore);
+    }
+
+    /// Leaving Online during the walk ends the delete once; nothing is deleted.
+    void testAbortDuringTheDeleteWalk()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const auto folder = space.create(Space::newItem(a, QStringLiteral("D"), true), -1);
+        QVERIFY(!folder->error);
+        const QString d = folder->item.id;
+        const auto sub = space.create(Space::newItem(d, QStringLiteral("sub"), true), -1);
+        QVERIFY(!sub->error);
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (getFilePathFromUrl(request.url()) == QStringLiteral("A/D/sub") && request.rawHeader("Depth") == "1") {
+                return new FakeHangingReply(op, request, fakeAm(space.account()));
+            }
+            return nullptr;
+        });
+
+        const auto outcome = space.requestRemove(d, space.versionOfStored(d), DeleteOption::Recursive);
+        QTRY_VERIFY(space.propfinds().contains(QStringLiteral("A/D/sub@1")));
+        QCOMPARE(outcome->calls, 0);
+        space.backend->setHostState(Vfs::HostState::Offline);
+        QCOMPARE(outcome->calls, 1);
+        QCOMPARE(outcome->error.code, ErrorCode::ServerUnreachable);
+        QTest::qWait(100);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY(space.writes().isEmpty());
+        QVERIFY(space.remote().find(QStringLiteral("A/D")));
+        QVERIFY(space.store.item(d));
+    }
+
+    /// A re-import on a server without checksums: equal size and mtime are the same file (classic discovery's rule).
+    void testReimportWithoutServerChecksum_data()
+    {
+        QTest::addColumn<bool>("sameMtime");
+        QTest::addRow("same size and mtime: adopted") << true;
+        QTest::addRow("other mtime: conflict copy") << false;
+    }
+
+    void testReimportWithoutServerChecksum()
+    {
+        QFETCH(bool, sameMtime);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        const QString a = space.idOf(QStringLiteral("A"));
+        const FileInfo *a1 = space.remote().find(QStringLiteral("A/a1"));
+        QVERIFY(a1->checksums.isEmpty());
+        const qint64 mtime = sameMtime ? a1->lastModifiedInSecondsUTC() : a1->lastModifiedInSecondsUTC() + 60;
+        space.requests.clear();
+
+        const int fd = space.newSource(QByteArray(4, 'W'));
+        const auto outcome = space.create(Space::newItem(a, QStringLiteral("a1"), false, mtime), fd, CreateOption::MayAlreadyExist);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->fdClosedAtCompletion);
+        QCOMPARE(outcome->item.id, space.idOf(QStringLiteral("A/a1")));
+        if (sameMtime) {
+            QVERIFY(!outcome->shouldFetchContent);
+            QVERIFY(space.writes().isEmpty());
+        } else {
+            QVERIFY(outcome->shouldFetchContent);
+            QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/") + ConflictPolicy::conflictFileName(QStringLiteral("a1"), mtime)}));
         }
         QVERIFY(space.duplicateNames().isEmpty());
     }
