@@ -98,7 +98,9 @@ private final class OnceContinuation<T>: @unchecked Sendable {
 /// notification the app observes) at once and every bellInterval, and fails
 /// with serverUnreachable after waitTimeout, or with userCancelled when its task
 /// is cancelled. A hello the app refuses fails the waiting calls with
-/// serverUnreachable. A lost connection fails its calls in flight with
+/// serverUnreachable; one it refuses for the protocol version (ok = NO, no error)
+/// also ends the process (terminate), so that the system starts the extension
+/// binary that matches the app. A lost connection fails its calls in flight with
 /// serverUnreachable.
 actor BackendConnection {
     struct Timing {
@@ -109,6 +111,7 @@ actor BackendConnection {
     private let domainIdentifier: String
     private let timing: Timing
     private let ring: @Sendable () -> Void
+    private let terminate: @Sendable (String) -> Void
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FileProviderExt", category: "backend")
 
     /// The greeted connection calls go to.
@@ -120,11 +123,14 @@ actor BackendConnection {
     private var bell: Task<Void, Never>?
     private var invalidated = false
 
-    /// ring posts the bell; see bell(named:).
-    init(domainIdentifier: String, timing: Timing = Timing(), ring: @escaping @Sendable () -> Void) {
+    /// ring posts the bell; see bell(named:). terminate ends the process after a protocol version
+    /// mismatch (exit in production).
+    init(domainIdentifier: String, timing: Timing = Timing(), ring: @escaping @Sendable () -> Void,
+         terminate: @escaping @Sendable (String) -> Void) {
         self.domainIdentifier = domainIdentifier
         self.timing = timing
         self.ring = ring
+        self.terminate = terminate
     }
 
     /// Rings the bell with the given name (OCFPBellName of the App Group).
@@ -281,8 +287,10 @@ actor BackendConnection {
 
     private enum HelloOutcome {
         case accepted(appVersion: String?)
-        /// The app replied, refusing (another protocol version, another domain).
+        /// The app replied, refusing with an error (another domain).
         case refused(String)
+        /// The app replied ok = NO: it speaks another protocol version.
+        case versionMismatch(String)
         /// No reply: the connection failed, or the peer's reply did not pass the check.
         case lost(Error)
     }
@@ -295,7 +303,7 @@ actor BackendConnection {
                     if let error {
                         finish(.success(.refused(error.localizedDescription)))
                     } else if !ok {
-                        finish(.success(.refused("the app (\(appVersion ?? "unknown version")) speaks another protocol version than \(OCFP_PROTOCOL_VERSION)")))
+                        finish(.success(.versionMismatch("the app (\(appVersion ?? "unknown version")) speaks another protocol version than \(OCFP_PROTOCOL_VERSION)")))
                     } else {
                         finish(.success(.accepted(appVersion: appVersion)))
                     }
@@ -324,6 +332,13 @@ actor BackendConnection {
             drop(candidate)
             // the current connection, if any, keeps serving; nobody waits while there is one
             endAllWaits(.failure(Self.unreachable(reason)))
+        case .versionMismatch(let reason):
+            logger.error("the app refused the connection: \(reason, privacy: .public)")
+            drop(candidate)
+            endAllWaits(.failure(Self.unreachable(reason)))
+            // this binary is stale (or the app is): the system starts the extension again on the next request
+            logger.notice("exiting so that the system starts the extension that matches the app")
+            terminate(reason)
         case .lost(let error):
             // silently: whoever connected never answered as the app
             logger.info("a new connection was lost before the app greeted it: \(error.localizedDescription, privacy: .public)")

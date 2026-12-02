@@ -133,43 +133,40 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(backend.calls, ["hello"], "nothing beyond the greeting")
     }
 
-    // MARK: Writing is refused locally
+    // MARK: Writing reaches the app (details: WritePathTests)
 
-    func testWritesFailLocallyWithoutReachingTheApp() async throws {
+    func testEveryWriteReachesTheApp() async throws {
         let backend = MockBackend()
         let ext = try await makeExtension(backend)
         let template = try XCTUnwrap(Item(dictionary: MockBackend.file("new")))
         let version = NSFileProviderItemVersion(contentVersion: Data("c".utf8), metadataVersion: Data("m".utf8))
-        let noPermission = CocoaError.Code.fileWriteNoPermission.rawValue
 
         let created = expectation(description: "create")
-        _ = ext.createItem(basedOn: template, fields: [.contents, .filename], contents: nil, request: NSFileProviderRequest()) { item, remaining, fetch, error in
-            XCTAssertNil(item)
-            XCTAssertEqual(remaining, [])
-            XCTAssertFalse(fetch)
-            assertError(error, NSCocoaErrorDomain, noPermission)
+        _ = ext.createItem(basedOn: template, fields: [.filename], contents: nil, request: NSFileProviderRequest()) { item, _, _, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(item?.itemIdentifier.rawValue, "server-id")
             created.fulfill()
         }
-        var modifications: [XCTestExpectation] = []
+        await fulfillment(of: [created], timeout: 2)
         // anything beyond the discarded fields, alone or mixed with them
         for fields: NSFileProviderItemFields in [.contents, .filename, .parentItemIdentifier, .contentModificationDate, [.lastUsedDate, .filename],
                                                  [.tagData, .contents]] {
             let modified = expectation(description: "modify \(fields.rawValue)")
-            modifications.append(modified)
             _ = ext.modifyItem(template, baseVersion: version, changedFields: fields, contents: nil, request: NSFileProviderRequest()) { item, _, _, error in
-                XCTAssertNil(item)
-                assertError(error, NSCocoaErrorDomain, noPermission)
+                XCTAssertNil(error)
+                XCTAssertEqual(item?.itemIdentifier.rawValue, "new")
                 modified.fulfill()
             }
+            await fulfillment(of: [modified], timeout: 2)
         }
         let deleted = expectation(description: "delete")
         _ = ext.deleteItem(identifier: template.itemIdentifier, baseVersion: version, request: NSFileProviderRequest()) { error in
-            assertError(error, NSCocoaErrorDomain, noPermission)
+            XCTAssertNil(error)
             deleted.fulfill()
         }
-        await fulfillment(of: [created, deleted] + modifications, timeout: 1)
+        await fulfillment(of: [deleted], timeout: 2)
 
-        XCTAssertEqual(backend.calls, ["hello"], "nothing beyond the greeting")
+        XCTAssertEqual(backend.calls, ["hello", "createItem"] + Array(repeating: "modifyItem", count: 6) + ["deleteItem"])
     }
 
     // MARK: Metadata-only modifications succeed locally

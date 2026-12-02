@@ -96,8 +96,10 @@ final class BackendConnectionTests: XCTestCase {
         let backend = MockBackend()
         backend.hello = { _, _, reply in reply(false, "2.0", nil) }
         let bell = Bell()
+        let terminations = Terminations()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring,
+                                           terminate: terminations.terminate)
         async let pending = fetchItemError(connection)
         _ = await waitUntil { bell.rings >= 1 }
         let channel = MockChannel(backend: backend)
@@ -114,14 +116,18 @@ final class BackendConnectionTests: XCTestCase {
         XCTAssertTrue(link.isFailed)
         let connected = await connection.isConnected
         XCTAssertFalse(connected)
+        XCTAssertEqual(terminations.reasons.count, 1, "another protocol version: the extension exits")
+        XCTAssertTrue(terminations.reasons.first?.contains("2.0") ?? false, "the reason names the app's version")
     }
 
     func testHelloErrorReplyFailsWaitingCallsWithServerUnreachableAndDropsTheConnection() async throws {
         let backend = MockBackend()
         backend.hello = { _, _, reply in reply(false, nil, MockBackend.error(.unsupported, "wrong domain")) }
         let bell = Bell()
+        let terminations = Terminations()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring,
+                                           terminate: terminations.terminate)
         async let pending = fetchItemError(connection)
         _ = await waitUntil { bell.rings >= 1 }
         let channel = MockChannel(backend: backend)
@@ -132,6 +138,50 @@ final class BackendConnectionTests: XCTestCase {
         assertServerUnreachable(await pending)
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
         XCTAssertTrue(channel.isInvalidated)
+        XCTAssertEqual(terminations.reasons, [], "a refusal with an error (another domain) is no reason to exit")
+    }
+
+    // MARK: Hello ok = NO: the extension exits
+
+    func testAVersionMismatchWithNobodyWaitingStillExits() async throws {
+        let backend = MockBackend()
+        backend.hello = { _, _, reply in reply(false, nil, nil) }
+        let terminations = Terminations()
+        let (connection, link, channel, bell) = await makeConnectedBackend(backend, greeted: false, terminate: terminations.terminate)
+
+        let exited = await waitUntil { !terminations.reasons.isEmpty }
+        XCTAssertTrue(exited, "exits as soon as the app answers, not on the next request")
+        XCTAssertEqual(terminations.reasons.count, 1)
+        XCTAssertTrue(terminations.reasons.first?.contains("unknown version") ?? false)
+        XCTAssertTrue(link.isFailed)
+        XCTAssertTrue(channel.isInvalidated)
+        let connected = await connection.isConnected
+        XCTAssertFalse(connected)
+        XCTAssertEqual(bell.rings, 0)
+    }
+
+    func testAVersionMismatchOfANewConnectionExitsEvenWithAGreetedOne() async throws {
+        let oldBackend = MockBackend()
+        let terminations = Terminations()
+        let (connection, _, _, _) = await makeConnectedBackend(oldBackend, terminate: terminations.terminate)
+        XCTAssertEqual(terminations.reasons, [])
+
+        // the app was updated: its new connection speaks another protocol version than this binary
+        let newBackend = MockBackend()
+        newBackend.hello = { _, _, reply in reply(false, "3.0", nil) }
+        await connection.attach(BackendLink(channel: MockChannel(backend: newBackend)))
+
+        let exited = await waitUntil { terminations.reasons.count == 1 }
+        XCTAssertTrue(exited)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(terminations.reasons.count, 1, "exactly once")
+    }
+
+    func testAnAcceptedHelloNeverExits() async throws {
+        let terminations = Terminations()
+        let (connection, _, _, _) = await makeConnectedBackend(MockBackend(), terminate: terminations.terminate)
+        _ = try await fetchItem(connection)
+        XCTAssertEqual(terminations.reasons, [])
     }
 
     // MARK: A new connection only counts once greeted
@@ -227,7 +277,7 @@ final class BackendConnectionTests: XCTestCase {
 
     func testNoConnectionRingsTheBellRepeatedlyThenFailsWithServerUnreachable() async throws {
         let bell = Bell()
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring)
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: { _ in })
 
         let start = Date()
         let error = await fetchItemError(connection)
@@ -251,7 +301,7 @@ final class BackendConnectionTests: XCTestCase {
         let bell = Bell()
         // the timeout ends the wait long before the first interval
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .milliseconds(300), bellInterval: .seconds(30)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .milliseconds(300), bellInterval: .seconds(30)), ring: bell.ring, terminate: { _ in })
 
         assertServerUnreachable(await fetchItemError(connection))
         XCTAssertEqual(bell.rings, 1)
@@ -267,7 +317,7 @@ final class BackendConnectionTests: XCTestCase {
         let bell = Bell()
         let backend = MockBackend()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
 
         async let item = fetchItem(connection, "late")
         let rang = await waitUntil { bell.rings >= 2 }
@@ -290,7 +340,7 @@ final class BackendConnectionTests: XCTestCase {
         let bell = Bell()
         let backend = MockBackend()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
 
         async let first = fetchItem(connection, "1")
         async let second = fetchItem(connection, "2")
@@ -306,7 +356,7 @@ final class BackendConnectionTests: XCTestCase {
     func testCancellingAWaitingCallEndsItAtOnceAndStopsTheBell() async throws {
         let bell = Bell()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
         let call = Task { try await self.fetchItemId(connection) }
         _ = await waitUntil { bell.rings >= 1 }
 
@@ -331,7 +381,7 @@ final class BackendConnectionTests: XCTestCase {
         let bell = Bell()
         let backend = MockBackend()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
         let cancelled = Task { try await self.fetchItemId(connection, "cancelled") }
         let kept = Task { try await self.fetchItemId(connection, "kept") }
         _ = await waitUntil { bell.rings >= 1 }
@@ -351,7 +401,7 @@ final class BackendConnectionTests: XCTestCase {
     func testAnAlreadyCancelledTaskDoesNotWait() async throws {
         let bell = Bell()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
         let call = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return try await self.fetchItemId(connection)
@@ -433,7 +483,7 @@ final class BackendConnectionTests: XCTestCase {
 
     func testALinkThatFailedBeforeItWasAttachedIsNotUsed() async throws {
         let bell = Bell()
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring)
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: { _ in })
         let channel = MockChannel(backend: MockBackend())
         let link = BackendLink(channel: channel)
         link.fail(BackendConnection.unreachable("test"))
@@ -478,7 +528,7 @@ final class BackendConnectionTests: XCTestCase {
     func testInvalidateFailsWaitersAndRefusesLaterCalls() async throws {
         let bell = Bell()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
         async let waiting = fetchItemError(connection)
         _ = await waitUntil { bell.rings >= 1 }
 
@@ -509,7 +559,7 @@ final class BackendConnectionTests: XCTestCase {
     func testSendIfConnectedNeedsAGreetedConnection() async throws {
         let backend = MockBackend()
         let bell = Bell()
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring)
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: { _ in })
 
         await connection.sendIfConnected { $0.cancelTransfer("t1") }
         XCTAssertEqual(backend.cancelledTransfers, [])

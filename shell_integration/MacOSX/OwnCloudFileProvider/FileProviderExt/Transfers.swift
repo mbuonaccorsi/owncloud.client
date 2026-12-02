@@ -7,6 +7,11 @@ import os
 /// Transfers between the app and the extension's files: the app reads or writes
 /// a FileHandle the extension opened; the extension owns the file and its
 /// Progress, which the app drives through transferProgress.
+///
+/// Every call carrying contents (fetchContents, createItem, modifyItem) is a
+/// transfer with a new transfer id: cancelling its Progress ends a wait for the
+/// app at once, or asks the app to cancelTransfer, which then answers the call
+/// with Cancelled.
 final class Transfers: @unchecked Sendable {
     private let backend: BackendConnection
     private let temporaryDirectory: () throws -> URL
@@ -25,13 +30,10 @@ final class Transfers: @unchecked Sendable {
     func download(_ identifier: NSFileProviderItemIdentifier,
                   version requestedVersion: NSFileProviderItemVersion?,
                   completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
-        let transferId = UUID().uuidString
-        let progress = begin(transferId)
         // a non-empty content version, else the current one
         let contentVersion = requestedVersion.flatMap { $0.contentVersion.isEmpty ? nil : $0.contentVersion }
 
-        let task = Task {
-            defer { self.end(transferId) }
+        return start { [self] transferId, progress in
             let file: URL
             let handle: FileHandle
             do {
@@ -69,15 +71,128 @@ final class Transfers: @unchecked Sendable {
                 completionHandler(nil, nil, ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
             }
         }
-        // still waiting for the app: the wait ends at once; sent: the app answers the call with Cancelled
-        progress.cancellationHandler = { [backend, logger] in
-            logger.info("transfer \(transferId, privacy: .public) cancelled")
-            task.cancel()
-            Task {
-                await backend.sendIfConnected { $0.cancelTransfer(transferId) }
+    }
+
+    /// The completion of createItem and modifyItem.
+    typealias WriteCompletion = (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
+
+    /// createItem: sends the template, the raw fields and options, and the contents when fields has them.
+    func create(_ template: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions,
+                completionHandler: @escaping WriteCompletion) -> Progress {
+        let dictionary = Item.dictionary(of: template)
+        // what may not exist is the parent the item goes into
+        let parent = template.parentItemIdentifier
+        return upload(contents: fields.contains(.contents) ? url : nil,
+                      mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: parent) },
+                      call: { proxy, handle, transferId, reply in
+                          proxy.createItem(fromTemplate: dictionary, fields: fields.rawValue, contents: handle, options: options.rawValue,
+                                           transferId: transferId, reply: reply)
+                      },
+                      completionHandler: completionHandler)
+    }
+
+    /// modifyItem: sends the item, its base version, the raw changed fields and options, and the
+    /// contents when changedFields has them.
+    func modify(_ item: NSFileProviderItem, baseVersion: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents url: URL?,
+                options: NSFileProviderModifyItemOptions, completionHandler: @escaping WriteCompletion) -> Progress {
+        let dictionary = Item.dictionary(of: item)
+        let version = Item.dictionary(of: baseVersion)
+        let identifier = item.itemIdentifier
+        let failsOnConflict: Bool
+        if #available(macOS 26.0, *) {
+            failsOnConflict = options.contains(.failOnConflict)
+        } else {
+            failsOnConflict = false
+        }
+        return upload(contents: changedFields.contains(.contents) ? url : nil,
+                      mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: identifier, modifyFailsOnConflict: failsOnConflict) },
+                      call: { proxy, handle, transferId, reply in
+                          proxy.modifyItem(dictionary, baseVersion: version, changedFields: changedFields.rawValue, contents: handle,
+                                           options: options.rawValue, transferId: transferId, reply: reply)
+                      },
+                      completionHandler: completionHandler)
+    }
+
+    /// The app's reply to createItem / modifyItem.
+    private struct WriteReply {
+        var item: [AnyHashable: Any]
+        var remainingFields: UInt
+        var shouldFetchContent: Bool
+    }
+
+    /// Opens the contents (a handle only for a regular file), makes the call and completes with the app's
+    /// reply: its item, remaining fields and shouldFetchContent as they are. The handle is closed before completing.
+    private func upload(contents url: URL?, mapError: @escaping (Error) -> Error,
+                        call: @escaping (OCFPBackendProtocol, FileHandle?, String,
+                                         @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void,
+                        completionHandler: @escaping WriteCompletion) -> Progress {
+        start { [self] transferId, progress in
+            let handle: FileHandle?
+            do {
+                handle = try url.flatMap { try Self.openContents($0) }
+            } catch {
+                logger.error("cannot read the contents to upload: \(error.localizedDescription, privacy: .public)")
+                completionHandler(nil, [], false, mapError(error))
+                return
+            }
+            if let url, handle == nil {
+                logger.info("transfer \(transferId, privacy: .public): no regular file at \(url.path, privacy: .private), sending no contents")
+            }
+
+            do {
+                let reply: WriteReply = try await backend.withBackend { proxy, finish in
+                    // cancelled while waiting for the connection: the app never heard of it
+                    guard !progress.isCancelled else {
+                        finish(.failure(ErrorMapping.fileProviderError(code: .cancelled)))
+                        return
+                    }
+                    call(proxy, handle, transferId) { item, remainingFields, shouldFetchContent, error in
+                        if let error {
+                            finish(.failure(error))
+                        } else {
+                            finish(.success(WriteReply(item: item ?? [:], remainingFields: remainingFields, shouldFetchContent: shouldFetchContent)))
+                        }
+                    }
+                }
+                try? handle?.close()
+                guard let item = Item(dictionary: reply.item) else {
+                    throw ErrorMapping.fileProviderError(code: .cannotSynchronize)
+                }
+                completionHandler(item, NSFileProviderItemFields(rawValue: reply.remainingFields), reply.shouldFetchContent, nil)
+            } catch {
+                try? handle?.close()
+                completionHandler(nil, [], false, mapError(error))
             }
         }
-        return progress
+    }
+
+    /// A handle reading the contents at url; nil when there is no regular file there (a directory,
+    /// a package, a symbolic link, a pipe). Throws when url cannot be opened or examined.
+    static func openContents(_ url: URL) throws -> FileHandle? {
+        func posixError(_ code: Int32) -> Error {
+            NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: url.path])
+        }
+        // no following a link, no blocking on a pipe
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            if code == ELOOP {
+                return nil
+            }
+            throw posixError(code)
+        }
+        var info = stat()
+        if fstat(fd, &info) != 0 {
+            let code = errno
+            close(fd)
+            throw posixError(code)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     /// From the app (OCFPExtensionProtocol); unknown or finished transfers are ignored.
@@ -92,6 +207,25 @@ final class Transfers: @unchecked Sendable {
     /// The transfers in flight.
     var activeTransferIds: [String] {
         lock.withLock { Array(progresses.keys) }
+    }
+
+    /// Runs work as a new transfer: its id and Progress, registered until work returns.
+    private func start(_ work: @escaping (String, Progress) async -> Void) -> Progress {
+        let transferId = UUID().uuidString
+        let progress = begin(transferId)
+        let task = Task {
+            defer { self.end(transferId) }
+            await work(transferId, progress)
+        }
+        // still waiting for the app: the wait ends at once; sent: the app answers the call with Cancelled
+        progress.cancellationHandler = { [backend, logger] in
+            logger.info("transfer \(transferId, privacy: .public) cancelled")
+            task.cancel()
+            Task {
+                await backend.sendIfConnected { $0.cancelTransfer(transferId) }
+            }
+        }
+        return progress
     }
 
     private func begin(_ transferId: String) -> Progress {

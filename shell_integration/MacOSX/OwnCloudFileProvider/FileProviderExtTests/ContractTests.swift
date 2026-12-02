@@ -138,7 +138,7 @@ final class ContractTests: XCTestCase {
 
     /// The extension behind its real listener, an "app" dialled in as MacFileProviderHost does.
     private func startExtensionWithApp() async throws {
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: {})
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: {}, terminate: { _ in })
         let directory = try makeTemporaryDirectory(self)
         let extensionUnderTest = FileProviderExtension(
             domain: NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(testDomainIdentifier), displayName: "Test"),

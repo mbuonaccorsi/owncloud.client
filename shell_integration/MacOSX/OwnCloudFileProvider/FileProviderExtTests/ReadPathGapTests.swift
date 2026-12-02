@@ -82,7 +82,7 @@ final class ReadPathGapTests: XCTestCase {
 
     func testNoAnchorWithoutTheAppIsNoAnchorAndStillCompletes() async throws {
         let bell = Bell()
-        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring)
+        let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: fastTiming, ring: bell.ring, terminate: { _ in })
 
         let replied = expectation(description: "anchor")
         var anchor: NSFileProviderSyncAnchor? = NSFileProviderSyncAnchor(Data("not called".utf8))
