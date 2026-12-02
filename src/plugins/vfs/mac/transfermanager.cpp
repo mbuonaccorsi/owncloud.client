@@ -23,10 +23,12 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFutureWatcher>
+#include <QLocale>
 #include <QLoggingCategory>
 #include <QPointer>
 #include <QPromise>
 #include <QThreadPool>
+#include <QTimeZone>
 #include <QTimer>
 
 #include <algorithm>
@@ -412,6 +414,21 @@ qint64 nowSecs()
     return QDateTime::currentSecsSinceEpoch();
 }
 
+/// An HTTP date ("Wed, 25 Jun 2014 16:00:00 GMT", RFC 7231) in seconds since the epoch; 0 when it doesn't parse.
+qint64 httpDateToSecs(const QByteArray &value)
+{
+    if (value.isEmpty()) {
+        return 0;
+    }
+    const QString text = QString::fromLatin1(value).trimmed();
+    QDateTime date = QDateTime::fromString(text, Qt::RFC2822Date);
+    if (!date.isValid()) {
+        date = QLocale::c().toDateTime(text, QStringLiteral("ddd, dd MMM yyyy HH:mm:ss 'GMT'"));
+        date.setTimeZone(QTimeZone::UTC);
+    }
+    return date.isValid() ? date.toSecsSinceEpoch() : 0;
+}
+
 }
 
 struct TransferManager::Result
@@ -420,6 +437,7 @@ struct TransferManager::Result
     // downloads
     qint64 size = 0;
     qint64 mtime = 0;
+    /// downloads: the validated header; uploads: the one sent
     QByteArray checksum;
     // uploads
     QString fileId;
@@ -448,7 +466,7 @@ struct TransferManager::Transfer
     std::optional<QString> ifMatchEtag;
     /// If-None-Match: * (create only)
     bool ifNoneMatchAny = false;
-    UploadCompletion uploadCompletion;
+    UploadResultCompletion uploadCompletion;
     /// owns the descriptor until the PUTFileJob takes it
     std::unique_ptr<UploadFile> source;
     /// the source when its checksum was taken: what is sent, checked before every (re)send
@@ -467,7 +485,9 @@ struct TransferManager::Transfer
     // TUS uploads; source keeps the descriptor, each chunk reads a duplicate
     /// the target's parent item, for the upload row; empty: not resumable
     QString parentId;
-    /// the upload row is read from and written to the store
+    /// the target's name: relPath's last segment
+    QString name;
+    /// the upload row is read from and written to the store (decided when the checksum is known)
     bool resumable = false;
     /// the fingerprint and the state of the upload on the server; offset is the highest one confirmed
     std::optional<UploadRow> tusRow;
@@ -475,6 +495,12 @@ struct TransferManager::Transfer
     QPointer<TusUploadJob> tus;
     /// the current TusUploadJob was started with the row's upload URL
     bool tusResumed = false;
+    /// requests the current TusUploadJob started
+    int tusJobRequests = 0;
+    /// the offset the current TusUploadJob confirmed last; -1: none yet
+    qint64 tusJobOffset = -1;
+    /// timeouts in a row without progress in the current TusUploadJob
+    int networkFailures = 0;
     /// the chunk the current request sends (that request's child)
     QPointer<QIODevice> chunk;
     /// the current request's reply; replyTracker points here
@@ -549,11 +575,15 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
 void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, int fd, qint64 mtime, std::optional<QString> ifMatchEtag,
     bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion)
 {
-    upload(account, davUrl, relPath, QString(), fd, mtime, std::move(ifMatchEtag), ifNoneMatchAny, transferId, std::move(completion));
+    Q_ASSERT(completion);
+    upload(account, davUrl, relPath, QString(), fd, mtime, std::move(ifMatchEtag), ifNoneMatchAny, transferId,
+        [completion = std::move(completion)](const Error &error, const UploadResult &result) {
+            completion(error, result.etag, result.fileId, result.httpStatus);
+        });
 }
 
 void TransferManager::upload(Account *account, const QUrl &davUrl, const QString &relPath, const QString &parentId, int fd, qint64 mtime,
-    std::optional<QString> ifMatchEtag, bool ifNoneMatchAny, const QString &transferId, UploadCompletion completion)
+    std::optional<QString> ifMatchEtag, bool ifNoneMatchAny, const QString &transferId, UploadResultCompletion completion)
 {
     Q_ASSERT(completion);
     if (ifNoneMatchAny && ifMatchEtag && !ifMatchEtag->isEmpty()) {
@@ -561,7 +591,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
         if (fd >= 0) {
             ::close(fd);
         }
-        completion({ErrorCode::CannotSynchronize, tr("The upload's conditions contradict each other"), {}}, {}, {}, 0);
+        completion({ErrorCode::CannotSynchronize, tr("The upload's conditions contradict each other"), {}}, {});
         return;
     }
     auto file = std::make_unique<UploadFile>();
@@ -583,12 +613,12 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
         if (fd >= 0) {
             ::close(fd);
         }
-        completion({ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}}, {}, {}, 0);
+        completion({ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}}, {});
         return;
     }
     if (_shuttingDown) {
         file->close();
-        completion({ErrorCode::Cancelled, tr("The transfer was cancelled"), {}}, {}, {}, 0);
+        completion({ErrorCode::Cancelled, tr("The transfer was cancelled"), {}}, {});
         return;
     }
 
@@ -604,6 +634,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
     }
     upload->ifNoneMatchAny = ifNoneMatchAny;
     upload->parentId = parentId;
+    upload->name = relPath.section(QLatin1Char('/'), -1);
     upload->uploadCompletion = std::move(completion);
     upload->source = std::move(file);
     enqueue(std::move(upload));
@@ -658,9 +689,9 @@ void TransferManager::setResumeStore(ItemStore *store, const QString &spaceId)
     if (!_store) {
         return;
     }
-    const int pruned = _store->pruneUploads(nowSecs() - std::chrono::duration_cast<std::chrono::seconds>(UploadRowLifetime).count());
+    const int pruned = _store->pruneUploads(nowSecs());
     if (pruned > 0) {
-        qCInfo(lcFpTransfers) << "Dropped" << pruned << "upload rows older than" << UploadRowLifetime.count() << "hours";
+        qCInfo(lcFpTransfers) << "Dropped" << pruned << "expired upload rows";
     }
 }
 
@@ -823,6 +854,7 @@ void TransferManager::onHashed(Transfer *upload)
         return;
     }
     upload->checksumHeader = ChecksumHeader(upload->checksumType, checksum).makeChecksumHeader();
+    upload->resumable = _store && !upload->parentId.isEmpty() && !targetInUse(upload);
     if (usesTus(upload)) {
         startTus(upload);
     } else {
@@ -832,8 +864,8 @@ void TransferManager::onHashed(Transfer *upload)
 
 bool TransferManager::usesTus(const Transfer *upload) const
 {
-    // If-Match stays on PUT: see upload()
-    if (!upload->account || upload->ifMatchEtag || upload->checksumHeader.isEmpty() || upload->mtime <= 0) {
+    // only resumable uploads; If-Match stays on PUT: see upload()
+    if (!upload->resumable || !upload->account || upload->ifMatchEtag || upload->checksumHeader.isEmpty() || upload->mtime <= 0) {
         return false;
     }
     const auto &tus = upload->account->capabilities().tusSupport();
@@ -842,6 +874,13 @@ bool TransferManager::usesTus(const Transfer *upload) const
     }
     const qint64 chunkSize = tus.max_chunk_size > 0 ? static_cast<qint64>(tus.max_chunk_size) : DefaultTusChunkSize;
     return upload->size > chunkSize;
+}
+
+bool TransferManager::targetInUse(const Transfer *upload) const
+{
+    return std::any_of(_running.cbegin(), _running.cend(), [upload](const auto &other) {
+        return other.get() != upload && other->resumable && other->tusRow && other->parentId == upload->parentId && other->name == upload->name;
+    });
 }
 
 void TransferManager::startPut(Transfer *upload)
@@ -927,26 +966,20 @@ void TransferManager::startTus(Transfer *upload)
         return;
     }
 
+    Q_ASSERT(upload->resumable && _store);
     UploadRow row;
     row.spaceId = _spaceId;
     row.parentId = upload->parentId;
-    row.name = upload->relPath.section(QLatin1Char('/'), -1);
+    row.name = upload->name;
     row.size = upload->size;
     row.mtime = upload->mtime;
     row.checksum = upload->checksumHeader;
 
-    // another upload to the same target owns its row: this one is not resumable
-    const bool inUse = std::any_of(_running.cbegin(), _running.cend(), [&](const auto &other) {
-        return other.get() != upload && other->resumable && other->tusRow && other->tusRow->spaceId == row.spaceId && other->tusRow->parentId == row.parentId
-            && other->tusRow->name == row.name;
-    });
-    upload->resumable = _store && !upload->parentId.isEmpty() && !inUse;
-
     bool resume = false;
-    if (upload->resumable) {
+    if (upload->resumable && _store) {
         if (auto stored = _store->upload(row.spaceId, row.parentId, row.name)) {
             const bool sameContent = stored->size == row.size && stored->mtime == row.mtime && stored->checksum == row.checksum;
-            const bool expired = stored->created < nowSecs() - std::chrono::duration_cast<std::chrono::seconds>(UploadRowLifetime).count();
+            const bool expired = stored->expires <= nowSecs();
             if (sameContent && !expired && stored->uploadUrl.isValid()) {
                 qCInfo(lcFpTransfers) << "Resuming the upload of" << upload->transferId << upload->relPath << "from" << stored->offset << "bytes";
                 row = *stored;
@@ -1010,6 +1043,9 @@ void TransferManager::startTusJob(Transfer *upload, bool resume)
     }
     upload->tus = tus;
     upload->tusResumed = resume;
+    upload->tusJobRequests = 0;
+    upload->tusJobOffset = -1;
+    upload->networkFailures = 0;
 
     // upload stays valid while connected: complete() disconnects before destroying it
     connect(tus, &TusUploadJob::requestStarted, this, [this, upload, tus](AbstractNetworkJob *request) {
@@ -1046,6 +1082,7 @@ void TransferManager::onTusRequestStarted(Transfer *upload, AbstractNetworkJob *
     const auto timeout = uploadTimeout(_timeout, upload->size);
     request->setTimeout(timeout);
     upload->job = request;
+    ++upload->tusJobRequests;
     upload->tusTracker = std::make_unique<RequestTracker>();
     upload->replyTracker = upload->tusTracker.get();
     if (upload->watchdog) {
@@ -1103,13 +1140,51 @@ void TransferManager::onTusOffsetConfirmed(Transfer *upload, qint64 offset)
     }
 
     UploadRow &row = *upload->tusRow;
-    if (HttpLogger::requestVerb(*reply) == "POST") {
+    const QByteArray verb = HttpLogger::requestVerb(*reply);
+    // what this job had confirmed before this request
+    const qint64 before = std::exchange(upload->tusJobOffset, offset);
+    if (verb == "POST") {
         row.uploadUrl = tus->uploadUrl();
         row.created = nowSecs();
+        row.expires = row.created + std::chrono::duration_cast<std::chrono::seconds>(UploadRowLifetime).count();
         row.offset = offset;
         row.resumes = 0;
+    }
+    // the server's own expiry, when earlier than ours
+    const qint64 serverExpires = httpDateToSecs(reply->rawHeader("Upload-Expires"));
+    const bool expiresEarlier = serverExpires > 0 && serverExpires < row.expires;
+    if (expiresEarlier) {
+        row.expires = serverExpires;
+    }
+    if (verb == "POST") {
         saveUploadRow(upload);
         return;
+    }
+
+    bool stalled = false;
+    if (verb == "HEAD") {
+        if (upload->tusJobRequests > 1) {
+            // TusUploadJob asks after a timed-out request: a network failure, unless it took bytes
+            if (offset > before) {
+                upload->networkFailures = 0;
+            } else if (++upload->networkFailures > MaxNetworkFailuresPerJob) {
+                qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "timed out" << upload->networkFailures
+                                         << "times in a row without progress";
+                saveUploadRow(upload);
+                Result result;
+                result.httpStatus = httpStatus;
+                complete(upload, {ErrorCode::ServerUnreachable, tr("The connection keeps timing out"), {}}, result);
+                return;
+            }
+        }
+        // the server lost bytes it had confirmed
+        stalled = offset < row.offset;
+    } else {
+        // a PATCH the server took no byte of
+        stalled = offset <= before;
+        if (!stalled) {
+            upload->networkFailures = 0;
+        }
     }
     if (offset > row.offset) {
         row.offset = offset;
@@ -1117,11 +1192,16 @@ void TransferManager::onTusOffsetConfirmed(Transfer *upload, qint64 offset)
         saveUploadRow(upload);
         return;
     }
+    if (!stalled) {
+        if (expiresEarlier) {
+            saveUploadRow(upload);
+        }
+        return;
+    }
 
-    // a HEAD (a resume) or a PATCH the server took nothing of
     ++row.resumes;
-    qCInfo(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "made no progress beyond" << row.offset << "bytes (server:" << offset
-                          << "), resume" << row.resumes;
+    qCInfo(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << verb << "confirmed" << offset << "bytes, no progress beyond" << row.offset
+                          << "; count" << row.resumes;
     if (row.resumes <= MaxResumesWithoutProgress) {
         saveUploadRow(upload);
         return;
@@ -1129,7 +1209,7 @@ void TransferManager::onTusOffsetConfirmed(Transfer *upload, qint64 offset)
     removeUploadRow(upload);
     if (!row.restarted) {
         qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "starts over after" << MaxResumesWithoutProgress
-                                 << "resumes without progress";
+                                 << "confirmations without progress";
         row.restarted = true;
         startTusOver(upload);
         return;
@@ -1152,6 +1232,7 @@ void TransferManager::onTusFinished(Transfer *upload)
         removeUploadRow(upload);
         result.etag = Utility::normalizeEtag(tus->etag());
         result.fileId = QString::fromUtf8(tus->fileId());
+        result.checksum = upload->checksumHeader;
         complete(upload, {}, result);
         return;
     }
@@ -1195,13 +1276,16 @@ void TransferManager::onTusFinished(Transfer *upload)
     if (HttpLogger::requestVerb(*reply) == "POST") {
         // the creation answers as a PUT would
         error = httpStatus == 409 ? Error{ErrorCode::NoSuchItem, message, {}} : errorForFailedRequest(reply->error(), httpStatus, request->timedOut(), message);
+    } else if (upload->tusResumed && httpStatus >= 400 && httpStatus < 500 && httpStatus != 401 && httpStatus != 409 && httpStatus != 423 && httpStatus != 429) {
+        // gone, its token expired, or refused otherwise: resuming it again would fail the same way
+        qCWarning(lcFpTransfers) << "The server refuses the resumed upload of" << upload->transferId << upload->relPath << "at" << tus->uploadUrl()
+                                 << "with" << httpStatus << "- starting over";
+        removeUploadRow(upload);
+        startTusOver(upload);
+        return;
     } else if (httpStatus == 404 || httpStatus == 410) {
         qCWarning(lcFpTransfers) << "The server no longer has the upload of" << upload->transferId << upload->relPath << "at" << tus->uploadUrl();
         removeUploadRow(upload);
-        if (upload->tusResumed) {
-            startTusOver(upload);
-            return;
-        }
         error = {ErrorCode::CannotSynchronize, message, {}};
     } else if (httpStatus == 409) {
         // the offset we sent isn't the server's: the next resume asks it
@@ -1471,6 +1555,7 @@ void TransferManager::onUploadFinished(Transfer *upload)
     qCInfo(lcFpTransfers) << "Uploaded" << upload->transferId << upload->relPath << upload->size << "bytes";
     result.etag = etag;
     result.fileId = QString::fromUtf8(reply->rawHeader("OC-FileId"));
+    result.checksum = upload->checksumHeader;
     complete(upload, {}, result);
 }
 
@@ -1563,7 +1648,7 @@ void TransferManager::complete(Transfer *transfer, const Error &error, const Res
     if (downloadCompletion) {
         downloadCompletion(error, result.etag, result.size, result.mtime, result.checksum);
     } else {
-        uploadCompletion(error, result.etag, result.fileId, result.httpStatus);
+        uploadCompletion(error, UploadResult{result.etag, result.fileId, result.httpStatus, result.checksum});
     }
     if (self) {
         startQueued();

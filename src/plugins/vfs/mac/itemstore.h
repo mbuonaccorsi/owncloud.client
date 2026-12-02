@@ -98,6 +98,8 @@ struct UploadRow
     qint64 offset = 0;
     /// seconds since the epoch when the server created the upload
     qint64 created = 0;
+    /// seconds since the epoch from which the upload isn't resumed (TransferManager: created plus its lifetime, or the server's Upload-Expires if earlier)
+    qint64 expires = 0;
     /// resumes since the offset last advanced
     int resumes = 0;
     /// the upload was started over once after too many resumes without progress
@@ -274,8 +276,8 @@ public:
     bool saveUpload(const UploadRow &row);
     /// Removes the row of this target; true also when there was none.
     bool removeUpload(const QString &spaceId, const QString &parentId, const QString &name);
-    /// Deletes the rows created before createdBefore (seconds since the epoch), every Space's. Returns the count, -1 on error.
-    int pruneUploads(qint64 createdBefore);
+    /// Deletes the rows whose expires is at or before now (seconds since the epoch), every Space's. Returns the count, -1 on error.
+    int pruneUploads(qint64 now);
 
     // Maintenance
 

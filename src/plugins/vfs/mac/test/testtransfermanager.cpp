@@ -294,7 +294,22 @@ struct UploadOutcome
     QString fileId;
     int httpStatus = -1;
     bool fdClosedAtCompletion = false;
+    /// only from the resumable upload()
+    QByteArray checksum;
 };
+
+TransferManager::UploadResultCompletion resultRecorder(UploadOutcome &outcome, int fd)
+{
+    return [&outcome, fd](const Error &error, const TransferManager::UploadResult &result) {
+        ++outcome.calls;
+        outcome.error = error;
+        outcome.etag = result.etag;
+        outcome.fileId = result.fileId;
+        outcome.httpStatus = result.httpStatus;
+        outcome.checksum = result.checksum;
+        outcome.fdClosedAtCompletion = fd < 0 || isClosed(fd);
+    };
+}
 
 TransferManager::UploadCompletion uploadRecorder(UploadOutcome &outcome, int fd)
 {
@@ -418,6 +433,16 @@ public:
     QMap<QString, Upload> uploads;
     /// accept at most this many bytes of each POST or PATCH body; -1: all
     qint64 acceptLimit = -1;
+    /// sent as Upload-Expires with the replies to POST and PATCH when not empty
+    QByteArray uploadExpires;
+
+    /// The server loses the bytes of every upload beyond size.
+    void truncateAll(qint64 size)
+    {
+        for (auto &upload : uploads) {
+            upload.data.truncate(size);
+        }
+    }
     /// consulted for every request after it is recorded; return a reply to replace the server's
     std::function<QNetworkReply *(const QByteArray &verb, QNetworkAccessManager::Operation, const QNetworkRequest &)> hook;
 
@@ -483,6 +508,9 @@ private:
         QList<std::pair<QByteArray, QByteArray>> headers{{"Upload-Offset", QByteArray::number(upload.data.size())}, {"Tus-Resumable", "1.0.0"}};
         if (status == 201) {
             headers.append({"Location", location.toUtf8()});
+        }
+        if (!uploadExpires.isEmpty()) {
+            headers.append({"Upload-Expires", uploadExpires});
         }
         if (upload.data.size() == upload.length && !upload.done) {
             upload.done = true;
@@ -614,7 +642,7 @@ class TestTransferManager : public QObject
     {
         UploadOutcome outcome;
         const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY);
-        manager.upload(account, account->davUrl(), relPath, parentId, fd, mtime, ifMatch, ifNoneMatchAny, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        manager.upload(account, account->davUrl(), relPath, parentId, fd, mtime, ifMatch, ifNoneMatchAny, QStringLiteral("t"), resultRecorder(outcome, fd));
         if (!QTest::qWaitFor([&] { return outcome.calls > 0; }, 20s)) {
             outcome.calls = -1;
         }
@@ -3259,6 +3287,8 @@ private Q_SLOTS:
         QVERIFY(info);
         QCOMPARE(outcome.fileId, QString::fromUtf8(info->fileId));
         QCOMPARE(outcome.httpStatus, 204);
+        // what to compare with the listing's checksum, as the etag is empty
+        QCOMPARE(outcome.checksum, "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
 
         QCOMPARE(server.dataOf(QStringLiteral("dir/big.bin")), content);
         QCOMPARE(info->contentSize, 350);
@@ -3292,23 +3322,29 @@ private Q_SLOTS:
         QTest::addColumn<QString>("ifMatch");
         QTest::addColumn<bool>("ifNoneMatchAny");
         QTest::addColumn<bool>("expectTus");
+        QTest::addColumn<QString>("resumable");
 
         const QString creation = QStringLiteral("creation,creation-with-upload");
         const int sha1 = int(CheckSums::Algorithm::SHA1);
-        QTest::newRow("larger than a chunk: TUS") << qint64(101) << quint64(100) << creation << sha1 << qint64(1) << QString() << false << true;
-        QTest::newRow("If-None-Match: TUS") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QString() << true << true;
-        QTest::newRow("one chunk: PUT") << qint64(100) << quint64(100) << creation << sha1 << qint64(1) << QString() << false << false;
-        QTest::newRow("If-Match: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QStringLiteral("\"e\"") << false << false;
-        QTest::newRow("If-Match any: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QStringLiteral("*") << false << false;
+        QTest::newRow("larger than a chunk: TUS") << qint64(101) << quint64(100) << creation << sha1 << qint64(1) << QString() << false << true << QStringLiteral("yes");
+        QTest::newRow("If-None-Match: TUS") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QString() << true << true << QStringLiteral("yes");
+        QTest::newRow("one chunk: PUT") << qint64(100) << quint64(100) << creation << sha1 << qint64(1) << QString() << false << false << QStringLiteral("yes");
+        QTest::newRow("If-Match: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QStringLiteral("\"e\"") << false << false << QStringLiteral("yes");
+        QTest::newRow("If-Match any: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QStringLiteral("*") << false << false << QStringLiteral("yes");
         QTest::newRow("no creation-with-upload: PUT") << qint64(500) << quint64(100) << QStringLiteral("creation") << sha1 << qint64(1) << QString() << false
-                                                      << false;
+                                                      << false << QStringLiteral("yes");
         QTest::newRow("no checksum: PUT") << qint64(500) << quint64(100) << creation << int(CheckSums::Algorithm::PARSE_ERROR) << qint64(1) << QString()
-                                          << false << false;
-        QTest::newRow("no mtime: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(0) << QString() << false << false;
-        QTest::newRow("no max chunk size, small: PUT") << qint64(500) << quint64(0) << creation << sha1 << qint64(1) << QString() << false << false;
+                                          << false << false << QStringLiteral("yes");
+        QTest::newRow("no mtime: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(0) << QString() << false << false << QStringLiteral("yes");
+        QTest::newRow("no max chunk size, small: PUT") << qint64(500) << quint64(0) << creation << sha1 << qint64(1) << QString() << false << false << QStringLiteral("yes");
         QTest::newRow("no max chunk size, large: TUS in one request")
-            << TransferManager::DefaultTusChunkSize + 1 << quint64(0) << creation << sha1 << qint64(1) << QString() << false << true;
-        QTest::newRow("no TUS: PUT") << qint64(500) << quint64(100) << QString() << sha1 << qint64(1) << QString() << false << false;
+            << TransferManager::DefaultTusChunkSize + 1 << quint64(0) << creation << sha1 << qint64(1) << QString() << false << true << QStringLiteral("yes");
+        // TUS only when resumable
+        QTest::newRow("no store: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QString() << true << false
+                                       << QStringLiteral("no store");
+        QTest::newRow("no parent id: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QString() << true << false
+                                           << QStringLiteral("no parent");
+        QTest::newRow("no TUS: PUT") << qint64(500) << quint64(100) << QString() << sha1 << qint64(1) << QString() << false << false << QStringLiteral("yes");
     }
 
     void testTusOrPut()
@@ -3321,6 +3357,7 @@ private Q_SLOTS:
         QFETCH(QString, ifMatch);
         QFETCH(bool, ifNoneMatchAny);
         QFETCH(bool, expectTus);
+        QFETCH(QString, resumable);
 
         FileInfo root;
         root.insert(QStringLiteral("f"), 1_B, 'x');
@@ -3334,17 +3371,24 @@ private Q_SLOTS:
             QVERIFY(account->capabilities().tusSupport().isValid());
         }
         FakeTus server(account);
+        auto store = openStore();
         TransferManager manager;
+        if (resumable != QLatin1String("no store")) {
+            manager.setResumeStore(store.get(), QStringLiteral("space"));
+        }
         const auto [unused, path] = newSparseSource(size);
         ::close(unused);
         // a free name for the creations, the existing one for If-Match
         const QString target = ifMatch.isNull() ? QStringLiteral("new") : QStringLiteral("f");
-        const auto outcome = uploadFile(manager, account, target, path, mtime, ifMatch.isNull() ? std::nullopt : std::optional<QString>(ifMatch), ifNoneMatchAny);
+        const auto outcome = uploadFile(manager, account, target, path, mtime, ifMatch.isNull() ? std::nullopt : std::optional<QString>(ifMatch), ifNoneMatchAny,
+            resumable == QLatin1String("no parent") ? QString() : QStringLiteral("parent"));
         QCOMPARE(outcome.calls, 1);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
         QCOMPARE(server.count("PUT"), expectTus ? 0 : 1);
         QCOMPARE(server.count("POST"), expectTus ? 1 : 0);
         QCOMPARE(fakeAm(account)->currentRemoteState().find(target)->contentSize, size);
+        // both paths report the checksum sent, when one was
+        QCOMPARE(outcome.checksum.isEmpty(), checksum == int(CheckSums::Algorithm::PARSE_ERROR));
         if (expectTus && maxChunkSize == 0) {
             // the whole file in the creation
             QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("POST")}));
@@ -3458,41 +3502,6 @@ private Q_SLOTS:
         QCOMPARE(server.uploads.size(), 1);
         QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
         QVERIFY(!store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin")));
-    }
-
-    // without a store, or without a parent id, nothing is kept: the next upload starts anew
-    void testTusWithoutStoreIsNotResumed_data()
-    {
-        QTest::addColumn<bool>("withStore");
-        QTest::newRow("no store") << false;
-        QTest::newRow("no parent id") << true;
-    }
-
-    void testTusWithoutStoreIsNotResumed()
-    {
-        QFETCH(bool, withStore);
-        auto accountState = createDummyAccountWithFileSupport({});
-        auto account = accountState->account();
-        setTusCapabilities(account, 100);
-        FakeTus server(account);
-        int patches = 0;
-        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
-            return verb == "PATCH" && ++patches == 1 ? failWith(QNetworkReply::RemoteHostClosedError, op, request, fakeAm(account)) : nullptr;
-        };
-        auto store = openStore();
-        TransferManager manager;
-        if (withStore) {
-            manager.setResumeStore(store.get(), QStringLiteral("space"));
-        }
-        const auto [unused, path] = newSource(pseudoRandom(250));
-        ::close(unused);
-        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path, 1, std::nullopt, false, QString());
-        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
-        QCOMPARE(uploadRowCount(), 0);
-        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path, 1, std::nullopt, false, QString());
-        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
-        QCOMPARE(server.takeVerbs(),
-            QStringList({QStringLiteral("POST"), QStringLiteral("PATCH@100"), QStringLiteral("POST"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")}));
     }
 
     void testTusStaleRowDropped_data()
@@ -3633,7 +3642,8 @@ private Q_SLOTS:
             ++mtime;
         } else {
             auto row = *store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
-            row.created = QDateTime::currentSecsSinceEpoch() - 8 * 24 * 3600;
+            QVERIFY(row.expires > QDateTime::currentSecsSinceEpoch() + 7 * 24 * 3600 - 60);
+            row.expires = QDateTime::currentSecsSinceEpoch() - 1;
             QVERIFY(store->saveUpload(row));
             if (change == QLatin1String("pruned")) {
                 TransferManager other;
@@ -3653,8 +3663,76 @@ private Q_SLOTS:
         QCOMPARE(uploadRowCount(), 0);
     }
 
-    // a resume that confirms no progress counts; after three the upload starts over once, then fails
+    // a server that loses what it confirmed: each resume below the stored offset counts; after three the upload starts over once, then fails
     void testTusNoProgressGuardAcrossCalls()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        bool dropPatches = true;
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            const bool second = request.rawHeader("Upload-Offset") == "200";
+            return verb == "PATCH" && second && dropPatches ? failWith(QNetworkReply::RemoteHostClosedError, op, request, fakeAm(account)) : nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [unused, path] = newSource(content);
+        ::close(unused);
+        const auto row = [&] { return store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin")); };
+        const QStringList resumeVerbs({QStringLiteral("HEAD"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")});
+
+        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("POST"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")}));
+        QCOMPARE(row()->offset, 200);
+        QCOMPARE(row()->resumes, 0);
+        for (int resume = 1; resume <= TransferManager::MaxResumesWithoutProgress; ++resume) {
+            server.truncateAll(100);
+            outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+            QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+            QCOMPARE(server.takeVerbs(), resumeVerbs);
+            // the PATCH@100 took bytes, but not beyond what was confirmed before: no reset
+            QCOMPARE(row()->resumes, resume);
+            QCOMPARE(row()->offset, 200);
+            QVERIFY(!row()->restarted);
+        }
+        // the fourth: a new upload
+        const QUrl firstUrl = row()->uploadUrl;
+        server.truncateAll(100);
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD"), QStringLiteral("POST"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")}));
+        QVERIFY(row()->restarted);
+        QCOMPARE(row()->resumes, 0);
+        QVERIFY(row()->uploadUrl != firstUrl);
+        for (int resume = 1; resume <= TransferManager::MaxResumesWithoutProgress; ++resume) {
+            server.truncateAll(100);
+            outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+            QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+            QCOMPARE(row()->resumes, resume);
+        }
+        server.takeVerbs();
+        // then it fails, and drops the row
+        server.truncateAll(100);
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD")}));
+        QVERIFY(!row());
+
+        // the next write starts anew and gets through
+        dropPatches = false;
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(server.takeVerbs().first(), QStringLiteral("POST"));
+        QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+    }
+
+    // dropped connections are no verdict on the upload: however often, it resumes, and never starts over
+    void testTusNetworkFailuresDoNotCount()
     {
         auto accountState = createDummyAccountWithFileSupport({});
         auto account = accountState->account();
@@ -3670,71 +3748,71 @@ private Q_SLOTS:
         const QByteArray content = pseudoRandom(250);
         const auto [unused, path] = newSource(content);
         ::close(unused);
-        const auto row = [&] { return store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin")); };
-
-        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
-        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
-        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("POST"), QStringLiteral("PATCH@100")}));
-        QCOMPARE(row()->resumes, 0);
-        for (int resume = 1; resume <= TransferManager::MaxResumesWithoutProgress; ++resume) {
-            outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        for (int call = 0; call < 3 * TransferManager::MaxResumesWithoutProgress; ++call) {
+            const auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
             QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
-            QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD"), QStringLiteral("PATCH@100")}));
-            QCOMPARE(row()->resumes, resume);
-            QVERIFY(!row()->restarted);
+            const auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+            QVERIFY(row);
+            QCOMPARE(row->resumes, 0);
+            QVERIFY(!row->restarted);
         }
-        // the fourth: a new upload
-        const QUrl firstUrl = row()->uploadUrl;
-        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
-        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
-        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD"), QStringLiteral("POST"), QStringLiteral("PATCH@100")}));
-        QVERIFY(row()->restarted);
-        QCOMPARE(row()->resumes, 0);
-        QVERIFY(row()->uploadUrl != firstUrl);
-        for (int resume = 1; resume <= TransferManager::MaxResumesWithoutProgress; ++resume) {
-            outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
-            QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
-            QCOMPARE(row()->resumes, resume);
-        }
-        server.takeVerbs();
-        // then it fails, and drops the row
-        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
-        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
-        QVERIFY(outcome.fdClosedAtCompletion);
-        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD")}));
-        QVERIFY(!row());
-
-        // progress resets the count: the next write starts anew and gets through
+        QCOMPARE(server.count("POST"), 1);
         dropPatches = false;
-        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        const auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
-        QCOMPARE(server.takeVerbs().first(), QStringLiteral("POST"));
+        QCOMPARE(server.count("POST"), 1);
         QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
     }
 
-    void testTusNoProgressGuardInOneCall_data()
+    // TusUploadJob asks with a HEAD after each timeout, and would go on for ever: bounded, the row kept
+    void testTusEveryPatchTimesOut()
     {
-        QTest::addColumn<QString>("how");
-        // TusUploadJob asks with a HEAD after each timeout, and would go on for ever
-        QTest::newRow("every PATCH times out") << QStringLiteral("timeout");
-        // TusUploadJob sends the same chunk again for ever
-        QTest::newRow("the server takes nothing") << QStringLiteral("nothing");
-    }
-
-    void testTusNoProgressGuardInOneCall()
-    {
-        QFETCH(QString, how);
         auto accountState = createDummyAccountWithFileSupport({});
         auto account = accountState->account();
         setTusCapabilities(account, 100);
         FakeTus server(account);
-        if (how == QLatin1String("timeout")) {
-            server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
-                return verb == "PATCH" ? failWith(QNetworkReply::TimeoutError, op, request, fakeAm(account)) : nullptr;
-            };
-        } else {
-            server.acceptLimit = 0;
-        }
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            return verb == "PATCH" ? failWith(QNetworkReply::TimeoutError, op, request, fakeAm(account)) : nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [unused, path] = newSource(content);
+        ::close(unused);
+        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(server.count("POST"), 1);
+        QCOMPARE(server.count("PATCH"), TransferManager::MaxNetworkFailuresPerJob + 1);
+        QCOMPARE(server.count("HEAD"), TransferManager::MaxNetworkFailuresPerJob + 1);
+        auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(row);
+        QCOMPARE(row->offset, 100);
+        QCOMPARE(row->resumes, 0);
+        QVERIFY(!row->restarted);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(manager.runningCount(), 0);
+
+        // the next write resumes it
+        server.hook = nullptr;
+        server.takeVerbs();
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")}));
+        QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+    }
+
+    // TusUploadJob sends the same chunk again for ever: each PATCH that takes nothing counts
+    void testTusServerTakesNothing()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        server.acceptLimit = 0;
         auto store = openStore();
         TransferManager manager;
         manager.setResumeStore(store.get(), QStringLiteral("space"));
@@ -3746,18 +3824,269 @@ private Q_SLOTS:
         QVERIFY(outcome.fdClosedAtCompletion);
         // started over once
         QCOMPARE(server.count("POST"), 2);
-        const int stalls = 2 * (TransferManager::MaxResumesWithoutProgress + 1);
-        if (how == QLatin1String("timeout")) {
-            QCOMPARE(server.count("HEAD"), stalls);
-            QCOMPARE(server.count("PATCH"), stalls);
-        } else {
-            QCOMPARE(server.count("HEAD"), 0);
-            QCOMPARE(server.count("PATCH"), stalls);
-        }
+        QCOMPARE(server.count("HEAD"), 0);
+        QCOMPARE(server.count("PATCH"), 2 * (TransferManager::MaxResumesWithoutProgress + 1));
         QCOMPARE(uploadRowCount(), 0);
         QTest::qWait(50);
         QCOMPARE(outcome.calls, 1);
         QCOMPARE(manager.runningCount(), 0);
+    }
+
+    void testTusResumedUrlRefused_data()
+    {
+        QTest::addColumn<QByteArray>("verb");
+        QTest::addColumn<int>("status");
+        QTest::addColumn<ErrorCode>("expected");
+        for (const QByteArray verb : {QByteArrayLiteral("HEAD"), QByteArrayLiteral("PATCH")}) {
+            const auto name = [&](int status) { return QStringLiteral("%1 %2").arg(QString::fromUtf8(verb)).arg(status).toUtf8(); };
+            // refused for good: dropped, started over at once
+            QTest::newRow(name(403).constData()) << verb << 403 << ErrorCode::None;
+            QTest::newRow(name(412).constData()) << verb << 412 << ErrorCode::None;
+            QTest::newRow(name(400).constData()) << verb << 400 << ErrorCode::None;
+            // the credentials' way, or worth asking again: kept
+            QTest::newRow(name(401).constData()) << verb << 401 << ErrorCode::NotAuthenticated;
+            QTest::newRow(name(423).constData()) << verb << 423 << ErrorCode::CannotSynchronize;
+            QTest::newRow(name(429).constData()) << verb << 429 << ErrorCode::CannotSynchronize;
+        }
+        QTest::newRow("PATCH 409") << QByteArrayLiteral("PATCH") << 409 << ErrorCode::CannotSynchronize;
+    }
+
+    void testTusResumedUrlRefused()
+    {
+        QFETCH(QByteArray, verb);
+        QFETCH(int, status);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        bool dropPatch = true;
+        QString firstUrl;
+        server.hook = [&](const QByteArray &seen, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            if (seen == "PATCH" && std::exchange(dropPatch, false)) {
+                return failWith(QNetworkReply::RemoteHostClosedError, op, request, fakeAm(account));
+            }
+            // only the resumed URL is refused
+            if (seen == verb && request.url().toString() == firstUrl) {
+                return new FakeErrorReply(op, request, fakeAm(account), status);
+            }
+            return nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [unused, path] = newSource(content);
+        ::close(unused);
+        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        firstUrl = server.uploads.firstKey();
+        server.takeVerbs();
+
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, expected);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        const auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        if (expected == ErrorCode::None) {
+            QCOMPARE(server.count("POST"), 1);
+            QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+            QVERIFY(!row);
+        } else {
+            QCOMPARE(outcome.httpStatus, status);
+            QCOMPARE(server.count("POST"), 0);
+            QVERIFY(row);
+            QCOMPARE(row->uploadUrl.toString(), firstUrl);
+            QCOMPARE(row->offset, 100);
+        }
+    }
+
+    // the server's Upload-Expires caps the row's lifetime
+    void testTusUploadExpires()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        bool dropPatch = true;
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            return verb == "PATCH" && std::exchange(dropPatch, false) ? failWith(QNetworkReply::RemoteHostClosedError, op, request, fakeAm(account)) : nullptr;
+        };
+        const auto httpDate = [](const QDateTime &time) {
+            return QLocale::c().toString(time.toUTC(), QStringLiteral("ddd, dd MMM yyyy HH:mm:ss 'GMT'")).toLatin1();
+        };
+        const QDateTime inAnHour = QDateTime::currentDateTimeUtc().addSecs(3600);
+        server.uploadExpires = httpDate(inAnHour);
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [unused, path] = newSource(content);
+        ::close(unused);
+        auto outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(row);
+        QCOMPARE(row->expires, inAnHour.toSecsSinceEpoch());
+
+        // without it, the row's own lifetime
+        QVERIFY(store->removeUpload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin")));
+        server.uploadExpires.clear();
+        dropPatch = true;
+        server.takeVerbs();
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QCOMPARE(outcome.error.code, ErrorCode::ServerUnreachable);
+        row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(row);
+        QVERIFY(qAbs(row->expires - row->created - 7 * 24 * 3600) < 5);
+
+        // past the server's expiry: not resumed
+        row->expires = QDateTime::currentSecsSinceEpoch() - 1;
+        QVERIFY(store->saveUpload(*row));
+        server.takeVerbs();
+        outcome = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(server.takeVerbs().first(), QStringLiteral("POST"));
+        QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+    }
+
+    void testTusParkedAndCredentialsRejected_data()
+    {
+        QTest::addColumn<bool>("signedOut");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("transient refresh failure") << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("signed out") << true << ErrorCode::NotAuthenticated;
+    }
+
+    // a PATCH parked for a credential refresh that fails ends the upload; the row stays for the next write
+    void testTusParkedAndCredentialsRejected()
+    {
+        QFETCH(bool, signedOut);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        auto credentials = account->credentials();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        bool reject = true;
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            if (reject && verb == "PATCH") {
+                Q_EMIT credentials->authenticationStarted();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const QByteArray content = pseudoRandom(250);
+        const auto [fd, path] = newSource(content);
+        UploadOutcome outcome;
+        manager.upload(account, account->davUrl(), QStringLiteral("big.bin"), QStringLiteral("parent"), fd, 1700000000, std::nullopt, false,
+            QStringLiteral("t"), resultRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(outcome.calls, 0);
+
+        reject = false;
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(false);
+        }
+        Q_EMIT credentials->authenticationFailed();
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, expected);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(true);
+        }
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+        const auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(row);
+        QCOMPARE(row->offset, 100);
+
+        server.takeVerbs();
+        const auto resumed = uploadFile(manager, account, QStringLiteral("big.bin"), path);
+        QVERIFY2(!resumed.error, qPrintable(resumed.error.message));
+        QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("HEAD"), QStringLiteral("PATCH@100"), QStringLiteral("PATCH@200")}));
+        QCOMPARE(server.dataOf(QStringLiteral("big.bin")), content);
+    }
+
+    // a PATCH parked for a refresh that never ends: the watchdog ends the upload, the row stays
+    void testTusWatchdogWhileParked()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        JobQueueGuard guard(account->jobQueue());
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            if (verb == "PATCH") {
+                guard.block();
+                return new FakeErrorReply(op, request, fakeAm(account), 401);
+            }
+            return nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setTimeout(1s);
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const auto [fd, path] = newSource(pseudoRandom(250));
+        UploadOutcome outcome;
+        QElapsedTimer timer;
+        timer.start();
+        manager.upload(account, account->davUrl(), QStringLiteral("big.bin"), QStringLiteral("parent"), fd, 1700000000, std::nullopt, false,
+            QStringLiteral("t"), resultRecorder(outcome, fd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QTRY_COMPARE_WITH_TIMEOUT(outcome.calls, 1, 5000);
+        QVERIFY(timer.elapsed() >= 1900);
+        // the refresh never ended: still waiting for credentials
+        QCOMPARE(outcome.error.code, ErrorCode::NotAuthenticated);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        const auto row = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(row);
+        QCOMPARE(row->offset, 100);
+        // the parked request went with the upload: releasing the queue resends nothing
+        const int patches = server.count("PATCH");
+        guard.unblock();
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(server.count("PATCH"), patches);
+    }
+
+    // two uploads to the same target at once: the second doesn't touch the first one's row, and goes by PUT
+    void testTusTargetInUse()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        setTusCapabilities(account, 100);
+        FakeTus server(account);
+        server.hook = [&](const QByteArray &verb, QNetworkAccessManager::Operation op, const QNetworkRequest &request) -> QNetworkReply * {
+            return verb == "PATCH" ? new FakeHangingReply(op, request, fakeAm(account)) : nullptr;
+        };
+        auto store = openStore();
+        TransferManager manager;
+        manager.setResumeStore(store.get(), QStringLiteral("space"));
+        const auto [fd, path] = newSource(pseudoRandom(250));
+        UploadOutcome first;
+        manager.upload(account, account->davUrl(), QStringLiteral("big.bin"), QStringLiteral("parent"), fd, 1700000000, std::nullopt, false,
+            QStringLiteral("first"), resultRecorder(first, fd));
+        QTRY_COMPARE(server.count("PATCH"), 1);
+        const auto before = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(before);
+
+        const QByteArray other = pseudoRandom(300);
+        const auto [unused, otherPath] = newSource(other);
+        ::close(unused);
+        const auto second = uploadFile(manager, account, QStringLiteral("big.bin"), otherPath);
+        QVERIFY2(!second.error, qPrintable(second.error.message));
+        QCOMPARE(server.count("POST"), 1);
+        QCOMPARE(server.count("PUT"), 1);
+        QCOMPARE(first.calls, 0);
+        const auto after = store->upload(QStringLiteral("space"), QStringLiteral("parent"), QStringLiteral("big.bin"));
+        QVERIFY(after);
+        QCOMPARE(after->uploadUrl, before->uploadUrl);
+        QCOMPARE(after->size, 250);
+        manager.cancel(QStringLiteral("first"));
+        QCOMPARE(first.error.code, ErrorCode::Cancelled);
     }
 
     void testTusCancelKeepsTheRow_data()
@@ -3787,7 +4116,7 @@ private Q_SLOTS:
         const int baseline = openDescriptors() - 1;
         UploadOutcome outcome;
         manager->upload(account, account->davUrl(), QStringLiteral("big.bin"), QStringLiteral("parent"), fd, 1700000000, std::nullopt, false,
-            QStringLiteral("t"), uploadRecorder(outcome, fd));
+            QStringLiteral("t"), resultRecorder(outcome, fd));
         QTRY_COMPARE(server.count("PATCH"), 1);
         QCOMPARE(outcome.calls, 0);
         if (how == QLatin1String("cancel")) {
@@ -3934,7 +4263,7 @@ private Q_SLOTS:
         int calls = 0;
         Error error;
         manager->upload(account, account->davUrl(), QStringLiteral("big.bin"), QStringLiteral("parent"), fd, 1700000000, std::nullopt, false,
-            QStringLiteral("t"), [&](const Error &e, const QString &, const QString &, int) {
+            QStringLiteral("t"), [&](const Error &e, const TransferManager::UploadResult &) {
                 ++calls;
                 error = e;
                 manager.reset();

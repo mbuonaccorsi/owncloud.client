@@ -34,6 +34,7 @@ const QByteArray createUploadsSql = QByteArrayLiteral("CREATE TABLE uploads ("
                                                       "upload_url TEXT NOT NULL,"
                                                       "upload_offset INTEGER NOT NULL DEFAULT 0,"
                                                       "created INTEGER NOT NULL,"
+                                                      "expires INTEGER NOT NULL DEFAULT 0,"
                                                       "resumes INTEGER NOT NULL DEFAULT 0,"
                                                       "restarted INTEGER NOT NULL DEFAULT 0,"
                                                       "PRIMARY KEY (space_id, parent_id, name))");
@@ -117,7 +118,7 @@ StoredItem readItem(const SqlQuery &query)
     return item;
 }
 
-#define UPLOAD_COLUMNS "space_id, parent_id, name, size, mtime, checksum, upload_url, upload_offset, created, resumes, restarted"
+#define UPLOAD_COLUMNS "space_id, parent_id, name, size, mtime, checksum, upload_url, upload_offset, created, expires, resumes, restarted"
 
 UploadRow readUpload(const SqlQuery &query)
 {
@@ -131,8 +132,9 @@ UploadRow readUpload(const SqlQuery &query)
     row.uploadUrl = QUrl::fromEncoded(query.baValue(6));
     row.offset = static_cast<qint64>(query.int64Value(7));
     row.created = static_cast<qint64>(query.int64Value(8));
-    row.resumes = query.intValue(9);
-    row.restarted = query.intValue(10) != 0;
+    row.expires = static_cast<qint64>(query.int64Value(9));
+    row.resumes = query.intValue(10);
+    row.restarted = query.intValue(11) != 0;
     return row;
 }
 
@@ -1327,7 +1329,7 @@ bool ItemStore::saveUpload(const UploadRow &row)
         return false;
     }
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("INSERT OR REPLACE INTO uploads (" UPLOAD_COLUMNS ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"))) {
+    if (!prepare(query, QByteArrayLiteral("INSERT OR REPLACE INTO uploads (" UPLOAD_COLUMNS ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"))) {
         return false;
     }
     // the text columns are NOT NULL, and a null QString binds as NULL
@@ -1341,8 +1343,9 @@ bool ItemStore::saveUpload(const UploadRow &row)
     query.bindValue(7, text(QString::fromUtf8(row.uploadUrl.toEncoded())));
     query.bindValue(8, row.offset);
     query.bindValue(9, row.created);
-    query.bindValue(10, row.resumes);
-    query.bindValue(11, row.restarted ? 1 : 0);
+    query.bindValue(10, row.expires);
+    query.bindValue(11, row.resumes);
+    query.bindValue(12, row.restarted ? 1 : 0);
     return run(query) && transaction.commit();
 }
 
@@ -1362,17 +1365,17 @@ bool ItemStore::removeUpload(const QString &spaceId, const QString &parentId, co
     return run(query) && transaction.commit();
 }
 
-int ItemStore::pruneUploads(qint64 createdBefore)
+int ItemStore::pruneUploads(qint64 now)
 {
     ImplicitTransaction transaction(*this);
     if (!transaction.ok()) {
         return -1;
     }
     SqlQuery query(_db);
-    if (!prepare(query, QByteArrayLiteral("DELETE FROM uploads WHERE created < ?1"))) {
+    if (!prepare(query, QByteArrayLiteral("DELETE FROM uploads WHERE expires <= ?1"))) {
         return -1;
     }
-    query.bindValue(1, createdBefore);
+    query.bindValue(1, now);
     if (!run(query)) {
         return -1;
     }

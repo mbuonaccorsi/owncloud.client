@@ -66,6 +66,7 @@ UploadRow makeUpload(const QString &spaceId, const QString &parentId, const QStr
     row.uploadUrl = QUrl(QStringLiteral("https://cloud.example/data/") + name);
     row.offset = 1024;
     row.created = QDateTime::currentSecsSinceEpoch();
+    row.expires = row.created + 7 * 24 * 3600;
     return row;
 }
 
@@ -1769,6 +1770,7 @@ private Q_SLOTS:
         QCOMPARE(stored->uploadUrl, row.uploadUrl);
         QCOMPARE(stored->offset, row.offset);
         QCOMPARE(stored->created, row.created);
+        QCOMPARE(stored->expires, row.expires);
         QCOMPARE(stored->resumes, 2);
         QVERIFY(stored->restarted);
         // not wire-visible
@@ -1801,12 +1803,12 @@ private Q_SLOTS:
         QVERIFY(_store->upload(spaceA, QStringLiteral("docs"), QStringLiteral("big.bin")));
         QCOMPARE(_store->currentSeq(), seq);
 
-        // pruning by age, every Space's
+        // pruning the expired ones, every Space's
         auto old = makeUpload(spaceB, QStringLiteral("docs"), QStringLiteral("old.bin"));
-        old.created = 1000;
+        old.expires = 1000;
         QVERIFY(_store->saveUpload(old));
-        QCOMPARE(_store->pruneUploads(1000), 0);
-        QCOMPARE(_store->pruneUploads(1001), 1);
+        QCOMPARE(_store->pruneUploads(999), 0);
+        QCOMPARE(_store->pruneUploads(1000), 1);
         QVERIFY(!_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("old.bin")));
         QVERIFY(_store->upload(spaceB, QStringLiteral("docs"), QStringLiteral("big.bin")));
 
