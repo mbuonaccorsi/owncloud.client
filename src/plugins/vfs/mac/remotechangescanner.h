@@ -7,10 +7,12 @@
 #include "itemstore.h"
 #include "remotelisting.h"
 
+#include <QHash>
 #include <QList>
 #include <QMap>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -40,22 +42,31 @@ struct DirectoryListing
     bool guarded = false;
     QString listedChildrenEtag;
     bool listedLive = false;
+    /** The directory may not be listed (403, or a 404 that persisted): instead of applying children,
+     * it becomes unlisted. Its children_etag is cleared and its descendants are tombstoned (not
+     * the directory itself); self and children are unused.
+     */
+    bool makeUnlisted = false;
 };
 
 /// How applyListings() writes.
 struct ApplyOptions
 {
-    /** A complete pass: children missing from the listings are tombstoned and children_etag is recorded.
+    /** Tombstone the live children of each applied directory that are in none of the listings.
      *
-     * false after a failed listing: upserts only, so that nothing is deleted on the strength of a
-     * partial view, and no children_etag, so that the next pass lists them again.
+     * false while deletions are held back after failed listings: an item moved into a directory
+     * whose listing failed would look deleted. Same-name replacements are applied anyway.
      */
-    bool complete = true;
+    bool tombstoneMissing = true;
+    /// Record each applied directory's children_etag (its self etag), unless something was skipped.
+    bool recordChildrenEtags = true;
+    /// Directories whose children_etag is not recorded: a failed directory and the path to it, so that the next pass reaches it.
+    QSet<QString> keepChildrenEtag;
     /** The row-level staleness guard: when >= 0, a row whose change_seq is above it (written by
      * someone else since, e.g. enumerateItems or fetchContents) is neither upserted nor tombstoned.
      */
     qint64 guardSeq = -1;
-    /// When not null, written to the Space's last_root_etag in the same transaction (complete and nothing skipped only).
+    /// When not null, written to the Space's last_root_etag in the same transaction (only if nothing was skipped).
     QString lastRootEtag;
 };
 
@@ -94,14 +105,19 @@ QString clashKey(const QString &name);
  * - with children: every child becomes a row under dirId. Of two children whose names clash
  *   (clashKey()), the one already stored under dirId stays, else the first in the server's
  *   order; the other is withheld: not stored, logged and reported in ApplyResult::withheld.
- * Rows newer than ApplyOptions::guardSeq are not written.
+ *   A child that takes the name (clashKey()) of a live row the listings no longer contain
+ *   replaces it: the old row is tombstoned with its subtree at once, also while
+ *   tombstoneMissing is off, so that no two live rows of a directory share a name.
+ * Rows newer than ApplyOptions::guardSeq are not written (and a child is not stored when the
+ * row it would replace is newer).
  *
- * Then, for a complete pass only, after all upserts (so that an id that moved to another
- * listed directory is an update, not a delete): every live stored child of an applied
- * directory that was in none of the listings is tombstoned with its subtree, unless a row
- * of that subtree is newer than guardSeq. Withheld items count as not listed. Finally, when
- * nothing was skipped, each applied directory's children_etag becomes its self etag and
- * lastRootEtag is written.
+ * Then, after all upserts (so that an id that moved to another listed directory is an update,
+ * not a delete): any remaining live row whose name clashes with a listed child is tombstoned
+ * (the invariant); with tombstoneMissing, every live stored child of an applied directory that
+ * was in none of the listings is tombstoned with its subtree, unless a row of that subtree is
+ * newer than guardSeq. Withheld items count as not listed. makeUnlisted directories are made
+ * unlisted. Finally, when nothing was skipped, each applied directory's children_etag becomes
+ * its self etag (recordChildrenEtags, except keepChildrenEtag) and lastRootEtag is written.
  */
 ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<DirectoryListing> &listings, const ApplyOptions &options);
 
@@ -116,9 +132,20 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
  * Compare with children_etag rather than the stored etag: a directory whose listing
  * failed keeps its old children_etag, so a later pass lists it again.
  *
- * A failed listing ends the walk: the upserts of the listings that succeeded are applied,
- * nothing is tombstoned, and neither children_etag nor last_root_etag is written, so that
- * the next pass walks again; finished() reports the listing's error.
+ * A directory whose listing failed is treated like an unlisted directory for that pass: the
+ * walk goes on past its subtree, and the pass is incomplete (no last_root_etag, no
+ * children_etag for it or the path to it); finished() reports the first failure. The
+ * scanner counts consecutive passes with a failure: below FailedPassesBeforeTombstones only
+ * upserts are applied (an item moved into the failed directory would look deleted, and a
+ * short outage should cost no re-download) and no children_etag is recorded; from then on
+ * deletions are applied as in a complete pass, with the failed directories as not listed,
+ * and the directories that listed get their children_etag. A complete pass resets the count.
+ * - 403 on a directory is not a failure: the directory becomes unlisted (makeUnlisted).
+ * - 404 on a directory its parent just listed is a failure; the third consecutive pass with
+ *   it makes the directory unlisted like a 403.
+ * - 5xx and timeouts are failures, never make a directory unlisted.
+ * - NotAuthenticated ends the walk (every further listing would fail too).
+ * A failed root listing ends the pass with nothing applied and doesn't count.
  *
  * Staleness: the listings are applied at the end of the walk, so the commit guards against
  * writes made meanwhile by enumerateItems or fetchContents. Each listing records its
@@ -132,6 +159,9 @@ class RemoteChangeScanner : public QObject
 {
     Q_OBJECT
 public:
+    /// Consecutive passes with a failed listing before deletions are applied anyway.
+    static constexpr int FailedPassesBeforeTombstones = 3;
+
     RemoteChangeScanner(Account *account, const QString &spaceId, ItemStore *store, QObject *parent = nullptr);
     ~RemoteChangeScanner() override;
 
@@ -154,11 +184,19 @@ Q_SIGNALS:
     void finished(const OCC::FileProvider::Error &error, bool changed);
 
 private:
-    void list(const QString &relPath, const QString &dirId);
+    struct QueuedDirectory
+    {
+        QString relPath;
+        QString dirId;
+        QString parentDirId;
+    };
+
+    void list(const QString &relPath, const QString &dirId, const QString &parentDirId);
     void onListed(const QString &relPath, const DirectoryListing &listed, const Error &error);
+    void onDirectoryFailed(const DirectoryListing &listed, const Error &error);
     void listNext();
-    /// Applies what was listed and emits finished(); error None for a complete pass.
-    void commit(const Error &error);
+    /// Applies what was listed and emits finished().
+    void commit();
     void finish(const Error &error, bool changed);
 
     QPointer<Account> _account;
@@ -173,9 +211,16 @@ private:
     qint64 _guardSeq = -1;
     bool _followUpNeeded = false;
     QPointer<RemoteListingJob> _job;
-    /// (relPath, dirId) still to list
-    QList<std::pair<QString, QString>> _queue;
+    QList<QueuedDirectory> _queue;
     QList<DirectoryListing> _listings;
+    /// the directories whose listing failed in this pass
+    QList<std::pair<QString, Error>> _failures;
+    /// walked directory id -> the directory whose listing queued it
+    QHash<QString, QString> _parentOf;
+    /// consecutive passes with a failed listing (in memory)
+    int _failedPasses = 0;
+    /// per directory: consecutive passes with a 404 on its listing
+    QHash<QString, int> _notFoundPasses;
     QMap<QString, QStringList> _withheld;
 };
 

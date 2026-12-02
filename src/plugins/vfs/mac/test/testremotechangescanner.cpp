@@ -144,12 +144,27 @@ public:
         }
     }
 
-    /// Runs one pass; false when it didn't finish.
+    /// Runs one pass; false when it didn't finish or left two live rows with the same (parent, name).
     bool scan()
     {
         const int before = finishedCount;
         _scanner->start();
-        return QTest::qWaitFor([&] { return finishedCount > before; }, 10s);
+        return QTest::qWaitFor([&] { return finishedCount > before; }, 10s) && uniqueNames();
+    }
+
+    /// The invariant: never two live rows with the same (parent, name).
+    bool uniqueNames()
+    {
+        QSet<QString> keys;
+        for (const auto &row : _store.workingSet({}, -1)) {
+            const QString key = row.parentId + QChar::Null + row.name;
+            if (keys.contains(key)) {
+                qWarning() << "two live rows named" << row.name << "under" << row.parentId;
+                return false;
+            }
+            keys.insert(key);
+        }
+        return true;
     }
 
     /// Seeds a listed root, scans, then lists each of dirs (parents first) as if the user had opened them.
@@ -502,6 +517,165 @@ private Q_SLOTS:
         space.remote().insert(QStringLiteral("C/D/d3"), 1_B);
         QVERIFY(space.scan());
         QVERIFY(space.row(QStringLiteral("C/D/d3")));
+    }
+
+    void testPermanentlyFailingDirectory()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C"), QStringLiteral("S")}));
+        const QString lastRootEtag = space.lastRootEtag();
+        const QString a2Id = idOf(space.remote(), QStringLiteral("A/a2"));
+        const QString cChildrenEtag = space.row(QStringLiteral("C"))->childrenEtag;
+        const qint64 c1Size = space.row(QStringLiteral("C/c1"))->size;
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().setContents(QStringLiteral("S/s1"), 77_B);
+        space.remote().setContents(QStringLiteral("C/c1"), 5_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 500);
+
+        for (int pass = 1; pass <= 2; ++pass) {
+            space.requests.clear();
+            QVERIFY(space.scan());
+            QCOMPARE(space.lastError.code, ErrorCode::CannotSynchronize);
+            // the walk goes on past C into its later sibling
+            QCOMPARE(propfindPaths(space.requests), QStringList({QString(), QStringLiteral("A"), QStringLiteral("C"), QStringLiteral("S")}));
+            QCOMPARE(space.row(QStringLiteral("S/s1"))->size, 77);
+            // deletions held back, nothing marked listed
+            QVERIFY2(space.store().item(a2Id), qPrintable(QString::number(pass)));
+            QCOMPARE(space.lastRootEtag(), lastRootEtag);
+            QCOMPARE(space.row(QStringLiteral("C"))->childrenEtag, cChildrenEtag);
+        }
+
+        // the third failing pass delivers the deletions elsewhere
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QCOMPARE(space.lastError.code, ErrorCode::CannotSynchronize);
+        QVERIFY(!space.store().item(a2Id));
+        QCOMPARE(space.row(QStringLiteral("A"))->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+        QCOMPARE(space.row(QStringLiteral("S"))->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("S"))->etag));
+        // C and the path to it stay unlisted-looking; C's own rows are untouched
+        QCOMPARE(space.row(QStringLiteral("C"))->childrenEtag, cChildrenEtag);
+        QCOMPARE(space.row(QStringLiteral("C/c1"))->size, c1Size);
+        QCOMPARE(space.lastRootEtag(), lastRootEtag);
+
+        // and the scan keeps coming back to C without completing
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QCOMPARE(space.lastError.code, ErrorCode::CannotSynchronize);
+        QCOMPARE(propfindPaths(space.requests), QStringList({QString(), QStringLiteral("C")}));
+        QCOMPARE(space.lastRootEtag(), lastRootEtag);
+
+        // recovered: complete, and the count starts over
+        fakeAm(space.account())->errorPaths().clear();
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QCOMPARE(space.row(QStringLiteral("C/c1"))->size, 5);
+        QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+        const QString a1Id = idOf(space.remote(), QStringLiteral("A/a1"));
+        space.remote().remove(QStringLiteral("A/a1"));
+        space.remote().setContents(QStringLiteral("C/c2"), 5_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 500);
+        QVERIFY(space.scan());
+        QVERIFY(space.store().item(a1Id));
+    }
+
+    void testForbiddenDirectoryBecomesUnlisted()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString cId = idOf(space.remote(), QStringLiteral("C"));
+        const QString c1Id = idOf(space.remote(), QStringLiteral("C/c1"));
+        const QString c2Id = idOf(space.remote(), QStringLiteral("C/c2"));
+        const QString a2Id = idOf(space.remote(), QStringLiteral("A/a2"));
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().setContents(QStringLiteral("C/c1"), 5_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 403);
+
+        QVERIFY(space.scan());
+        // not a failure: the pass completes
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+        QVERIFY(!space.store().item(a2Id));
+        // C stays, unlisted and empty in the store
+        QVERIFY(space.store().item(cId));
+        QVERIFY(space.store().item(cId)->childrenEtag.isNull());
+        QVERIFY(!space.store().item(c1Id));
+        QVERIFY(!space.store().item(c2Id));
+
+        // unlisted: later changes inside it are not walked
+        fakeAm(space.account())->errorPaths().clear();
+        space.remote().setContents(QStringLiteral("C/c2"), 6_B);
+        space.requests.clear();
+        QVERIFY(space.scan());
+        QVERIFY(!space.lastError);
+        QCOMPARE(propfindPaths(space.requests), QStringList({QString()}));
+    }
+
+    void testPersistent404MakesDirectoryUnlisted()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString cId = idOf(space.remote(), QStringLiteral("C"));
+        const QString c1Id = idOf(space.remote(), QStringLiteral("C/c1"));
+        const QString a2Id = idOf(space.remote(), QStringLiteral("A/a2"));
+        const QString lastRootEtag = space.lastRootEtag();
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().setContents(QStringLiteral("C/c1"), 5_B);
+        // the root lists C, but C's own listing answers 404
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 404);
+
+        for (int pass = 1; pass <= 2; ++pass) {
+            QVERIFY(space.scan());
+            QCOMPARE(space.lastError.code, ErrorCode::NoSuchItem);
+            // transient: C keeps its rows, deletions are held back
+            QVERIFY(!space.store().item(cId)->childrenEtag.isNull());
+            QVERIFY(space.store().item(c1Id));
+            QVERIFY(space.store().item(a2Id));
+            QCOMPARE(space.lastRootEtag(), lastRootEtag);
+        }
+        // the third pass treats it like a 403, and completes
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(space.store().item(cId));
+        QVERIFY(space.store().item(cId)->childrenEtag.isNull());
+        QVERIFY(!space.store().item(c1Id));
+        QVERIFY(!space.store().item(a2Id));
+        QCOMPARE(space.lastRootEtag(), QString::fromUtf8(space.remote().etag));
+    }
+
+    void testSameNameReplacementDuringAnIncompletePass()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("C")}));
+        const QString aId = idOf(space.remote(), QStringLiteral("A"));
+        const QString oldId = idOf(space.remote(), QStringLiteral("A/a1"));
+        const QString a2Id = idOf(space.remote(), QStringLiteral("A/a2"));
+        space.remote().remove(QStringLiteral("A/a1"));
+        space.remote().insert(QStringLiteral("A/a1"), 5_B);
+        space.remote().remove(QStringLiteral("A/a2"));
+        space.remote().insert(QStringLiteral("A/A2"), 5_B);
+        const QString newId = idOf(space.remote(), QStringLiteral("A/a1"));
+        QVERIFY(newId != oldId);
+        space.remote().setContents(QStringLiteral("C/c1"), 5_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("C"), 500);
+
+        // scan() checks that no two live rows share a name
+        QVERIFY(space.scan());
+        QCOMPARE(space.lastError.code, ErrorCode::CannotSynchronize);
+        QStringList named;
+        for (const auto &row : space.store().children(aId, {}, -1)) {
+            if (row.name == QStringLiteral("a1")) {
+                named.append(row.id);
+            }
+        }
+        QCOMPARE(named, QStringList({newId}));
+        QVERIFY(!space.store().item(oldId));
+        // a case-only clash is a replacement too
+        QVERIFY(!space.store().item(a2Id));
+        QVERIFY(space.row(QStringLiteral("A/A2")));
     }
 
     void testRevivedDirectoryIsUnlisted()

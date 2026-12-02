@@ -9,6 +9,7 @@
 #include <QLoggingCategory>
 #include <QSet>
 
+#include <algorithm>
 #include <tuple>
 
 using namespace OCC;
@@ -108,9 +109,9 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
     };
 
     ItemStore::Transaction transaction(*store);
-    QSet<QString> seen;
-    QList<const DirectoryListing *> applied;
 
+    // the listings that pass the directory-level guard
+    QList<const DirectoryListing *> passing;
     for (const auto &listing : listings) {
         const auto existing = store->item(listing.dirId, /*includeDeleted=*/true);
         const bool live = existing && !existing->deleted;
@@ -128,34 +129,67 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
             result.skipped = true;
             continue;
         }
-        seen.insert(listing.dirId);
-        applied.append(&listing);
+        passing.append(&listing);
+    }
+    // where each listed id is listed: a row listed elsewhere moved there, it isn't replaced
+    QHash<QString, QString> listedIn;
+    for (const auto *listing : std::as_const(passing)) {
+        if (listing->withChildren && !listing->makeUnlisted) {
+            for (const auto &child : listing->children) {
+                listedIn.insert(child.id, listing->dirId);
+            }
+        }
+    }
+
+    QSet<QString> seen;
+    QList<std::pair<const DirectoryListing *, QSet<QString>>> applied;
+    for (const auto *listing : std::as_const(passing)) {
+        seen.insert(listing->dirId);
+        if (listing->makeUnlisted) {
+            continue;
+        }
 
         // the self entry, built from the existing row: the name and parent stay the store's (a listing is by path)
+        const auto existing = store->item(listing->dirId);
+        if (!existing) {
+            // tombstoned by an earlier listing of this commit
+            result.skipped = true;
+            continue;
+        }
         if (isNewer(existing)) {
             result.skipped = true;
         } else {
             StoredItem row = *existing;
-            row.etag = listing.self.etag;
-            row.perms = listing.self.perms.toString();
-            if (listing.dirId != space.rootItemId) {
+            row.etag = listing->self.etag;
+            row.perms = listing->self.perms.toString();
+            if (listing->dirId != space.rootItemId) {
                 // the Space root gets etag and perms only (ruling 12), any other directory the server columns
-                row.isDir = listing.self.isDir;
-                row.size = listing.self.size;
-                row.mtime = listing.self.mtime;
-                row.checksum = listing.self.checksumHeader;
-                row.shared = listing.self.shared;
+                row.isDir = listing->self.isDir;
+                row.size = listing->self.size;
+                row.mtime = listing->self.mtime;
+                row.checksum = listing->self.checksumHeader;
+                row.shared = listing->self.shared;
             }
             if (store->upsert(row) < 0) {
                 return result;
             }
         }
 
-        if (!listing.withChildren) {
+        if (!listing->withChildren) {
             continue;
         }
         QStringList withheld;
-        const auto children = acceptedChildren(store, listing, &withheld);
+        const auto children = acceptedChildren(store, *listing, &withheld);
+        QSet<QString> accepted;
+        for (const auto &child : children) {
+            accepted.insert(child.id);
+        }
+        // the live rows of this directory by clash key, for same-name replacement
+        QHash<QString, QList<StoredItem>> storedByKey;
+        for (const auto &stored : store->children(listing->dirId, {}, -1)) {
+            storedByKey[clashKey(stored.name)].append(stored);
+        }
+
         for (const auto &child : children) {
             if (child.id == space.rootItemId) {
                 qCWarning(lcFpScanner) << "Skipping" << child.name << ": it has the id of the Space root";
@@ -167,54 +201,118 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
                 result.skipped = true;
                 continue;
             }
-            if (store->upsert(rowFor(child, space.spaceId, listing.dirId)) < 0) {
-                return result;
-            }
-        }
-        result.withheld.insert(listing.dirId, withheld);
-    }
-
-    if (options.complete) {
-        // after all upserts: an id that reappeared in another listed directory moved
-        for (const auto *listing : std::as_const(applied)) {
-            if (!listing->withChildren) {
-                continue;
-            }
-            for (const auto &stored : store->children(listing->dirId, {}, -1)) {
-                if (seen.contains(stored.id)) {
+            // a new item took the name of one that is gone: the old row goes now, also while
+            // other tombstones are held back, so that no two live rows share a name
+            bool blocked = false;
+            for (const auto &old : storedByKey.value(clashKey(child.name))) {
+                if (old.id == child.id || accepted.contains(old.id) || listedIn.contains(old.id)) {
                     continue;
                 }
-                if (options.guardSeq >= 0 && subtreeHasNewer(stored.id)) {
-                    qCInfo(lcFpScanner) << "Not deleting" << stored.id << stored.name << ": its subtree changed since it was listed";
-                    result.skipped = true;
-                    continue;
+                if (options.guardSeq >= 0 && subtreeHasNewer(old.id)) {
+                    // the old one was confirmed after this listing was taken: decide in the next pass
+                    qCInfo(lcFpScanner) << "Not replacing" << old.id << old.name << "with" << child.id << ": it changed since it was listed";
+                    blocked = true;
+                    break;
                 }
-                qCInfo(lcFpScanner) << "Gone from the server:" << stored.id << stored.name;
-                if (store->tombstoneSubtree(stored.id) < 0) {
+                qCInfo(lcFpScanner) << "Replaced on the server:" << old.id << old.name << "by" << child.id;
+                if (store->tombstoneSubtree(old.id) < 0) {
                     return result;
                 }
             }
+            if (blocked) {
+                result.skipped = true;
+                continue;
+            }
+            if (store->upsert(rowFor(child, space.spaceId, listing->dirId)) < 0) {
+                return result;
+            }
+        }
+        result.withheld.insert(listing->dirId, withheld);
+        applied.append({listing, accepted});
+    }
+
+    // after all upserts: an id that reappeared in another listed directory moved
+    for (const auto &entry : std::as_const(applied)) {
+        const DirectoryListing *listing = entry.first;
+        const QSet<QString> &accepted = entry.second;
+        // the invariant, whatever happened above: never two live rows with clashing names in one directory
+        QHash<QString, QList<StoredItem>> byKey;
+        for (const auto &stored : store->children(listing->dirId, {}, -1)) {
+            byKey[clashKey(stored.name)].append(stored);
+        }
+        for (const auto &group : std::as_const(byKey)) {
+            const bool clashesWithListed = std::any_of(group.cbegin(), group.cend(), [&](const StoredItem &row) { return accepted.contains(row.id); });
+            if (group.size() < 2 || !clashesWithListed) {
+                continue;
+            }
+            for (const auto &row : group) {
+                if (!accepted.contains(row.id)) {
+                    qCWarning(lcFpScanner) << "Removing" << row.id << row.name << ": its name clashes with a listed item";
+                    if (store->tombstoneSubtree(row.id) < 0) {
+                        return result;
+                    }
+                }
+            }
+        }
+
+        if (!options.tombstoneMissing) {
+            continue;
+        }
+        for (const auto &stored : store->children(listing->dirId, {}, -1)) {
+            if (seen.contains(stored.id)) {
+                continue;
+            }
+            if (options.guardSeq >= 0 && subtreeHasNewer(stored.id)) {
+                qCInfo(lcFpScanner) << "Not deleting" << stored.id << stored.name << ": its subtree changed since it was listed";
+                result.skipped = true;
+                continue;
+            }
+            qCInfo(lcFpScanner) << "Gone from the server:" << stored.id << stored.name;
+            if (store->tombstoneSubtree(stored.id) < 0) {
+                return result;
+            }
         }
     }
 
-    // only a complete view of every applied directory marks them listed
-    if (options.complete && !result.skipped) {
-        for (const auto *listing : std::as_const(applied)) {
-            if (listing->withChildren) {
+    // a directory that may not be listed (403): unlisted, its descendants gone from the store
+    for (const auto *listing : std::as_const(passing)) {
+        if (!listing->makeUnlisted) {
+            continue;
+        }
+        qCInfo(lcFpScanner) << "Making" << listing->dirId << "unlisted";
+        if (!store->setChildrenEtag(listing->dirId, QString())) {
+            return result;
+        }
+        for (const auto &stored : store->children(listing->dirId, {}, -1)) {
+            if (options.guardSeq >= 0 && subtreeHasNewer(stored.id)) {
+                result.skipped = true;
+                continue;
+            }
+            if (store->tombstoneSubtree(stored.id) < 0) {
+                return result;
+            }
+        }
+    }
+
+    // only a complete view of a directory marks it listed
+    if (options.recordChildrenEtags && !result.skipped) {
+        for (const auto &entry : std::as_const(applied)) {
+            const DirectoryListing *listing = entry.first;
+            if (listing->withChildren && !options.keepChildrenEtag.contains(listing->dirId)) {
                 // false for a vanished row; a database error fails the transaction
                 std::ignore = store->setChildrenEtag(listing->dirId, listing->self.etag);
             }
         }
-        if (!options.lastRootEtag.isNull()) {
-            auto row = store->space(space.spaceId);
-            if (!row) {
-                qCWarning(lcFpScanner) << "No row for Space" << space.spaceId;
-                return result;
-            }
-            row->lastRootEtag = options.lastRootEtag;
-            if (!store->upsertSpace(*row)) {
-                return result;
-            }
+    }
+    if (!options.lastRootEtag.isNull() && !result.skipped) {
+        auto row = store->space(space.spaceId);
+        if (!row) {
+            qCWarning(lcFpScanner) << "No row for Space" << space.spaceId;
+            return result;
+        }
+        row->lastRootEtag = options.lastRootEtag;
+        if (!store->upsertSpace(*row)) {
+            return result;
         }
     }
 
@@ -247,6 +345,8 @@ void RemoteChangeScanner::start()
     ++_pass;
     _queue.clear();
     _listings.clear();
+    _failures.clear();
+    _parentOf.clear();
     _withheld.clear();
     _followUpNeeded = false;
     _guardSeq = _store->currentSeq();
@@ -266,7 +366,7 @@ void RemoteChangeScanner::start()
     }
     _space = *space;
     qCDebug(lcFpScanner) << "Scanning Space" << _spaceId;
-    list(QString(), _space.rootItemId);
+    list(QString(), _space.rootItemId, QString());
 }
 
 void RemoteChangeScanner::abort()
@@ -285,10 +385,14 @@ void RemoteChangeScanner::abort()
     }
     _queue.clear();
     _listings.clear();
+    _failures.clear();
+    _parentOf.clear();
 }
 
-void RemoteChangeScanner::list(const QString &relPath, const QString &dirId)
+void RemoteChangeScanner::list(const QString &relPath, const QString &dirId, const QString &parentDirId)
 {
+    _parentOf.insert(dirId, parentDirId);
+
     // the directory as it is now, for the commit-time staleness guard
     DirectoryListing listed;
     listed.dirId = dirId;
@@ -312,20 +416,27 @@ void RemoteChangeScanner::list(const QString &relPath, const QString &dirId)
 
 void RemoteChangeScanner::onListed(const QString &relPath, const DirectoryListing &listed, const Error &error)
 {
-    if (error) {
-        qCInfo(lcFpScanner) << "Scan of Space" << _spaceId << "failed listing" << relPath << ":" << error.message;
-        commit(error);
-        return;
-    }
     const QString &dirId = listed.dirId;
-    if (listed.self.id != dirId) {
-        // the path now names another item: the store's view is out of date, the next pass retries
-        commit({ErrorCode::CannotSynchronize, tr("The folder %1 changed on the server during the scan").arg(relPath), {}});
+    const bool isRoot = dirId == _space.rootItemId;
+    Error failure = error;
+    if (!failure && listed.self.id != dirId) {
+        // the path now names another item: the store's view is out of date, a later pass retries
+        failure = {ErrorCode::CannotSynchronize, tr("The folder %1 changed on the server during the scan").arg(relPath), {}};
+    }
+    if (failure) {
+        qCInfo(lcFpScanner) << "Scan of Space" << _spaceId << "failed listing" << relPath << ":" << failure.message;
+        if (isRoot) {
+            // nothing to walk, nothing to apply
+            finish(failure, false);
+        } else {
+            onDirectoryFailed(listed, failure);
+        }
         return;
     }
+    _notFoundPasses.remove(dirId);
 
     DirectoryListing listing = listed;
-    if (dirId == _space.rootItemId) {
+    if (isRoot) {
         if (!_space.lastRootEtag.isEmpty() && listing.self.etag == _space.lastRootEtag) {
             qCDebug(lcFpScanner) << "Space" << _spaceId << "unchanged";
             finish({}, false);
@@ -348,9 +459,39 @@ void RemoteChangeScanner::onListed(const QString &relPath, const DirectoryListin
             const auto stored = _store->item(child.id);
             // only directories somebody has listed, and only when they changed since
             if (stored && stored->isDir && !stored->childrenEtag.isNull() && stored->childrenEtag != child.etag) {
-                _queue.append({joinPath(relPath, child.name), child.id});
+                _queue.append({joinPath(relPath, child.name), child.id, dirId});
             }
         }
+    }
+    listNext();
+}
+
+void RemoteChangeScanner::onDirectoryFailed(const DirectoryListing &listed, const Error &error)
+{
+    bool unlist = error.code == ErrorCode::NotPermitted;
+    if (error.code == ErrorCode::NoSuchItem) {
+        // its parent listed it a moment ago: transient, unless it persists
+        unlist = ++_notFoundPasses[listed.dirId] >= FailedPassesBeforeTombstones;
+    }
+    if (unlist) {
+        // not a failure: the directory becomes unlisted, and the pass can still complete
+        _notFoundPasses.remove(listed.dirId);
+        DirectoryListing unlisted;
+        unlisted.dirId = listed.dirId;
+        unlisted.guarded = listed.guarded;
+        unlisted.listedLive = listed.listedLive;
+        unlisted.listedChildrenEtag = listed.listedChildrenEtag;
+        unlisted.makeUnlisted = true;
+        _listings.append(unlisted);
+        listNext();
+        return;
+    }
+    // treated like an unlisted directory for this pass; the walk goes on past its subtree
+    _failures.append({listed.dirId, error});
+    if (error.code == ErrorCode::NotAuthenticated) {
+        // every further listing would fail the same way
+        commit();
+        return;
     }
     listNext();
 }
@@ -358,23 +499,33 @@ void RemoteChangeScanner::onListed(const QString &relPath, const DirectoryListin
 void RemoteChangeScanner::listNext()
 {
     if (_queue.isEmpty()) {
-        commit({});
+        commit();
         return;
     }
-    const auto [relPath, dirId] = _queue.takeFirst();
-    list(relPath, dirId);
+    const auto next = _queue.takeFirst();
+    list(next.relPath, next.dirId, next.parentDirId);
 }
 
-void RemoteChangeScanner::commit(const Error &error)
+void RemoteChangeScanner::commit()
 {
-    if (_listings.isEmpty()) {
-        finish(error, false);
-        return;
+    const bool failed = !_failures.isEmpty();
+    if (failed) {
+        ++_failedPasses;
     }
+    // held back after a failure, so that a short outage costs no re-download; not for ever
+    const bool tombstones = !failed || _failedPasses >= FailedPassesBeforeTombstones;
+
     ApplyOptions options;
-    options.complete = !error;
     options.guardSeq = _guardSeq;
-    if (options.complete) {
+    options.tombstoneMissing = tombstones;
+    options.recordChildrenEtags = tombstones;
+    for (const auto &[dirId, error] : std::as_const(_failures)) {
+        // the failed directory and the path to it stay unlisted-looking, so that the next pass reaches it
+        for (QString id = dirId; !id.isEmpty(); id = _parentOf.value(id)) {
+            options.keepChildrenEtag.insert(id);
+        }
+    }
+    if (!failed) {
         options.lastRootEtag = _listings.constFirst().self.etag;
     }
     const auto result = applyListings(_store, _space, _listings, options);
@@ -384,12 +535,17 @@ void RemoteChangeScanner::commit(const Error &error)
     }
     _withheld = result.withheld;
     _followUpNeeded = result.skipped;
+    if (!failed && !result.skipped) {
+        _failedPasses = 0;
+        _notFoundPasses.clear();
+    }
     qCInfo(lcFpScanner) << "Scan of Space" << _spaceId
-                        << (error                   ? "failed, upserts applied:"
+                        << (failed                  ? "incomplete,"
                                    : result.skipped ? "applied in part, changed meanwhile:"
                                                     : "complete:")
-                        << _listings.size() << "listings," << (result.changed ? "changes" : "no changes");
-    finish(error, result.changed);
+                        << _listings.size() << "listings," << _failures.size() << "failed," << (result.changed ? "changes" : "no changes")
+                        << (tombstones ? "" : "(deletions held back)");
+    finish(failed ? _failures.constFirst().second : Error{}, result.changed);
 }
 
 void RemoteChangeScanner::finish(const Error &error, bool changed)
@@ -397,6 +553,8 @@ void RemoteChangeScanner::finish(const Error &error, bool changed)
     _running = false;
     _queue.clear();
     _listings.clear();
+    _failures.clear();
+    _parentOf.clear();
     Q_EMIT finished(error, changed);
 }
 

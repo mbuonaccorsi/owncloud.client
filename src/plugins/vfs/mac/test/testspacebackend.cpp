@@ -675,6 +675,47 @@ private Q_SLOTS:
         QCOMPARE(space.scans.size(), scans + 2);
     }
 
+    void testEnumerateListingOlderThanTheStoreIsSkipped()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        const QString aId = space.idOf(QStringLiteral("A"));
+
+        // the user's enumeration of A is slow
+        bool delayed = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!delayed && getFilePathFromUrl(request.url()) == QStringLiteral("A")) {
+                delayed = true;
+                return delayedPropfind(fakeAm(space.account()), op, request, 300ms);
+            }
+            return nullptr;
+        });
+        const auto page = space.requestPage(aId);
+        QTRY_VERIFY(delayed);
+
+        // meanwhile something (a scan's commit) stores a newer view of A
+        space.remote().insert(QStringLiteral("A/new"), 3_B);
+        StoredItem added;
+        added.id = space.idOf(QStringLiteral("A/new"));
+        added.spaceId = spaceId;
+        added.parentId = aId;
+        added.name = QStringLiteral("new");
+        added.size = 3;
+        added.etag = QString::fromUtf8(space.remote().find(QStringLiteral("A/new"))->etag);
+        QVERIFY(space.store.upsert(added) > 0);
+        QVERIFY(space.store.setChildrenEtag(aId, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag)));
+
+        // the older listing is not applied (it would delete "new"); the page comes from the store
+        QTRY_COMPARE(page->calls, 1);
+        QVERIFY2(!page->error, qPrintable(page->error.message));
+        QCOMPARE(namesOf(page->items), QStringList({QStringLiteral("a1"), QStringLiteral("a2"), QStringLiteral("new")}));
+        QVERIFY(space.store.item(added.id));
+        QCOMPARE(space.store.item(aId)->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+    }
+
     void testFetchDuringAScanIsNotOverwritten()
     {
         Space space(FileInfo::A12_B12_C12_S12());

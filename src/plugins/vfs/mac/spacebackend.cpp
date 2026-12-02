@@ -382,9 +382,16 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
         return;
     }
 
+    // the directory as it is now: the listing is skipped if it changes meanwhile (e.g. a scan commits)
+    DirectoryListing listing;
+    listing.dirId = containerId;
+    listing.guarded = true;
+    listing.listedLive = true;
+    listing.listedChildrenEtag = container->childrenEtag;
+
     const quint64 requestId = addPending([completion](const Error &error) { completion(error, {}, {}); });
     list(requestId, *relPath, PropfindJob::Depth::One,
-        [this, requestId, containerId, completion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) {
+        [this, requestId, containerId, listing, completion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) mutable {
             takePending(requestId);
             if (error) {
                 if (error.code == ErrorCode::NoSuchItem) {
@@ -401,8 +408,6 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
                 completion({ErrorCode::CannotSynchronize, tr("The folder changed on the server, please try again"), {}}, {}, {});
                 return;
             }
-            DirectoryListing listing;
-            listing.dirId = containerId;
             listing.self = self;
             listing.children = children;
             const auto result = applyListings(_store, _space, {listing}, ApplyOptions{});
@@ -411,9 +416,9 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
                 return;
             }
             if (result.skipped) {
-                // tombstoned while it was listed
-                requestScan();
-                completion(noSuchItem(containerId), {}, {});
+                // the store has a newer view of the directory than this listing: serve that
+                qCInfo(lcFpSpace) << "The listing of" << containerId << "is older than the store's; serving the store";
+                servePage(containerId, QString(), _store->currentSeq(), completion);
                 return;
             }
             recordWithheld(result.withheld);
