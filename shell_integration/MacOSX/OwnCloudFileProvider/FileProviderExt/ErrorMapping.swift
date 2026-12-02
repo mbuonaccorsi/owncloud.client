@@ -13,7 +13,9 @@ import FileProvider
 enum ErrorMapping {
     /// The error the system gets for an error from the backend or the connection.
     ///
-    /// itemIdentifier names the item of the request, for noSuchItem.
+    /// itemIdentifier names the item that is missing for a noSuchItem without OCFPErrorMissingIdentifierKey
+    /// (the system deletes it): the parent for createItem, the new parent for a modifyItem changing the
+    /// parent, else the item of the request.
     /// modifyFailsOnConflict: the request is a modifyItem with the failOnConflict option
     /// (NSFileProviderModifyItemOptions), the only case where the SDK expects
     /// localVersionConflictingWithServer; otherwise a version conflict is cannotSynchronize.
@@ -61,8 +63,10 @@ enum ErrorMapping {
 
         switch code {
         case .noSuchItem:
-            if let itemIdentifier {
-                return withUserInfo(NSError.fileProviderErrorForNonExistentItem(withIdentifier: itemIdentifier))
+            // the app knows best which item is missing
+            let missing = (error.userInfo[OCFPErrorMissingIdentifierKey] as? String).flatMap { $0.isEmpty ? nil : NSFileProviderItemIdentifier($0) }
+            if let identifier = missing ?? itemIdentifier {
+                return withUserInfo(NSError.fileProviderErrorForNonExistentItem(withIdentifier: identifier))
             }
             return provider(.noSuchItem)
         case .serverUnreachable:

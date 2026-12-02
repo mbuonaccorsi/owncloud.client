@@ -34,10 +34,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Exported by the app, called by the extension.
 @protocol OCFPBackendProtocol
 
-/// Handshake, the first call on a connection. ok is NO when the versions don't match.
+/// Handshake, the first call on a connection. ok is NO when the app refuses the connection: another
+/// protocol version, or another domain (with error). appProtocolVersion is always the app's
+/// OCFP_PROTOCOL_VERSION, so the extension can tell which side is out of date.
 - (void)helloWithProtocolVersion:(NSInteger)protocolVersion
                 domainIdentifier:(NSString *)domainIdentifier
-                           reply:(void (^)(BOOL ok, NSString *_Nullable appVersion, NSError *_Nullable error))reply;
+                           reply:(void (^)(BOOL ok, NSInteger appProtocolVersion, NSString *_Nullable appVersion, NSError *_Nullable error))reply;
 
 /// The item for an identifier.
 - (void)itemForIdentifier:(NSString *)identifier
@@ -73,6 +75,8 @@ NS_ASSUME_NONNULL_BEGIN
                              reply:(void (^)(NSDictionary *_Nullable item, NSError *_Nullable error))reply;
 
 /// Create an item from a template. contents is nil for directories, or when fields lacks Contents.
+/// nil item + nil error = not matched; valid only for mayAlreadyExist (NSFileProviderCreateItemOptions) for a file the system
+/// found without contents (no URL).
 - (void)createItemFromTemplate:(NSDictionary *)itemTemplate
                         fields:(NSUInteger)fields
                       contents:(NSFileHandle *_Nullable)contents

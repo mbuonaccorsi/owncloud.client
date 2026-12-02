@@ -203,7 +203,7 @@ final class TransfersTests: XCTestCase {
         let backend = MockBackend()
         let bell = Bell()
         let connection = BackendConnection(domainIdentifier: testDomainIdentifier,
-                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring)
+                                           timing: .init(waitTimeout: .seconds(5), bellInterval: .milliseconds(50)), ring: bell.ring, terminate: { _ in })
         let transfers = Transfers(backend: connection, temporaryDirectory: { directory })
 
         let result = DownloadResult(self)

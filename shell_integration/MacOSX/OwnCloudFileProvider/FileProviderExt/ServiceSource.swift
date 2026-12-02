@@ -4,8 +4,8 @@
 import FileProvider
 import os
 
-/// The service the app dials in on (NSFileProviderManager getServiceWithName:, or
-/// the user-visible URL's services): an anonymous listener whose connections
+/// The service the app dials in on (NSFileProviderManager getServiceWithName:;
+/// restricted): an anonymous listener whose connections
 /// are checked, given both interfaces and handed to BackendConnection.
 ///
 /// Also the extension's side of the wire (OCFPExtensionProtocol), exported on
@@ -32,8 +32,11 @@ final class ServiceSource: NSObject, NSFileProviderServiceSource, NSXPCListenerD
         super.init()
     }
 
-    // isRestricted is deliberately not implemented (= false): a restricted service is only reachable through
-    // NSFileProviderManager, and the app falls back to the user-visible URL's services. The peer check guards it.
+    /// Only processes that can manage the domain reach the service, through NSFileProviderManager
+    /// getServiceWithName:, the app's only route (Live Gate L0). The peer check guards it as well.
+    var isRestricted: Bool {
+        true
+    }
 
     /// The code signing requirement for the app; nil without a team (ad hoc build): no check.
     var peerRequirement: String? {

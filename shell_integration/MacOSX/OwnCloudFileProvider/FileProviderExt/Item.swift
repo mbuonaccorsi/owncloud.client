@@ -39,6 +39,7 @@ final class Item: NSObject, NSFileProviderItem {
         parentItemIdentifier = NSFileProviderItemIdentifier(parent)
         self.filename = filename
         self.isDirectory = isDirectory
+        // a directory is a folder whatever its name (Talk.key too): the server keeps no packages
         contentType = isDirectory ? .folder : Self.contentType(forFilename: filename)
         // without capabilities: read only
         capabilities = NSFileProviderItemCapabilities(
@@ -51,6 +52,51 @@ final class Item: NSObject, NSFileProviderItem {
         contentPolicy = Self.contentPolicy(rawValue: (dictionary[OCFPItemContentPolicyKey] as? NSNumber)?.intValue)
         isPinned = (dictionary[OCFPItemPinnedKey] as? NSNumber)?.boolValue ?? false
         super.init()
+    }
+
+    /// An item of the system (a createItem template, a modifyItem item) as an item dictionary for the app,
+    /// with the keys and value types init(dictionary:) reads.
+    ///
+    /// Identifier, parent, name, type and size are always present (size 0 for directories and when
+    /// unknown); the other keys only when the item has a value for them. A directory is a folder or a
+    /// package (anything conforming to public.directory). mtime is whole seconds, rounded down.
+    static func dictionary(of item: NSFileProviderItem) -> [String: Any] {
+        let isDirectory = item.contentType.map { $0.conforms(to: .directory) } ?? false
+        var dictionary: [String: Any] = [
+            OCFPItemIdKey: item.itemIdentifier.rawValue,
+            OCFPItemParentIdKey: item.parentItemIdentifier.rawValue,
+            OCFPItemFilenameKey: item.filename,
+            OCFPItemIsDirKey: NSNumber(value: isDirectory),
+            OCFPItemSizeKey: NSNumber(value: isDirectory ? 0 : (item.documentSize ?? nil)?.int64Value ?? 0),
+        ]
+        if let date = item.contentModificationDate ?? nil {
+            dictionary[OCFPItemMtimeKey] = NSNumber(value: Int64(date.timeIntervalSince1970.rounded(.down)))
+        }
+        if let version = item.itemVersion {
+            dictionary[OCFPItemContentVersionKey] = version.contentVersion
+            dictionary[OCFPItemMetadataVersionKey] = version.metadataVersion
+        }
+        if let capabilities = item.capabilities {
+            dictionary[OCFPItemCapabilitiesKey] = NSNumber(value: capabilities.rawValue)
+        }
+        if let isShared = item.isShared {
+            dictionary[OCFPItemSharedKey] = NSNumber(value: isShared)
+        }
+        if let contentPolicy = item.contentPolicy {
+            dictionary[OCFPItemContentPolicyKey] = NSNumber(value: contentPolicy.rawValue)
+        }
+        if let item = item as? Item {
+            dictionary[OCFPItemPinnedKey] = NSNumber(value: item.isPinned)
+        }
+        return dictionary
+    }
+
+    /// A modify or delete's base version as the app's baseVersion dictionary.
+    static func dictionary(of baseVersion: NSFileProviderItemVersion) -> [String: Any] {
+        [
+            OCFPBaseVersionContentVersionKey: baseVersion.contentVersion,
+            OCFPBaseVersionMetadataVersionKey: baseVersion.metadataVersion,
+        ]
     }
 
     /// The SDK value with that raw value; inherited for none or one the SDK doesn't define.

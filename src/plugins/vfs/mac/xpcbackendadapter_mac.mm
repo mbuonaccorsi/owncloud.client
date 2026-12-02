@@ -418,14 +418,15 @@ void onMainThread(std::function<void()> call)
 
 - (void)helloWithProtocolVersion:(NSInteger)protocolVersion
                 domainIdentifier:(NSString *)domainIdentifier
-                           reply:(void (^)(BOOL, NSString *, NSError *))reply
+                           reply:(void (^)(BOOL, NSInteger, NSString *, NSError *))reply
 {
-    auto pending = pendingReply("hello", [reply](NSError *error) { reply(NO, nil, error); });
+    // every reply names this build's protocol version: the extension decides which side is out of date
+    auto pending = pendingReply("hello", [reply](NSError *error) { reply(NO, OCFP_PROTOCOL_VERSION, nil, error); });
     const QString domain = QString::fromNSString(domainIdentifier);
     [self post:[=](BackendService *backend) {
         backend->hello(protocolVersion, domain, [pending, reply](const Error &error, bool ok, const QString &appVersion) {
             if (pending->claim()) {
-                reply(error ? NO : ok, error ? nil : appVersion.toNSString(), toNSError(error));
+                reply(error ? NO : ok, OCFP_PROTOCOL_VERSION, error ? nil : appVersion.toNSString(), toNSError(error));
             }
         });
     } pending:pending];

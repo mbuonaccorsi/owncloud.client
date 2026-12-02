@@ -102,6 +102,22 @@ final class ErrorMappingTests: XCTestCase {
         XCTAssertEqual(mapped.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "gone")
     }
 
+    func testNoSuchItemNamesTheAppsMissingIdentifierFirst() {
+        func error(_ missing: String?) -> NSError {
+            var userInfo: [String: Any] = [NSLocalizedDescriptionKey: "gone"]
+            userInfo[OCFPErrorMissingIdentifierKey] = missing
+            return NSError(domain: OCFPErrorDomain, code: OCFPErrorCode.noSuchItem.rawValue, userInfo: userInfo)
+        }
+        let request = NSFileProviderItemIdentifier("the-file")
+        let named = ErrorMapping.fileProviderError(error("the-folder"), itemIdentifier: request)
+        XCTAssertEqual(named.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "the-folder")
+        let withoutRequest = ErrorMapping.fileProviderError(error("the-folder"))
+        XCTAssertEqual(withoutRequest.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "the-folder")
+        let empty = ErrorMapping.fileProviderError(error(""), itemIdentifier: request)
+        XCTAssertEqual(empty.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "the-file", "an empty key is none")
+        XCTAssertEqual(OCFPErrorMissingIdentifierKey, "OCFPErrorMissingIdentifierKey")
+    }
+
     func testUnknownCodeIsCannotSynchronize() {
         let mapped = ErrorMapping.fileProviderError(NSError(domain: OCFPErrorDomain, code: 999))
         assertError(mapped, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)

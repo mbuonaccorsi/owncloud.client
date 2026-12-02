@@ -23,7 +23,7 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
     /// Called after a call was recorded (any thread).
     var onCall: ((String) -> Void)?
 
-    var hello: (Int, String, @escaping (Bool, String?, Error?) -> Void) -> Void = { _, _, reply in reply(true, "1.0-test", nil) }
+    var hello: (Int, String, @escaping (Bool, Int, String?, Error?) -> Void) -> Void = { _, _, reply in reply(true, myProtocolVersion, "1.0-test", nil) }
     var item: (String, @escaping ([AnyHashable: Any]?, Error?) -> Void) -> Void = { identifier, reply in
         reply(MockBackend.file(identifier), nil)
     }
@@ -36,6 +36,17 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
         try? handle.write(contentsOf: Data("contents".utf8))
         reply(MockBackend.file(identifier, size: 8), nil)
     }
+    /// Default: the server's new item, named as the template.
+    var createItem: ([AnyHashable: Any], UInt, FileHandle?, UInt, String, @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void = {
+        template, _, _, _, _, reply in
+        reply(MockBackend.file("server-id", name: template[OCFPItemFilenameKey] as? String), 0, false, nil)
+    }
+    /// Default: the item as it is now on the server.
+    var modifyItem: ([AnyHashable: Any], [AnyHashable: Any], UInt, FileHandle?, UInt, String,
+                     @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void = { item, _, _, _, _, _, reply in
+        reply(MockBackend.file(item[OCFPItemIdKey] as? String ?? "?"), 0, false, nil)
+    }
+    var deleteItem: (String, [AnyHashable: Any], UInt, @escaping (Error?) -> Void) -> Void = { _, _, _, reply in reply(nil) }
 
     private func record(_ call: String) {
         lock.withLock { _calls.append(call) }
@@ -70,7 +81,7 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
 
     // MARK: OCFPBackendProtocol
 
-    func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, String?, Error?) -> Void) {
+    func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, Int, String?, Error?) -> Void) {
         lock.withLock { _helloArguments.append((protocolVersion, domainIdentifier)) }
         record("hello")
         hello(protocolVersion, domainIdentifier, reply)
@@ -106,18 +117,18 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
     func createItem(fromTemplate itemTemplate: [AnyHashable: Any], fields: UInt, contents: FileHandle?, options: UInt, transferId: String,
                     reply: @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) {
         record("createItem")
-        reply(nil, 0, false, MockBackend.error(.notPermitted))
+        createItem(itemTemplate, fields, contents, options, transferId, reply)
     }
 
     func modifyItem(_ item: [AnyHashable: Any], baseVersion: [AnyHashable: Any], changedFields: UInt, contents: FileHandle?, options: UInt,
                     transferId: String, reply: @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) {
         record("modifyItem")
-        reply(nil, 0, false, MockBackend.error(.notPermitted))
+        modifyItem(item, baseVersion, changedFields, contents, options, transferId, reply)
     }
 
     func deleteItem(withIdentifier identifier: String, baseVersion: [AnyHashable: Any], options: UInt, reply: @escaping (Error?) -> Void) {
         record("deleteItem")
-        reply(MockBackend.error(.notPermitted))
+        deleteItem(identifier, baseVersion, options, reply)
     }
 
     func cancelTransfer(_ transferId: String) {
@@ -179,16 +190,35 @@ final class Bell: @unchecked Sendable {
     }
 }
 
+/// The extension's protocol version, as the app replies it in hello.
+let myProtocolVersion = Int(OCFP_PROTOCOL_VERSION)
+
+/// Records what BackendConnection's terminate was asked (exit in production).
+final class Terminations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _reasons: [String] = []
+
+    var reasons: [String] { lock.withLock { _reasons } }
+
+    var terminate: @Sendable (String) -> Void {
+        { [self] reason in
+            lock.withLock { _reasons.append(reason) }
+        }
+    }
+}
+
 /// Short waits for tests: 10 rings' worth of the production ratio.
 let fastTiming = BackendConnection.Timing(waitTimeout: .milliseconds(500), bellInterval: .milliseconds(100))
 
 let testDomainIdentifier = "1F2E3D4C-0000-4000-8000-00000000ABCD"
 
 /// A BackendConnection over a mock channel; greeted: waits until the backend answered hello.
-func makeConnectedBackend(_ backend: MockBackend = MockBackend(), timing: BackendConnection.Timing = fastTiming, greeted: Bool = true)
+/// terminate: by default a test failure (no test greets with another protocol version unless it says so).
+func makeConnectedBackend(_ backend: MockBackend = MockBackend(), timing: BackendConnection.Timing = fastTiming, greeted: Bool = true,
+                          terminate: @escaping @Sendable (String) -> Void = { XCTFail("terminated: \($0)") })
     async -> (connection: BackendConnection, link: BackendLink, channel: MockChannel, bell: Bell) {
     let bell = Bell()
-    let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: timing, ring: bell.ring)
+    let connection = BackendConnection(domainIdentifier: testDomainIdentifier, timing: timing, ring: bell.ring, terminate: terminate)
     let channel = MockChannel(backend: backend)
     let link = BackendLink(channel: channel)
     await connection.attach(link)
