@@ -1,0 +1,481 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 ownCloud GmbH
+#
+# The logic of test/fileprovider/live_gate_l2.sh, without an app, a probe or a File Provider: as
+# test_live_gate_l1_logic.sh, the gate's own functions and step blocks are cut out of the script and
+# run against a fake probe, a shell script that answers the control commands from a table of rules.
+#
+# What it covers:
+#   - the parts shared with L1 that L2 numbers differently: skip_rest (steps 2-16), finish (17 steps,
+#     the answers Q1-Q14, the oCIS checklist, the exit status), step 1 with the provider switched off
+#   - the step numbers: 1-17, each begun once, in order; the constants the gate shares with the probe and
+#     the extension (the action ids, the marker of the L2 commands) are theirs
+#   - the guard's L2 checks: a probe without the L2 commands, an extension without the pin action
+#   - the helpers of the write steps: content, wait_server (polling the probe), server_entries,
+#     entry_names and entry_with_bytes (names with spaces), settle (failed writes, writes while idle),
+#     materialized_has and wait_materialized
+#   - step 2: a domain that refuses the folder is read-only and steps 3-8 are skipped
+#   - step 4 (Q2): the conflict copy found by its bytes, the mode (app-made or VersionConflict), no copy
+#   - step 7 (Q5): DeletionRejected passes, a deletion that went through fails, a deletion never held
+#   - step 10 (Q8): the extension's plist, and the pin replies Unsupported, NotPermitted, None, nothing
+#
+# The gate itself is never run here, and nothing starts an app, the real probe or the File Provider.
+#
+# Usage: test_live_gate_l2_logic.sh [path of live_gate_l2.sh]      (about a minute)
+# Env:   OC_TEST_KEEP=1  keep the scratch directory
+# Exit status: the number of failed checks (at most 100).
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+gate="${1:-$here/live_gate_l2.sh}"
+source_root="$(cd "$here/../.." && pwd -P)"
+[ -f "$gate" ] || { echo "no gate script at $gate" >&2; exit 100; }
+work="$(mktemp -d "${TMPDIR:-/tmp}/oc-l2-logic.XXXXXX")"
+work="$(cd "$work" && pwd -P)"
+
+passed=0; failed=0
+RC=0; OUT=""
+
+cleanup() {
+    # nothing may outlive the test: fake probes and their sleeps
+    local pids; pids="$(pgrep -f "$work" 2>/dev/null | grep -vx "$$" | tr '\n' ' ')"
+    [ -z "$pids" ] || { kill -KILL $pids 2>/dev/null; true; }
+    if [ "${OC_TEST_KEEP:-0}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+pass() { passed=$((passed + 1)); }
+fail() { failed=$((failed + 1)); printf 'FAIL: %s\n' "$1" >&2; [ -z "${2:-}" ] || printf '      %s\n' "$(printf '%s' "$2" | head -c 1500)" >&2; }
+section() { printf '\n== %s\n' "$1"; }
+assert_eq() { if [ "$2" = "$3" ]; then pass; else fail "$1" "expected '$2', got '$3'"; fi; }
+assert_contains() { case "$2" in *"$3"*) pass ;; *) fail "$1" "expected to contain '$3', got: $2" ;; esac; }
+assert_not_contains() { case "$2" in *"$3"*) fail "$1" "must not contain '$3', got: $2" ;; *) pass ;; esac; }
+
+# ---------------------------------------------------------------------------------------------
+# cutting the gate apart (as test_live_gate_l1_logic.sh)
+# ---------------------------------------------------------------------------------------------
+
+fn() {
+    awk -v n="$1" '
+        !on && index($0, n "() {") == 1 { print; if ($0 ~ /\}[[:space:]]*$/ && $0 !~ /\{[[:space:]]*(#.*)?$/) { next } on = 1; next }
+        on { print; if ($0 == "}") on = 0 }' "$gate"
+}
+rng() {
+    S="$1" E="$2" I="${3:-}" awk '
+        !on && $0 ~ ENVIRON["S"] { on = 1; print; next }
+        on { if ($0 ~ ENVIRON["E"]) { if (ENVIRON["I"] != "") print; exit } print }' "$gate"
+}
+# step_block <n>: the step's code, from its begin to the banner of the next, without the closing "fi # ..." of the
+# blocks around the steps
+step_block() {
+    case "$1" in
+        1)  rng '^begin 1 ' '^if \[ "\$user_disabled" = 1 \]; then$'
+            rng '^if \[ "\$user_disabled" = 1 \]; then$' '^else$'
+            echo 'fi' ;;
+        2)  # up to step 3's banner: the step, then the open "if not writable ... else" around steps 3-8
+            rng '^begin 2 ' '^# -{20,}'
+            printf ':\nfi\n' ;;
+        *)  rng "^begin $1 " '^# -{20,}' | grep -v '^fi # ' ;;
+    esac
+}
+
+build_prelude() {
+    {
+        echo 'set -uo pipefail'
+        rng '^PB=' '^LOOP_THRESHOLD=' incl
+        fn die
+        rng '^step_names=\(\)' '^last_step=' incl
+        for f in say attach begin result note; do fn "$f"; done
+        echo 'answers=()'
+        fn answer; fn ask
+        echo 'finished=0'
+        rng '^RC=0; LINE=""' '^removal=""; removal_attempted=0' incl
+        for f in now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control cmd_reply scan_space server_info wait_ls cat_check \
+            quit_probe pending_adds remove_domain removal_report check running finish skip_rest \
+            content local_write wait_server server_entries entry_names entry_with_bytes write_calls failed_writes settle materialized_has wait_materialized \
+            dataless unlisted_folder; do
+            if [ -z "$(fn "$f")" ]; then echo "the gate has no function $f(): this test needs updating" >&2; exit 100; fi
+            fn "$f"
+        done
+        grep -E '^(GONE|CONTENT=|IDLE_WRITES=)' "$gate"
+    } > "$work/prelude.sh"
+    # scaled down, as in the L1 test: a timeout n waits n-1 to n seconds, so n >= 2 for anything the fake probe does
+    cat >> "$work/prelude.sh" <<'EOF'
+T_ROOT_PATH=3; T_USER_ENABLED=2; T_READY=3; T_CONNECT=2; T_CMD=2; T_EXIT=2; T_REMOVE=3; REMOVE_RETRY_WAITS="1 1"; T_LOG=5; T_PROMPT=1
+T_SYNC=3; T_VISIBLE=3; T_WRITE=3; T_SETTLE=7; T_MATERIALIZED=3; T_SCAN=3; T_LS=3; T_CAT=3; T_HOLD_MS=1000
+log() { :; }
+EOF
+}
+
+# the fake probe: FAKE_EVENTS at the start; then for every command line, the first rule of FAKE_RULES
+# (lines "<ERE>\t<from>\t<reply>") whose ERE matches the line and whose from is at most the number of lines
+# that ERE matched so far; quit ends it as in L1. A reply "-" prints nothing.
+make_fake_app() {
+    local app="$work/fakeapp"
+    mkdir -p "$app/Contents/MacOS"
+    cat > "$app/Contents/MacOS/owncloud-fpprobe" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--fake-server" ] && [ "${2:-}" = "--remove" ]; then echo DOMAIN_REMOVED; exit 0; fi
+[ -z "${FAKE_EVENTS:-}" ] || cat "$FAKE_EVENTS"
+# bash 3.2: no associative arrays; a line's count per ERE is kept in a file
+while IFS= read -r l; do
+    if [ "$l" = quit ]; then echo BYE; echo "DISCONNECT_DOMAIN temporary=1 reason=Fake is not running"; echo DISCONNECTED; exit 0; fi
+    [ -f "${FAKE_RULES:-/nonexistent}" ] || continue
+    counted=""
+    while IFS=$'\t' read -r re from reply || [ -n "$re" ]; do
+        [ -n "$re" ] || continue
+        printf '%s\n' "$l" | grep -qE -- "$re" || continue
+        key="$(printf '%s' "$re" | cksum | cut -d' ' -f1)"
+        case " $counted " in
+            *" $key "*) ;;
+            *) n="$(cat "$FAKE_DIR/seen-$key" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$FAKE_DIR/seen-$key"; counted="$counted $key" ;;
+        esac
+        if [ "$(cat "$FAKE_DIR/seen-$key")" -ge "$from" ]; then [ "$reply" = - ] || printf '%s\n' "$reply"; break; fi
+    done < "$FAKE_RULES"
+done
+exit 0
+EOF
+    chmod +x "$app/Contents/MacOS/owncloud-fpprobe"
+}
+
+# runcase <name>: the body on stdin runs after the gate's definitions; RC and OUT
+runcase() {
+    local d="$work/c-$1"
+    mkdir -p "$d"
+    {
+        echo "CASE_DIR='$d'; export FAKE_DIR='$d'"
+        echo "out=\"\$CASE_DIR/out\"; mkdir -p \"\$out\"; report=\"\$out/report.txt\"; : > \"\$report\"; state_dir=\"\$out/state\"; start_ts=now"
+        echo "app='$work/fakeapp'; probe=\"\$app/Contents/MacOS/owncloud-fpprobe\"; appex=\"\$CASE_DIR/ext.appex\"; bundle_id=com.example.l2logic; team=''; group=g"
+        echo "interactive=0; no_prompt=0; with_apps=0"
+        cat "$work/prelude.sh"
+        cat
+    } > "$d/case.sh"
+    OUT="$(cd "$d" && perl -e 'alarm 120; exec @ARGV' bash "$d/case.sh" 2>&1)"; RC=$?
+}
+has_line() { printf '%s\n' "$OUT" | grep -qF -- "$1"; }
+assert_line() { if has_line "$2"; then pass; else fail "$1" "no line with '$2' in: $OUT"; fi; }
+assert_no_line() { if has_line "$2"; then fail "$1" "unexpected '$2' in: $OUT"; else pass; fi; }
+
+# rules <name> <rule lines with \t>: writes a rules file and exports it in the case (prints the shell for it)
+rules() { printf 'printf %q > "$CASE_DIR/rules"; export FAKE_RULES="$CASE_DIR/rules"\n' "$(printf "$1")"; }
+
+build_prelude
+make_fake_app
+bash -n "$work/prelude.sh" || { echo "the cut-out prelude doesn't parse" >&2; exit 100; }
+
+# ---------------------------------------------------------------------------------------------
+# structure and shared constants
+# ---------------------------------------------------------------------------------------------
+
+test_structure() {
+    section "steps 1-17 and the constants shared with the probe and the extension"
+    assert_eq "every step is begun once, in order" "$(seq 1 17 | tr '\n' ' ')" "$(sed -n 's/^begin \([0-9]*\) .*/\1/p' "$gate" | tr '\n' ' ')"
+    assert_eq "last_step is 17" "last_step=17" "$(grep -m1 '^last_step=' "$gate")"
+    for n in 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        bash -n <(printf '%s\n' "$(step_block "$n")") 2>/dev/null && pass || fail "step $n's block parses on its own"
+    done
+
+    local pin unpin
+    pin="$(sed -n 's/^PIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"; unpin="$(sed -n 's/^UNPIN_ACTION=\([^ ]*\).*/\1/p' "$gate")"
+    local plist="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/Info.plist"
+    local swift="$source_root/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/CustomActions.swift"
+    local probe_src="$source_root/test/fileprovider/probe/fakeserverprobe.cpp"
+    for id in "$pin" "$unpin"; do
+        grep -qF "<string>$id</string>" "$plist" && pass || fail "the extension's Info.plist declares $id"
+        grep -qF "\"$id\"" "$swift" && pass || fail "CustomActions.swift names $id"
+        grep -qF "\"$id\"" "$probe_src" && pass || fail "the probe's pin command uses $id"
+    done
+    local marker; marker="$(grep -o "grep -aq -- '[^']*' \"\$probe\" || die \"the probe at \$probe has no L2" "$gate" | sed "s/^grep -aq -- '\([^']*\)'.*/\1/")"
+    [ -n "$marker" ] && pass || fail "the gate looks for the L2 commands in the probe"
+    tr -d '\n' < "$source_root/test/fileprovider/probe/fpprobe.mm" | sed 's/" *"//g' | grep -qF -- "$marker" && pass \
+        || fail "fpprobe.mm prints the marker the gate looks for: '$marker'"
+}
+
+test_guard() {
+    section "the guard's L2 checks"
+    local probe_line ext_line
+    probe_line="$(grep -E "^grep -aq -- '.*' \"\\\$probe\" \|\| die \"the probe at \\\$probe has no L2" "$gate")"
+    ext_line="$(rng '^"\$PB" -c .Print :NSExtension:NSExtensionFileProviderActions' '^ *\|\| die ' incl)"
+    [ -n "$probe_line" ] && [ -n "$ext_line" ] && pass || { fail "the gate has both L2 guard lines" "$probe_line / $ext_line"; return; }
+    local d="$work/guard"; mkdir -p "$d"
+    printf 'usage: owncloud-fpprobe --fake-server\n' > "$d/old-probe"
+    printf 'usage\n--fake-server commands (fakeserverprobe.h): add edit rename move delete scan offline online signout pause info list withheld stall fail hold evict download pin unpin materialized quit\n' > "$d/new-probe"
+    /usr/libexec/PlistBuddy -c 'Add :NSExtension dict' "$d/old.plist" >/dev/null
+    cp "$d/old.plist" "$d/new.plist"
+    /usr/libexec/PlistBuddy -c 'Add :NSExtension:NSExtensionFileProviderActions array' -c 'Add :NSExtension:NSExtensionFileProviderActions:0 dict' \
+        -c 'Add :NSExtension:NSExtensionFileProviderActions:0:NSExtensionFileProviderActionIdentifier string com.owncloud.fileprovider.action.pin' "$d/new.plist" >/dev/null
+    guard() { # <probe file> <plist>
+        OUT="$(bash -c "$(rng '^PB=' '^PIN_ACTION=' incl; fn die)
+probe='$1'; appex='$d/appex'; mkdir -p \"\$appex/Contents\"; cp '$2' \"\$appex/Contents/Info.plist\"
+$probe_line
+$ext_line
+echo PASSED" 2>&1)"; RC=$?
+    }
+    guard "$d/new-probe" "$d/new.plist"; assert_eq "a probe with the L2 commands and an extension with the action pass" "0" "$RC"
+    guard "$d/old-probe" "$d/new.plist"; assert_eq "an L1 probe is refused (100)" "100" "$RC"; assert_contains "... saying so" "$OUT" "has no L2 commands"
+    guard "$d/new-probe" "$d/old.plist"; assert_eq "an extension without the pin action is refused (100)" "100" "$RC"
+    assert_contains "... naming the action" "$OUT" "no \"Always Keep Downloaded\" action (com.owncloud.fileprovider.action.pin)"
+    # before the dry-run exit
+    local dry_exit check_line
+    dry_exit="$(grep -n '^if \[ "\$dry_run" = 1 \]; then' "$gate" | head -1 | cut -d: -f1)"
+    check_line="$(grep -n "has no L2 commands" "$gate" | head -1 | cut -d: -f1)"
+    assert_eq "the L2 checks come before the --dry-run exit" "before" "$([ "$check_line" -lt "$dry_exit" ] && echo before || echo after)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------------------------
+
+test_helpers() {
+    section "helpers: content, server_entries, entry_with_bytes"
+    runcase helpers-entries <<'EOF'
+content t 5 x; echo "SHA=$SHA BYTES=$(cat "$CONTENT")"
+LINE='LIST space=alpha path=l2 count=3 entries=f/250/abc/def/conflict.txt|f/250/def/def/conflict (conflicted copy 2026-12-01 101010).txt|d/0/-/-/sub dir'
+cmd_reply() { return 0; }
+server_entries alpha l2 e; echo "STATUS=$?"
+printf 'NAME=[%s]\n' "$(entry_names e | tr '\n' '|')"
+printf 'COPY=[%s]\n' "$(entry_with_bytes e def conflict.txt)"
+printf 'SERVED=[%s]\n' "$(entry_with_bytes e abc)"
+printf 'NONE=[%s]\n' "$(entry_with_bytes e 999)"
+LINE='LIST space=alpha path=empty count=0 entries='
+server_entries alpha empty e2; printf 'EMPTY=%s [%s]\n' "$?" "$(entry_names e2)"
+LINE='ERROR command list: no directory alpha/x'
+server_entries alpha x e3; echo "ERRSTATUS=$?"
+EOF
+    assert_line "content: the bytes and their SHA1" "SHA=$(printf xxxxx | shasum -a 1 | cut -d' ' -f1) BYTES=xxxxx"
+    assert_line "server_entries succeeds on LIST" "STATUS=0"
+    assert_line "names with spaces and parentheses survive" "NAME=[conflict.txt|conflict (conflicted copy 2026-12-01 101010).txt|sub dir|]"
+    assert_line "the copy is found by its uploaded bytes, the original excepted" "COPY=[conflict (conflicted copy 2026-12-01 101010).txt]"
+    assert_line "... or by its served bytes" "SERVED=[conflict.txt]"
+    assert_line "no entry with other bytes" "NONE=[]"
+    assert_line "an empty directory has no entries" "EMPTY=0 []"
+    assert_line "an ERROR reply is a failure" "ERRSTATUS=1"
+
+    section "helpers: wait_server polls the probe"
+    runcase helpers-wait <<EOF
+$(rules 'info alpha l2/a.txt\t3\tINFO space=alpha path=l2/a.txt type=file size=5 sha1=s id=X etag=e uploaded=GOOD\ninfo alpha l2/a.txt\t1\tINFO space=alpha path=l2/a.txt type=file size=5 sha1=s id=X etag=e uploaded=OLD\ninfo alpha l2/gone.txt\t1\tERROR command info: no alpha/l2/gone.txt\ninfo alpha l2/never.txt\t1\tINFO space=alpha path=l2/never.txt type=file size=1 sha1=s id=Y etag=e')
+start_probe >/dev/null
+wait_server 3 alpha l2/a.txt ' uploaded=GOOD\$'; echo "A=\$? \$LINE"
+wait_server 3 alpha l2/gone.txt "\$GONE"; echo "GONE=\$?"
+t0=\$SECONDS; wait_server 2 alpha l2/never.txt ' uploaded=GOOD\$'; echo "NEVER=\$? waited=\$((SECONDS - t0))"
+quit_probe >/dev/null
+EOF
+    assert_line "the third reply matches: success with it" "A=0 INFO space=alpha path=l2/a.txt type=file size=5 sha1=s id=X etag=e uploaded=GOOD"
+    assert_line "gone: the ERROR reply" "GONE=0"
+    assert_contains "never: a failure after the timeout" "$OUT" "NEVER=1 waited="
+
+    section "helpers: settle"
+    # the two settle windows: events appended at each sleep T_SETTLE
+    settle_case() {
+        runcase "settle-$1" <<EOF
+probe_out="\$out/probe.out"; printf '%s\n' 'CREATE parent=p name=a error=None' > "\$probe_out"
+phase=0
+sleep() { if [ "\${1:-}" = 7 ]; then phase=\$((phase + 1)); case \$phase in 1) printf '%s\n' $2 >> "\$probe_out" ;; 2) printf '%s\n' $3 >> "\$probe_out" ;; esac; else command sleep "\${1:-0}"; fi; }
+step_ok=1
+settle 0 "writes"; echo "STEP_OK=\$step_ok IDLE=\$IDLE_WRITES"
+EOF
+    }
+    settle_case clean "'MODIFY id=a fields=1 error=None'" "''"
+    assert_line "settle: all fine" "STEP_OK=1 IDLE=0"
+    settle_case failed "'MODIFY id=a fields=1 error=CannotSynchronize'" "''"
+    assert_line "settle: a failed write fails the step" "STEP_OK=0 IDLE=0"
+    assert_contains "settle: ... naming it" "$OUT" "failed: MODIFY id=a fields=1 error=CannotSynchronize"
+    settle_case retried "''" "'CREATE parent=p name=a error=None'"
+    assert_line "settle: a write while idle is something pending" "STEP_OK=0 IDLE=1"
+
+    section "helpers: materialized"
+    runcase helpers-materialized <<EOF
+$(rules 'materialized alpha\t3\tMATERIALIZED_SET space=alpha count=2 paths=/|docs/report.txt\nmaterialized alpha\t1\tMATERIALIZED_SET space=alpha count=1 paths=docs/report.txt.bak')
+start_probe >/dev/null
+materialized_has docs/report.txt; echo "FIRST=\$?"
+wait_materialized docs/report.txt yes 4; echo "YES=\$?"
+wait_materialized docs/report.txt no 2; echo "NO=\$?"
+quit_probe >/dev/null
+EOF
+    assert_line "a path is matched whole, not as a prefix" "FIRST=1"
+    assert_line "wait_materialized waits until it is listed" "YES=0"
+    assert_line "... and fails while it stays listed" "NO=1"
+}
+
+# ---------------------------------------------------------------------------------------------
+# steps
+# ---------------------------------------------------------------------------------------------
+
+test_skip_and_finish() {
+    section "step 1 switched off, skip_rest and finish"
+    runcase s1-disabled <<EOF
+root="\$CASE_DIR/root"; mkdir -p "\$root"
+printf 'ROOT_PATH=%s/\nDOMAIN_USER_DISABLED\n' "\$root" > "\$CASE_DIR/events"; export FAKE_EVENTS="\$CASE_DIR/events"
+root=""
+$(step_block 1)
+echo "STEPS: \${step_names[*]}"
+quit_probe >/dev/null 2>&1
+EOF
+    assert_eq "switched off: steps 2-16 are skipped" "STEPS: $(seq 1 16 | tr '\n' ' ' | sed 's/ $//')" "$(printf '%s\n' "$OUT" | grep '^STEPS:')"
+    assert_contains "... with the reason" "$OUT" "-- Step 16: SKIP - the provider is switched off"
+
+    finish_case() { # <name> <results> <domain_removed>
+        runcase "f-$1" <<EOF
+i=0; for r in $2; do i=\$((i + 1)); step_names+=(\$i); step_results+=("\$r - made up"); done
+current_step=\$i; removal=removed; domain_removed=$3; removal_attempted=1
+answer Q13 "measured"
+finish
+EOF
+    }
+    local all; all="$(for i in $(seq 1 17); do printf 'PASS '; done)"
+    finish_case pass "$all" 1
+    assert_eq "17 passes, removed: exit 0" "0" "$RC"
+    assert_line "Live Gate L2: PASS" "Live Gate L2: PASS"
+    assert_line "the answers run to Q14" "Q14: (no answer: its step did not run)"
+    assert_line "a given answer is listed" "Q13: measured"
+    assert_line "the oCIS checklist is in the report" "== By hand against oCIS"
+    assert_contains "... with the mode switch" "$OUT" "Q12: classic -> virtual files"
+    finish_case short "$(for i in $(seq 1 14); do printf 'PASS '; done)" 1
+    assert_eq "14 of 17 steps: interrupted, exit 1" "1" "$RC"
+    finish_case failed "FAIL $(for i in $(seq 2 17); do printf 'INFO '; done)" 0
+    assert_eq "a failed step and the domain left behind: exit 2" "2" "$RC"
+    assert_no_line "never PASS then" "Live Gate L2: PASS"
+}
+
+test_step2() {
+    section "step 2: a read-only domain skips the write steps"
+    step2() { # <name> <mkdir works: 0|1> <rules>
+        runcase "s2-$1" <<EOF
+root="\$CASE_DIR/root"; alpha="\$root/Alpha"; beta="\$root/Beta"; mkdir -p "\$alpha" "\$beta"
+printf 'CONNECTED\nHELLO version=1 ok=1 error=None\n' > "\$CASE_DIR/events"; export FAKE_EVENTS="\$CASE_DIR/events"
+$(rules "$3")
+start_probe >/dev/null
+$([ "$2" = 1 ] && echo 'mkdir() { return 1; }')
+$(step_block 2)
+echo "WRITABLE=\$writable STEPS: \${step_names[*]}"
+quit_probe >/dev/null 2>&1
+EOF
+    }
+    step2 writable 0 'info alpha l2\t1\tINFO space=alpha path=l2 type=dir size=0 sha1=- id=D etag=e'
+    assert_line "the folder reaches the server: writable, PASS" "-- Step 2: PASS"
+    assert_contains "... nothing skipped" "$OUT" "WRITABLE=1 STEPS: 2"
+    step2 refused 1 'info alpha l2\t1\tERROR command info: no alpha/l2'
+    assert_line "mkdir refused: FAIL" "-- Step 2: FAIL"
+    assert_contains "... steps 3-8 skipped" "$OUT" "WRITABLE=0 STEPS: 2 3 4 5 6 7 8"
+    assert_contains "... with the reason" "$OUT" "-- Step 8: SKIP - the domain is not writable (step 2)"
+    step2 neveruploaded 0 'info alpha l2\t1\tERROR command info: no alpha/l2'
+    assert_contains "mkdir works locally but never reaches the server: read-only too" "$OUT" "WRITABLE=0"
+    assert_contains "... saying why" "$OUT" "this build lacks W4-A's writes"
+}
+
+# stubs for the step cases: local writes succeed; the server answers from $SERVER_LINE (info) and $ENTRIES (list)
+STUBS='
+local_write() { RC=0; return 0; }
+cat_check() { RC=0; [ "${CAT_OK:-1}" = 1 ]; }
+scan_space() { return 0; }
+wait_ls() { WAITED_MS=1; return 0; }
+sleep() { :; }
+'
+
+test_step4() {
+    section "step 4 (Q2): the conflict"
+    step4() { # <name> <entries> <MODIFY events>
+        runcase "s4-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2
+probe_out="\$out/probe.out"; : > "\$probe_out"
+$STUBS
+content q2-local 250 L; local_sha="\$SHA"; content q2-server 300 S; server_sha="\$SHA"
+wait_server() { LINE="INFO space=alpha path=l2/conflict.txt type=file size=300 sha1=\$server_sha id=CID etag=e"; return 0; }
+cmd_reply() { case "\$1" in edit*) LINE="CHANGED edit alpha/l2/conflict.txt"; printf '%s\n' $3 >> "\$probe_out" ;; esac; return 0; }
+server_entries() { printf '%s\n' $2 | sed "s/LOCAL/\$local_sha/g; s/SERVER/\$server_sha/g" > "\$out/\$3.entries"; }
+step_ok=1
+$(step_block 4)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step4 appcopy "'f/300/SERVER/-/conflict.txt' 'f/250/LOCAL/LOCAL/conflict (conflicted copy).txt'" "'MODIFY id=CID fields=1 error=None'"
+    assert_line "the app's conflict copy: PASS, saying how" "-- Step 4: PASS - the app uploaded the conflict copy"
+    assert_contains "the answer names the copy" "$OUT" "conflict copy \"conflict (conflicted copy).txt\" on the server with the local bytes"
+    step4 system "'f/300/SERVER/-/conflict.txt' 'f/250/LOCAL/LOCAL/conflict 2.txt'" "'MODIFY id=CID fields=1 error=VersionConflict'"
+    assert_line "VersionConflict, the system's copy: PASS, saying so" "-- Step 4: PASS - the system resolved it"
+    step4 lost "'f/300/SERVER/-/conflict.txt'" "'MODIFY id=CID fields=1 error=None'"
+    assert_line "no copy with the local bytes: FAIL" "-- Step 4: FAIL"
+    assert_contains "... data lost" "$OUT" "the local bytes are on the server as \"nothing\""
+    step4 overwritten "'f/250/LOCAL/LOCAL/conflict.txt'" "'MODIFY id=CID fields=1 error=None'"
+    assert_line "the local edit overwrote the server's version (no other name): FAIL" "-- Step 4: FAIL"
+}
+
+test_step7() {
+    section "step 7 (Q5): the held deletion"
+    step7() { # <name> <events after HOLD> <HELD seen: 1|0>
+        runcase "s7-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2
+probe_out="\$out/probe.out"; : > "\$probe_out"
+$STUBS
+wait_server() { LINE="INFO space=alpha path=l2/keep.txt type=file size=200 sha1=\$(content x 200 R; echo "\$SHA") id=KID etag=e"; return 0; }
+cmd_reply() {
+    case "\$1" in
+        hold\ delete\ 0) LINE="HOLD call=delete ms=0" ;;
+        hold*) LINE="HOLD call=delete ms=1000"; [ "$3" = 1 ] && echo "HELD call=delete id=KID ms=1000" >> "\$probe_out" ;;
+        edit*) LINE="CHANGED edit alpha/l2/keep.txt"; printf '%s\n' $2 >> "\$probe_out" ;;
+    esac; return 0
+}
+step_ok=1
+$(step_block 7)
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+    }
+    step7 rejected "'DELETE id=KID error=DeletionRejected'" 1
+    assert_line "DeletionRejected: PASS" "-- Step 7: PASS"
+    step7 deleted "'DELETE id=KID error=None'" 1
+    assert_line "the deletion went through: FAIL" "-- Step 7: FAIL"
+    assert_contains "... the answer says so" "$OUT" "ANSWER: Q5|NO: DELETE id=KID error=None"
+    step7 notheld "'DELETE id=KID error=None'" 0
+    assert_line "never held: FAIL" "-- Step 7: FAIL"
+    assert_contains "... saying the deletion never came" "$OUT" "the deletion reaches the probe within 2s"
+}
+
+test_step10() {
+    section "step 10 (Q8): the pin action"
+    step10() { # <name> <pin reply> [plist: full|nobadge]
+        runcase "s10-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; mkdir -p "\$alpha/docs"; probe_out="\$out/probe.out"; : > "\$probe_out"
+mkdir -p "\$appex/Contents"; p="\$appex/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string com.example.l2logic.FileProviderExt' -c 'Add :NSExtension dict' \
+    -c 'Add :NSExtension:NSExtensionFileProviderActions array' \
+    -c 'Add :NSExtension:NSExtensionFileProviderActions:0 dict' -c "Add :NSExtension:NSExtensionFileProviderActions:0:NSExtensionFileProviderActionIdentifier string \$PIN_ACTION" \
+    -c 'Add :NSExtension:NSExtensionFileProviderActions:0:NSExtensionFileProviderActionActivationRule string x.userInfo.pinned != YES' \
+    -c 'Add :NSExtension:NSExtensionFileProviderActions:1 dict' -c "Add :NSExtension:NSExtensionFileProviderActions:1:NSExtensionFileProviderActionIdentifier string \$UNPIN_ACTION" \
+    -c 'Add :NSExtension:NSExtensionFileProviderActions:1:NSExtensionFileProviderActionActivationRule string x.userInfo.pinned == YES' \
+    -c 'Add :NSExtension:NSFileProviderDecorations array' -c 'Add :NSExtension:NSFileProviderDecorations:0 dict' \
+    -c "Add :NSExtension:NSFileProviderDecorations:0:Identifier string com.example.l2logic.FileProviderExt$([ "${3:-full}" = nobadge ] && echo .other || echo .pinned)" "\$p" >/dev/null
+cmd_reply() { case "\$1" in pin*) LINE='$2' ;; unpin*) LINE='UNPIN space=alpha path=docs/report.txt id=R error=Unsupported message=x' ;; esac; [ -n "\$LINE" ]; }
+step_ok=1
+$(step_block 10)
+EOF
+    }
+    step10 unsupported 'PIN space=alpha path=docs/report.txt id=R error=Unsupported message=not yet'
+    assert_line "Unsupported: PASS, not supported yet" "-- Step 10: PASS - not supported yet (Unsupported)"
+    step10 notpermitted 'PIN space=alpha path=docs/report.txt id=R error=NotPermitted message=no'
+    assert_line "NotPermitted (the Wave 3 backend): PASS" "-- Step 10: PASS - not supported yet (NotPermitted)"
+    step10 pinned 'PIN space=alpha path=docs/report.txt id=R error=None message='
+    assert_line "None: PASS, pinned" "-- Step 10: PASS - pinned"
+    step10 other 'PIN space=alpha path=docs/report.txt id=R error=CannotSynchronize message=boom'
+    assert_line "another error: FAIL" "-- Step 10: FAIL"
+    step10 nobadge 'PIN space=alpha path=docs/report.txt id=R error=Unsupported message=x' nobadge
+    assert_line "a badge with another identifier: FAIL" "-- Step 10: FAIL"
+    assert_contains "... naming the expected one" "$OUT" "the pinned badge is com.example.l2logic.FileProviderExt.pinned"
+}
+
+test_structure
+test_guard
+test_helpers
+test_skip_and_finish
+test_step2
+test_step4
+test_step7
+test_step10
+
+section "nothing left behind"
+assert_eq "no process of this test is left" "" "$(pgrep -f "$work" | grep -vx "$$" | tr '\n' ' ')"
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -le 100 ] || failed=100
+exit "$failed"

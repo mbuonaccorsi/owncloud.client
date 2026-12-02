@@ -17,7 +17,11 @@
 #include "configfile.h"
 #include "testutils/syncenginetestutils.h"
 
+#include <QBuffer>
+#include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QNetworkReply>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QSignalSpy>
@@ -272,6 +276,44 @@ class TestFakeServerProbe : public QObject
         const auto page = enumerate(rootContainerId());
         return named(page->items, folderName).value_or(Item{});
     }
+
+    /// Alpha's docs/report.txt, listed by the system so that the store knows it.
+    Item listedReport()
+    {
+        const Item alpha = spaceRoot(QStringLiteral("Alpha"));
+        const Item docs = named(enumerate(alpha.id)->items, QStringLiteral("docs")).value_or(Item{});
+        return named(enumerate(docs.id)->items, QStringLiteral("report.txt")).value_or(Item{});
+    }
+
+    struct HttpResult
+    {
+        bool finished = false;
+        int status = 0;
+        QByteArray body;
+    };
+
+    /// One request to the fake server, as the backend's jobs send it (a custom verb with a body device).
+    HttpResult http(const QByteArray &verb, const QString &path, const QByteArray &body = {}, const QByteArray &ifMatch = {})
+    {
+        QNetworkRequest request(QUrl(_probe->account()->davUrl().toString() + path));
+        request.setRawHeader("X-OC-Mtime", "1767225600");
+        if (!ifMatch.isEmpty()) {
+            request.setRawHeader("If-Match", ifMatch);
+        }
+        auto *device = new QBuffer;
+        device->setData(body);
+        device->open(QIODevice::ReadOnly);
+        QNetworkReply *reply = _probe->fakeAm()->sendCustomRequest(request, verb, device);
+        device->setParent(reply);
+        HttpResult result;
+        result.finished = QTest::qWaitFor([reply] { return reply->isFinished(); }, 10s);
+        result.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        result.body = reply->readAll();
+        reply->deleteLater();
+        return result;
+    }
+
+    static QString sha1Hex(const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex()); }
 
 private Q_SLOTS:
     void initTestCase()
@@ -653,6 +695,237 @@ private Q_SLOTS:
         QCOMPARE(quit.count(), 1);
     }
 
+    void testItemCommands_evictDownloadPinAndUnpinTheStoredItem()
+    {
+        startProbe();
+        const Item report = listedReport();
+        QVERIFY(!report.id.isEmpty());
+
+        loopback()->clearCalls();
+        QCOMPARE(command(QStringLiteral("evict alpha docs/report.txt")),
+            QStringLiteral("EVICT space=alpha path=docs/report.txt id=%1 error=None message=").arg(report.id));
+        QCOMPARE(command(QStringLiteral("download alpha /docs/report.txt/")), QStringLiteral("DOWNLOAD space=alpha path=docs/report.txt id=%1").arg(report.id));
+        QCOMPARE(loopback()->calls(), (QStringList{QStringLiteral("evictItem(%1)").arg(report.id), QStringLiteral("requestDownload(%1)").arg(report.id)}));
+
+        // through DomainController's routing, as the extension's action would arrive; the backend decides
+        const QRegularExpression pinned(QStringLiteral("^PIN space=alpha path=docs/report.txt id=%1 error=\\w+ message=").arg(QRegularExpression::escape(report.id)));
+        const int mark = _events.size();
+        _probe->handleCommand(QStringLiteral("pin alpha docs/report.txt"));
+        QVERIFY(waitEvent(pinned.pattern(), mark) >= 0);
+        const int unpinMark = _events.size();
+        _probe->handleCommand(QStringLiteral("unpin alpha docs/report.txt"));
+        QVERIFY(waitEvent(QStringLiteral("^UNPIN space=alpha path=docs/report.txt id=%1 error=\\w+ message=").arg(QRegularExpression::escape(report.id)), unpinMark) >= 0);
+
+        // only what the system listed: the store doesn't know the rest
+        QCOMPARE(command(QStringLiteral("evict alpha docs/none.txt")),
+            QStringLiteral("ERROR command evict: alpha/docs/none.txt is not in the item store (list its directory first)"));
+        QCOMPARE(command(QStringLiteral("pin beta deep/a/b/c/leaf.txt")),
+            QStringLiteral("ERROR command pin: beta/deep/a/b/c/leaf.txt is not in the item store (list its directory first)"));
+        QCOMPARE(command(QStringLiteral("download alpha docs/report.txt extra")), QStringLiteral("ERROR command download: expected <space> <path>"));
+        QCOMPARE(command(QStringLiteral("unpin gamma x")).left(27), QStringLiteral("ERROR command unpin: no Spa"));
+        QCOMPARE(loopback()->calls().size(), 2);
+    }
+
+    void testPinActionIds_areTheExtensionsActions()
+    {
+        QFile plist(QStringLiteral(SOURCEDIR "/shell_integration/MacOSX/OwnCloudFileProvider/FileProviderExt/Info.plist"));
+        QVERIFY(plist.open(QIODevice::ReadOnly));
+        const QByteArray text = plist.readAll();
+        for (const auto &id : {FakeServerProbe::pinActionId(), FakeServerProbe::unpinActionId()}) {
+            QVERIFY2(text.contains(QByteArray("<string>" + id.toUtf8() + "</string>")), qPrintable(id));
+        }
+    }
+
+    void testMaterialized_theSetTheExtensionReportedLast()
+    {
+        startProbe();
+        const Item alpha = spaceRoot(QStringLiteral("Alpha"));
+        const QList<Item> top = enumerate(alpha.id)->items;
+        const Item docs = *named(top, QStringLiteral("docs"));
+        const Item readme = *named(top, QStringLiteral("readme.txt"));
+        const Item report = *named(enumerate(docs.id)->items, QStringLiteral("report.txt"));
+
+        int mark = _events.size();
+        _probe->handleCommand(QStringLiteral("materialized"));
+        QCOMPARE(_events.mid(mark),
+            (QStringList{QStringLiteral("MATERIALIZED_SET space=alpha count=0 paths="), QStringLiteral("MATERIALIZED_SET space=beta count=0 paths=")}));
+
+        int replies = 0;
+        extensionSide()->materializedItemsChanged({report.id, readme.id}, false, [&replies] { ++replies; });
+        extensionSide()->materializedItemsChanged({docs.id, alpha.id}, true, [&replies] { ++replies; });
+        QCOMPARE(replies, 2);
+        QVERIFY(waitEvent(QStringLiteral("^MATERIALIZED count=2 last=0$")) >= 0);
+        QVERIFY(waitEvent(QStringLiteral("^MATERIALIZED count=2 last=1$")) >= 0);
+        QCOMPARE(command(QStringLiteral("materialized ALPHA")), QStringLiteral("MATERIALIZED_SET space=alpha count=4 paths=/|docs|docs/report.txt|readme.txt"));
+        QCOMPARE(command(QStringLiteral("materialized beta")), QStringLiteral("MATERIALIZED_SET space=beta count=0 paths="));
+
+        // a later set replaces it; an empty last batch clears it
+        extensionSide()->materializedItemsChanged({readme.id}, true, [&replies] { ++replies; });
+        QCOMPARE(command(QStringLiteral("materialized alpha")), QStringLiteral("MATERIALIZED_SET space=alpha count=1 paths=readme.txt"));
+        extensionSide()->materializedItemsChanged({}, true, [&replies] { ++replies; });
+        QCOMPARE(command(QStringLiteral("materialized alpha")), QStringLiteral("MATERIALIZED_SET space=alpha count=0 paths="));
+        QCOMPARE(command(QStringLiteral("materialized gamma")), QStringLiteral("ERROR command materialized: expected [alpha|beta]"));
+    }
+
+    void testSignoutAndPause_hostStatesOfOneSpace()
+    {
+        startProbe();
+        const Item alpha = spaceRoot(QStringLiteral("Alpha"));
+        const Item docs = *named(enumerate(alpha.id)->items, QStringLiteral("docs"));
+        const Item beta = spaceRoot(QStringLiteral("Beta"));
+        const Item deep = *named(enumerate(beta.id)->items, QStringLiteral("deep"));
+
+        QCOMPARE(command(QStringLiteral("signout alpha")), QStringLiteral("HOST_STATE space=alpha state=SignedOut"));
+        QCOMPARE(enumerate(docs.id)->error.code, ErrorCode::NotAuthenticated);
+        QVERIFY(!enumerate(deep.id)->error);
+
+        QCOMPARE(command(QStringLiteral("pause beta")), QStringLiteral("HOST_STATE space=beta state=Paused"));
+        QVERIFY(enumerate(deep.id)->error);
+
+        const int mark = _events.size();
+        _probe->handleCommand(QStringLiteral("online"));
+        QCOMPARE(_events.mid(mark, 1), QStringList{QStringLiteral("HOST_STATE space=alpha state=Online")});
+        QVERIFY(waitEvent(QStringLiteral("^HOST_STATE space=beta state=Online$"), mark) >= 0);
+        QVERIFY(!enumerate(docs.id)->error);
+        QVERIFY(!enumerate(deep.id)->error);
+    }
+
+    void testUploads_recordTheBytesAndHonourIfMatch()
+    {
+        startProbe();
+
+        // one repeated byte: served as uploaded
+        const QByteArray uniform(5, 'x');
+        auto put = http("PUT", QStringLiteral("alpha/up.txt"), uniform);
+        QVERIFY(put.finished);
+        QCOMPARE(put.status, 200);
+        QCOMPARE(command(QStringLiteral("info alpha up.txt")).section(QLatin1Char(' '), 4, 5), QStringLiteral("size=5 sha1=%1").arg(sha1Hex(uniform)));
+        QVERIFY(command(QStringLiteral("info alpha up.txt")).endsWith(QStringLiteral(" uploaded=%1").arg(sha1Hex(uniform))));
+        QCOMPARE(http("GET", QStringLiteral("alpha/up.txt")).body, uniform);
+        const FileInfo *file = _probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/up.txt"));
+        QCOMPARE(file->checksums, "SHA1:" + sha1Hex(uniform).toLatin1());
+
+        // other bytes: the record tells
+        const QByteArray mixed("abc");
+        QCOMPARE(http("PUT", QStringLiteral("alpha/up.txt"), mixed, "\"" + file->etag + "\"").status, 200);
+        const QString info = command(QStringLiteral("info alpha up.txt"));
+        QVERIFY2(info.endsWith(QStringLiteral(" uploaded=%1").arg(sha1Hex(mixed))), qPrintable(info));
+        QVERIFY2(!info.contains(QStringLiteral(" sha1=%1 ").arg(sha1Hex(mixed))), qPrintable(info));
+
+        // If-Match: an old etag is refused, nothing changes
+        QCOMPARE(http("PUT", QStringLiteral("alpha/up.txt"), uniform, "\"stale\"").status, 412);
+        QVERIFY(command(QStringLiteral("info alpha up.txt")).endsWith(QStringLiteral(" uploaded=%1").arg(sha1Hex(mixed))));
+        QCOMPARE(http("PUT", QStringLiteral("alpha/never.txt"), uniform, "\"any\"").status, 412);
+
+        // empty, into a missing directory, onto a directory
+        QCOMPARE(http("PUT", QStringLiteral("alpha/empty.txt"), {}).status, 200);
+        QCOMPARE(command(QStringLiteral("info alpha empty.txt")).section(QLatin1Char(' '), 4, 4), QStringLiteral("size=0"));
+        QVERIFY(command(QStringLiteral("info alpha empty.txt")).endsWith(QStringLiteral(" uploaded=%1").arg(sha1Hex({}))));
+        QCOMPARE(http("GET", QStringLiteral("alpha/empty.txt")).body, QByteArray());
+        QCOMPARE(http("PUT", QStringLiteral("alpha/nodir/x.txt"), uniform).status, 409);
+        QCOMPARE(http("PUT", QStringLiteral("alpha/docs"), uniform).status, 409);
+
+        // the list shows both checksums, names with spaces too
+        QCOMPARE(http("PUT", QStringLiteral("alpha/docs/a b (conflicted copy).txt"), QByteArray(3, 'q')).status, 200);
+        const QString list = command(QStringLiteral("list alpha docs"));
+        QCOMPARE(list,
+            QStringLiteral("LIST space=alpha path=docs count=3 entries=f/3/%1/%1/a b (conflicted copy).txt|f/300/%2/-/notes.txt|f/4096/%3/-/report.txt")
+                .arg(sha1Hex(QByteArray(3, 'q')), QString::fromLatin1(FakeServerProbe::contentSha1(300, 'N')),
+                    QString::fromLatin1(FakeServerProbe::contentSha1(4096, 'D'))));
+        QVERIFY(command(QStringLiteral("list beta")).startsWith(QStringLiteral("LIST space=beta path=/ count=3 entries=d/0/-/-/deep|d/0/-/-/shared|f/500/")));
+        QCOMPARE(command(QStringLiteral("list beta /")).section(QLatin1Char(' '), 0, 3), QStringLiteral("LIST space=beta path=/ count=3"));
+
+        // a server-side edit replaces the uploaded bytes
+        command(QStringLiteral("edit alpha up.txt 7 e"));
+        QVERIFY(!command(QStringLiteral("info alpha up.txt")).contains(QStringLiteral("uploaded=")));
+
+        QCOMPARE(command(QStringLiteral("list alpha docs/report.txt")), QStringLiteral("ERROR command list: no directory alpha/docs/report.txt"));
+        QCOMPARE(command(QStringLiteral("list")), QStringLiteral("ERROR command list: expected <space> [<dir>]"));
+        QCOMPARE(command(QStringLiteral("list gamma")).left(28), QStringLiteral("ERROR command list: no Space"));
+    }
+
+    void testFail_aStatusForOnePath()
+    {
+        startProbe();
+        QCOMPARE(command(QStringLiteral("fail alpha full.bin 507")), QStringLiteral("FAIL space=alpha path=full.bin status=507"));
+        QCOMPARE(http("PUT", QStringLiteral("alpha/full.bin"), QByteArray(4, 'f')).status, 507);
+        QVERIFY(!_probe->fakeAm()->currentRemoteState().find(QStringLiteral("alpha/full.bin")));
+        QCOMPARE(http("PUT", QStringLiteral("alpha/other.bin"), QByteArray(4, 'f')).status, 200);
+        QCOMPARE(command(QStringLiteral("fail alpha full.bin OFF")), QStringLiteral("FAIL space=alpha path=full.bin status=off"));
+        QCOMPARE(http("PUT", QStringLiteral("alpha/full.bin"), QByteArray(4, 'f')).status, 200);
+
+        for (const auto &bad : {QStringLiteral("fail alpha x.bin 200"), QStringLiteral("fail alpha x.bin 600"), QStringLiteral("fail alpha x.bin abc"),
+                 QStringLiteral("fail alpha x.bin")}) {
+            QVERIFY2(command(bad).startsWith(QStringLiteral("ERROR command fail: ")), qPrintable(bad));
+        }
+        QVERIFY(_probe->fakeAm()->errorPaths().isEmpty());
+    }
+
+    void testHold_delaysOneKindOfWriteCall()
+    {
+        startProbe();
+        const Item report = listedReport();
+        QVERIFY(!report.id.isEmpty());
+
+        QCOMPARE(command(QStringLiteral("hold delete 300")), QStringLiteral("HOLD call=delete ms=300"));
+        QElapsedTimer timer;
+        timer.start();
+        auto done = std::make_shared<std::pair<bool, Error>>();
+        extensionSide()->deleteItem(report.id, {}, 0, [done](const Error &error) {
+            done->first = true;
+            done->second = error;
+        });
+        QVERIFY(waitEvent(QStringLiteral("^HELD call=delete id=%1 ms=300$").arg(QRegularExpression::escape(report.id))) >= 0);
+        QVERIFY(!done->first);
+        QCOMPARE(count(QStringLiteral("^DELETE ")), 0);
+        QVERIFY(QTest::qWaitFor([done] { return done->first; }, 10s));
+        QVERIFY2(timer.elapsed() >= 290, qPrintable(QString::number(timer.elapsed())));
+        QVERIFY(waitEvent(QStringLiteral("^DELETE id=%1 error=").arg(QRegularExpression::escape(report.id))) >= 0);
+
+        // another kind is not held; 0 ends the hold
+        auto modified = std::make_shared<bool>(false);
+        Item item = report;
+        extensionSide()->modifyItem(item, {}, 0, -1, 0, QStringLiteral("m1"), [modified](const Error &, const Item &, quint64, bool) { *modified = true; });
+        QVERIFY(QTest::qWaitFor([modified] { return *modified; }, 10s));
+        QCOMPARE(count(QStringLiteral("^HELD call=modify ")), 0);
+        QCOMPARE(command(QStringLiteral("hold delete 0")), QStringLiteral("HOLD call=delete ms=0"));
+        auto again = std::make_shared<bool>(false);
+        extensionSide()->deleteItem(report.id, {}, 0, [again](const Error &) { *again = true; });
+        QVERIFY(QTest::qWaitFor([again] { return *again; }, 10s));
+        QCOMPARE(count(QStringLiteral("^HELD ")), 1);
+
+        for (const auto &bad : {QStringLiteral("hold"), QStringLiteral("hold delete"), QStringLiteral("hold rename 10"), QStringLiteral("hold delete -1"),
+                 QStringLiteral("hold delete 120001"), QStringLiteral("hold delete 1e3")}) {
+            QVERIFY2(command(bad).startsWith(QStringLiteral("ERROR command hold: expected <create|modify|delete> <ms>")), qPrintable(bad));
+        }
+    }
+
+    void testHold_aHeldCallCompletesOnceWhenTheProbeGoes()
+    {
+        startProbe();
+        QCOMPARE(command(QStringLiteral("hold create 100000")), QStringLiteral("HOLD call=create ms=100000"));
+        Pipe pipe;
+        QVERIFY(pipe.readFd >= 0);
+        QVERIFY(::fcntl(pipe.readFd, F_SETFL, O_NONBLOCK) == 0);
+        Item itemTemplate;
+        itemTemplate.parentId = spaceRoot(QStringLiteral("Alpha")).id;
+        itemTemplate.name = QStringLiteral("held.txt");
+        auto calls = std::make_shared<QList<Error>>();
+        extensionSide()->createItem(itemTemplate, 0, ::dup(pipe.writeFd), 0, QStringLiteral("c1"),
+            [calls](const Error &error, const Item &, quint64, bool) { calls->append(error); });
+        pipe.closeWriteEnd();
+        QVERIFY(waitEvent(QStringLiteral("^HELD call=create id=.*/held.txt ms=100000$")) >= 0);
+        QVERIFY(calls->isEmpty());
+
+        _probe.reset();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        QCOMPARE(calls->size(), 1);
+        QCOMPARE(calls->first().code, ErrorCode::ServerUnreachable);
+        char byte;
+        QCOMPARE(::read(pipe.readFd, &byte, 1), ssize_t(0)); // every write end closed: the held descriptor too
+    }
+
     void testControlChannel_linesFromAPipe()
     {
         Pipe pipe;
@@ -891,7 +1164,9 @@ private Q_SLOTS:
         const QStringList verbs = {QStringLiteral("add"), QStringLiteral("edit"), QStringLiteral("rename"), QStringLiteral("move"), QStringLiteral("delete"),
             QStringLiteral("scan"), QStringLiteral("offline"), QStringLiteral("online"), QStringLiteral("info"), QStringLiteral("withheld"),
             QStringLiteral("stall"), QStringLiteral("ADD"), QStringLiteral("Info"), QStringLiteral("frobnicate"), QStringLiteral("rm"), QStringLiteral("add/"),
-            QStringLiteral("é"), QStringLiteral("--help"), QStringLiteral("quit"), QStringLiteral("QUIT")};
+            QStringLiteral("é"), QStringLiteral("--help"), QStringLiteral("quit"), QStringLiteral("QUIT"), QStringLiteral("list"), QStringLiteral("evict"),
+            QStringLiteral("download"), QStringLiteral("pin"), QStringLiteral("unpin"), QStringLiteral("materialized"), QStringLiteral("fail"),
+            QStringLiteral("hold"), QStringLiteral("signout"), QStringLiteral("pause")};
         const QStringList spaces = {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("ALPHA"), QStringLiteral("Beta"), QStringLiteral("gamma"),
             QStringLiteral("alpha/"), QStringLiteral("/alpha"), QStringLiteral("alpha/docs"), QStringLiteral(".."), QStringLiteral("*"), QStringLiteral("-1")};
         const QStringList paths = {QStringLiteral("readme.txt"), QStringLiteral("docs"), QStringLiteral("docs/"), QStringLiteral("docs/notes.txt"),
@@ -905,9 +1180,13 @@ private Q_SLOTS:
             QStringLiteral("1073741825"), QStringLiteral("+5"), QStringLiteral("5.5")};
         const QStringList letters = {QStringLiteral("a"), QStringLiteral("Z"), QStringLiteral("é"), QStringLiteral("日"), QStringLiteral("ab"), QStringLiteral("/")};
         const QSet<QString> readOnly = {QStringLiteral("info"), QStringLiteral("withheld"), QStringLiteral("stall"), QStringLiteral("scan"),
-            QStringLiteral("offline"), QStringLiteral("online"), QStringLiteral("quit")};
+            QStringLiteral("offline"), QStringLiteral("online"), QStringLiteral("quit"), QStringLiteral("list"), QStringLiteral("evict"),
+            QStringLiteral("download"), QStringLiteral("pin"), QStringLiteral("unpin"), QStringLiteral("materialized"), QStringLiteral("fail"),
+            QStringLiteral("hold"), QStringLiteral("signout"), QStringLiteral("pause")};
         const QStringList replyPrefixes = {QStringLiteral("ERROR command "), QStringLiteral("CHANGED "), QStringLiteral("SCAN_REQUESTED "),
-            QStringLiteral("HOST_STATE "), QStringLiteral("INFO "), QStringLiteral("WITHHELD "), QStringLiteral("STALL "), QStringLiteral("BYE")};
+            QStringLiteral("HOST_STATE "), QStringLiteral("INFO "), QStringLiteral("WITHHELD "), QStringLiteral("STALL "), QStringLiteral("BYE"),
+            QStringLiteral("LIST "), QStringLiteral("EVICT "), QStringLiteral("DOWNLOAD "), QStringLiteral("PIN "), QStringLiteral("UNPIN "),
+            QStringLiteral("MATERIALIZED_SET "), QStringLiteral("FAIL "), QStringLiteral("HOLD ")};
         const QRegularExpression whitespace(QStringLiteral("\\s+"));
 
         int errors = 0;
@@ -1052,10 +1331,14 @@ private Q_SLOTS:
         QTest::qWait(700);
         QCOMPARE(completions->size(), 1);
         QCOMPARE(count(QStringLiteral("^FETCHED id=%1 ").arg(large.id)), 1);
-        // as it is today, a transfer under way finishes: its bytes are all there
-        QVERIFY2(!completions->first(), qPrintable(completions->first().message));
-        file.seek(0);
-        QCOMPARE(file.readAll().size(), 1024 * 1024);
+        // Going offline aborts the transfer with ServerUnreachable (W4-A); before W4-A it finished with all
+        // its bytes. Either is accepted until W4-A is merged; then only the abort (tighten here).
+        if (completions->first()) {
+            QCOMPARE(completions->first().code, ErrorCode::ServerUnreachable);
+        } else {
+            file.seek(0);
+            QCOMPARE(file.readAll().size(), 1024 * 1024);
+        }
 
         // offline: new requests fail fast, with the Space's error
         const auto offline = enumerate(media.id);
@@ -1109,10 +1392,14 @@ private Q_SLOTS:
         const bool answeredWhileHung = !completions->isEmpty();
         command(QStringLiteral("offline alpha"));
         QTest::qWait(300);
-        // as it is today, going offline doesn't abort a request under way: it stays pending (until the
-        // request's own timeout), and going online doesn't run it twice
+        // Going offline completes the listing under way once with ServerUnreachable (W4-A); before W4-A it
+        // stayed pending until the request's own timeout. Either is accepted until W4-A is merged; then
+        // only the completion (tighten here). Going online never runs it twice.
         QVERIFY(!answeredWhileHung);
-        QCOMPARE(completions->size(), 0);
+        QVERIFY(completions->size() <= 1);
+        if (!completions->isEmpty()) {
+            QCOMPARE(completions->first().code, ErrorCode::ServerUnreachable);
+        }
         hang = false;
         command(QStringLiteral("online alpha"));
         QTest::qWait(500);

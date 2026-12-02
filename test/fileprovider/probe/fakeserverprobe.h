@@ -4,7 +4,9 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QMap>
+#include <QNetworkAccessManager>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -18,6 +20,9 @@
 
 class FakeAM;
 class FileInfo;
+class QIODevice;
+class QNetworkReply;
+class QNetworkRequest;
 
 namespace OCC {
 class Account;
@@ -46,7 +51,14 @@ class ProbeSpaceBackend;
  * The seeded tree is the same in every run: ids, etags and mtimes are derived from the paths, so a
  * probe restarted on the same state dir finds its items again. Every file carries a SHA1 checksum
  * (oc:checksums, and OC-Checksum on GET, which the download validates); a file's bytes are
- * <size> times one character. Every item is read-only on the wire (SpaceBackend::writable() is false).
+ * <size> times one character. Every item has the fake server's default permissions (RDNVCKW): what
+ * the system may do with it is SpaceBackend's decision (writable()).
+ *
+ * Uploads: the fake server keeps a file's size and first byte only, and serves <size> times that byte.
+ * The probe records the SHA1 of the bytes each PUT carried (INFO and LIST show it as uploaded=), so a
+ * gate can tell whether an upload was byte-exact; write files of one repeated byte, and what is served
+ * is what was uploaded too. An empty PUT makes an empty file. The server honours If-Match on PUT
+ * (FakeAM::setHonourIfMatch): an edit based on an old etag gets 412.
  *
  * Commands (one per line; <space> is alpha or beta; paths are Space-relative, without spaces;
  * a reply line for every command, ERROR command <verb>: <reason> when it can't be done):
@@ -61,10 +73,34 @@ class ProbeSpaceBackend;
  *                                          then SCAN_DONE space=<space> n=<n> error=<code> for the pass that saw
  *                                          everything changed before the command (every pass prints SCAN_DONE)
  *   offline [<space>] / online [<space>]   DomainController::setHostState(): HOST_STATE space=<space> state=<state>
+ *   signout [<space>] / pause [<space>]    the same with SignedOut / Paused; online ends either
  *   info <space> <path>                    INFO space=<space> path=<path> type=<file|dir> size=<n> sha1=<hex|-> id=<id> etag=<etag>
+ *                                          [uploaded=<hex>]: sha1 is what the server serves, uploaded the SHA1 of the
+ *                                          bytes of the last PUT (when the last change was a PUT)
+ *   list <space> [<dir>]                   the server's directory (default the Space root): LIST space=<space> path=<dir|/>
+ *                                          count=<n> entries=<entry>|<entry>|...; entry <d|f>/<size>/<sha1|->/<uploaded|->/<name>,
+ *                                          sorted by name (names may contain spaces: entries= is the last field)
  *   withheld [<space>]                     WITHHELD space=<space> count=<n> names=<a|b|...> (SpaceBackend::withheldNames())
  *   stall                                  STALL max_gap_ms=<n> window_ms=<n> ticks=<n>: the longest gap between two
  *                                          main-thread heartbeats (every 20 ms) since the last stall, then resets
+ *   fail <space> <path> <status|off>       every request for that path (it need not exist) gets that HTTP status
+ *                                          (FakeAM::errorPaths(), e.g. 507 for a full quota): FAIL space=<space> path=<path>
+ *                                          status=<n|off>
+ *   hold <create|modify|delete> <ms>       RecordingBackend::setHold(): the extension's calls of that kind wait <ms>
+ *                                          (0: no more) before they reach DomainController: HOLD call=<call> ms=<n>
+ *
+ *   The item commands find the item in DomainController's item store by its Space path (the system must have
+ *   listed its directory; else ERROR command <verb>: ... is not in the item store):
+ *   evict <space> <path>                   FileProviderHost::evictItem() (NSFileProviderManager): EVICT space=<space>
+ *                                          path=<path> id=<id> error=<code> message=<text>, when the system answered
+ *   download <space> <path>                FileProviderHost::requestDownload(): DOWNLOAD space=<space> path=<path> id=<id>
+ *                                          (the system reports nothing back; its FETCH follows)
+ *   pin <space> <path> / unpin ...         DomainController::performAction() with the extension's action
+ *                                          (pinActionId(), unpinActionId()), as Finder's menu would: PIN (UNPIN) space=<space>
+ *                                          path=<path> id=<id> error=<code> message=<text>
+ *   materialized [<space>]                 the store's materialised items (what the extension last reported):
+ *                                          MATERIALIZED_SET space=<space> count=<n> paths=<path>|<path>|... ("/" is the
+ *                                          Space root; paths= is the last field)
  *   quit                                   BYE, then quitRequested()
  *
  * Other events: ATTACHED space=<space> id=<spaceId> path=<filesystem root>, ERROR attaching space=<space>: <text>,
@@ -83,6 +119,12 @@ public:
 
     static constexpr int bigFolderEntries = 5000;
     static constexpr std::chrono::milliseconds heartbeatInterval{20};
+    /// The longest hold.
+    static constexpr std::chrono::milliseconds maxHold{120000};
+
+    /// The Finder action identifiers of the extension (CustomAction in FileProviderExt/CustomActions.swift).
+    static QString pinActionId();
+    static QString unpinActionId();
 
     /// The domain of the probe's host.
     static QString domainId();
@@ -144,8 +186,22 @@ private:
     void scan(const QStringList &args);
     void setHostState(const QString &verb, const QStringList &args);
     void info(const QStringList &args);
+    void list(const QStringList &args);
     void withheld(const QStringList &args);
     void stall();
+    void fail(const QStringList &args);
+    void hold(const QStringList &args);
+    void evict(const QStringList &args);
+    void download(const QStringList &args);
+    void pinAction(const QString &verb, const QStringList &args);
+    void materialized(const QStringList &args);
+
+    /// The item store's id of a Space path; empty (after an error reply) when the store has none.
+    QString storedId(const QString &verb, const Target &target) const;
+    /// The SHA1 (hex) of the bytes of the last PUT of a fake file, by its fileId; empty if none.
+    QByteArray uploadedSha1(const FileInfo &file) const;
+    /// The fake server's reply to a request, or nullptr for FakeAM's own (see the constructor).
+    QNetworkReply *serve(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *outgoingData);
 
     void onBackendCreated(const QString &spaceKey, ProbeSpaceBackend *backend);
     void onSpaceStarted(const QString &spaceKey, bool ok);
@@ -162,6 +218,9 @@ private:
     QSet<QString> _attached;
     QSet<QString> _started;
     bool _ready = false;
+
+    /// fileId -> SHA1 (hex) of the bytes of its last PUT
+    QHash<QByteArray, QByteArray> _uploads;
 
     QTimer _heartbeat;
     QElapsedTimer _sinceTick;

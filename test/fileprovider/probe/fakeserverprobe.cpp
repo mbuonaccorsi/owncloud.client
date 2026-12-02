@@ -5,12 +5,14 @@
 
 #include "domaincontroller.h"
 #include "fileproviderhost.h"
+#include "itemstore.h"
 #include "probehost.h"
 #include "remotechangescanner.h"
 #include "spacebackend.h"
 
 #include "account.h"
 #include "common/checksumalgorithms.h"
+#include "common/utility.h"
 
 #include "testutils/syncenginetestutils.h"
 #include "testutils/testutils.h"
@@ -197,6 +199,16 @@ QString FakeServerProbe::spaceIdFor(const QString &spaceKey)
     return QStringLiteral("fpprobe-") + spaceKey;
 }
 
+QString FakeServerProbe::pinActionId()
+{
+    return QStringLiteral("com.owncloud.fileprovider.action.pin");
+}
+
+QString FakeServerProbe::unpinActionId()
+{
+    return QStringLiteral("com.owncloud.fileprovider.action.unpin");
+}
+
 QByteArray FakeServerProbe::contentSha1(quint64 size, char c)
 {
     QCryptographicHash hash(QCryptographicHash::Sha1);
@@ -256,20 +268,10 @@ FakeServerProbe::FakeServerProbe(const QUuid &accountUuid, Report report, QObjec
     _account->setDavDisplayName(QStringLiteral("Probe Fake"));
     _account->setCapabilities({_account->url(), TestUtils::testCapabilities(CheckSums::Algorithm::SHA1)});
 
-    // the checksum of every download, as a server sends it (FakeGetReply sends none)
-    _fakeAm->setOverride([am = _fakeAm](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
-        const auto verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
-        if ((op != QNetworkAccessManager::GetOperation && verb != QByteArrayLiteral("GET")) || request.hasRawHeader("Range")) {
-            return nullptr;
-        }
-        const QString path = getFilePathFromUrl(request.url());
-        const FileInfo *file = path.isEmpty() ? nullptr : am->currentRemoteState().find(path);
-        if (!file || file->isDir) {
-            return nullptr;
-        }
-        auto *reply = new FakeGetReply(am->currentRemoteState(), op, request, am);
-        reply->setRawHeader("OC-Checksum", "SHA1:" + contentSha1(file->contentSize, file->contentChar));
-        return reply;
+    // an edit based on an old etag is refused, as by a real server
+    _fakeAm->setHonourIfMatch(true);
+    _fakeAm->setOverride([this](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *outgoingData) {
+        return serve(op, request, outgoingData);
     });
 
     _heartbeat.setTimerType(Qt::PreciseTimer);
@@ -278,6 +280,63 @@ FakeServerProbe::FakeServerProbe(const QUuid &accountUuid, Report report, QObjec
     _sinceTick.start();
     _window.start();
     _heartbeat.start();
+}
+
+QNetworkReply *FakeServerProbe::serve(QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *outgoingData)
+{
+    const auto verb = request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray();
+    const QString path = getFilePathFromUrl(request.url());
+    FileInfo &root = _fakeAm->currentRemoteState();
+    // FakeAM's own reply: an injected error (fail), or the 412 of an If-Match on an old etag
+    if (path.isEmpty() || _fakeAm->errorPaths().contains(path)) {
+        return nullptr;
+    }
+
+    // the checksum of every download, as a server sends it (FakeGetReply sends none)
+    if ((op == QNetworkAccessManager::GetOperation || verb == QByteArrayLiteral("GET")) && !request.hasRawHeader("Range")) {
+        const FileInfo *file = root.find(path);
+        if (!file || file->isDir) {
+            return nullptr;
+        }
+        auto *reply = new FakeGetReply(root, op, request, _fakeAm);
+        reply->setRawHeader("OC-Checksum", "SHA1:" + contentSha1(file->contentSize, file->contentChar));
+        return reply;
+    }
+
+    // a PUT: the SHA1 of the bytes it carried, the checksum of what will be served, and empty files
+    if ((op == QNetworkAccessManager::PutOperation || verb == QByteArrayLiteral("PUT")) && outgoingData) {
+        const FileInfo *existing = root.find(path);
+        if (request.hasRawHeader("If-Match")) {
+            const QString ifMatch = QString::fromUtf8(request.rawHeader("If-Match")).trimmed();
+            if (!existing
+                || (ifMatch != QLatin1String("*") && Utility::normalizeEtag(ifMatch) != Utility::normalizeEtag(QString::fromUtf8(existing->etag)))) {
+                return nullptr;
+            }
+        }
+        const FileInfo *parent = root.find(parentOf(path));
+        if (!parent || !parent->isDir || (existing && existing->isDir)) {
+            // FakePutReply would assert: a 409 as from a server
+            return new FakeErrorReply(op, request, _fakeAm, 409);
+        }
+        const QByteArray payload = outgoingData->readAll();
+        // FakePutReply keeps the first byte and asserts on an empty payload
+        auto *reply = new FakePutReply(root, op, request, payload.isEmpty() ? QByteArray(1, 'n') : payload, _fakeAm);
+        FileInfo *file = root.find(path);
+        if (payload.isEmpty()) {
+            file->contentSize = 0;
+            file->fileSize = 0;
+        }
+        file->checksums = "SHA1:" + contentSha1(file->contentSize, file->contentChar);
+        _uploads.insert(file->fileId, QCryptographicHash::hash(payload, QCryptographicHash::Sha1).toHex());
+        qCInfo(lcProbeFake) << "PUT" << path << payload.size() << "bytes";
+        return reply;
+    }
+    return nullptr;
+}
+
+QByteArray FakeServerProbe::uploadedSha1(const FileInfo &file) const
+{
+    return _uploads.value(file.fileId);
 }
 
 FakeServerProbe::~FakeServerProbe()
@@ -484,19 +543,35 @@ void FakeServerProbe::handleCommand(const QString &line)
         remove(args);
     } else if (verb == QLatin1String("scan")) {
         scan(args);
-    } else if (verb == QLatin1String("offline") || verb == QLatin1String("online")) {
+    } else if (verb == QLatin1String("offline") || verb == QLatin1String("online") || verb == QLatin1String("signout") || verb == QLatin1String("pause")) {
         setHostState(verb, args);
     } else if (verb == QLatin1String("info")) {
         info(args);
+    } else if (verb == QLatin1String("list")) {
+        list(args);
     } else if (verb == QLatin1String("withheld")) {
         withheld(args);
     } else if (verb == QLatin1String("stall")) {
         stall();
+    } else if (verb == QLatin1String("fail")) {
+        fail(args);
+    } else if (verb == QLatin1String("hold")) {
+        hold(args);
+    } else if (verb == QLatin1String("evict")) {
+        evict(args);
+    } else if (verb == QLatin1String("download")) {
+        download(args);
+    } else if (verb == QLatin1String("pin") || verb == QLatin1String("unpin")) {
+        pinAction(verb, args);
+    } else if (verb == QLatin1String("materialized")) {
+        materialized(args);
     } else if (verb == QLatin1String("quit")) {
         report(QStringLiteral("BYE"));
         Q_EMIT quitRequested();
     } else {
-        commandError(verb, QStringLiteral("unknown command (add, edit, rename, move, delete, scan, offline, online, info, withheld, stall, quit)"));
+        commandError(verb,
+            QStringLiteral("unknown command (add, edit, rename, move, delete, scan, offline, online, signout, pause, info, list, withheld, stall, "
+                           "fail, hold, evict, download, pin, unpin, materialized, quit)"));
     }
 }
 
@@ -576,6 +651,7 @@ void FakeServerProbe::edit(const QStringList &args)
     // new etags for the file and its parents
     root.setContents(t.fullPath, size, c);
     FileInfo *file = root.find(t.fullPath);
+    _uploads.remove(file->fileId);
     file->setLastModified(QDateTime::currentDateTimeUtc());
     file->checksums = "SHA1:" + contentSha1(size, c);
     report(QStringLiteral("CHANGED edit %1").arg(t.fullPath));
@@ -698,7 +774,10 @@ void FakeServerProbe::setHostState(const QString &verb, const QStringList &args)
         commandError(verb, QStringLiteral("not started"));
         return;
     }
-    const auto state = verb == QLatin1String("online") ? Vfs::HostState::Online : Vfs::HostState::Offline;
+    const auto state = verb == QLatin1String("online") ? Vfs::HostState::Online
+        : verb == QLatin1String("signout")             ? Vfs::HostState::SignedOut
+        : verb == QLatin1String("pause")               ? Vfs::HostState::Paused
+                                                       : Vfs::HostState::Offline;
     for (const auto &key : spacesArg(verb, args)) {
         // the reply first: going online makes the host report its reconnection
         report(QStringLiteral("HOST_STATE space=%1 state=%2").arg(key, QString::fromLatin1(QMetaEnum::fromType<Vfs::HostState>().valueToKey(static_cast<int>(state)))));
@@ -718,11 +797,54 @@ void FakeServerProbe::info(const QStringList &args)
         commandError(verb, QStringLiteral("no %1").arg(t.fullPath));
         return;
     }
+    const QByteArray uploaded = uploadedSha1(*item);
     report(QStringLiteral("INFO space=%1 path=%2 type=%3 size=%4 sha1=%5 id=%6 etag=%7")
                .arg(t.key, t.path, item->isDir ? QStringLiteral("dir") : QStringLiteral("file"))
                .arg(item->isDir ? 0 : item->contentSize)
                .arg(item->isDir ? QStringLiteral("-") : QString::fromLatin1(contentSha1(item->contentSize, item->contentChar)),
-                   QString::fromUtf8(item->fileId), QString::fromUtf8(item->etag)));
+                   QString::fromUtf8(item->fileId), QString::fromUtf8(item->etag))
+        + (uploaded.isEmpty() ? QString() : QStringLiteral(" uploaded=") + QString::fromLatin1(uploaded)));
+}
+
+void FakeServerProbe::list(const QStringList &args)
+{
+    const QString verb = QStringLiteral("list");
+    if (args.isEmpty() || args.size() > 2) {
+        commandError(verb, QStringLiteral("expected <space> [<dir>]"));
+        return;
+    }
+    Target t;
+    if (args.size() == 2 && args.at(1) != QLatin1String("/")) {
+        if (!target(verb, args, 0, &t)) {
+            return;
+        }
+    } else {
+        const QString key = args.first().toLower();
+        if (!spaceKeys().contains(key)) {
+            commandError(verb, QStringLiteral("no Space %1 (%2)").arg(args.first(), spaceKeys().join(QLatin1Char('|'))));
+            return;
+        }
+        t = {key, QString(), key};
+    }
+    const FileInfo *dir = _fakeAm->currentRemoteState().find(t.fullPath);
+    if (!dir || !dir->isDir) {
+        commandError(verb, QStringLiteral("no directory %1").arg(t.fullPath));
+        return;
+    }
+    QStringList entries;
+    // QMap: sorted by name
+    for (const auto &child : dir->children) {
+        const QByteArray uploaded = uploadedSha1(child);
+        entries << QStringLiteral("%1/%2/%3/%4/%5")
+                       .arg(child.isDir ? QStringLiteral("d") : QStringLiteral("f"))
+                       .arg(child.isDir ? 0 : child.contentSize)
+                       .arg(child.isDir ? QStringLiteral("-") : QString::fromLatin1(contentSha1(child.contentSize, child.contentChar)),
+                           uploaded.isEmpty() ? QStringLiteral("-") : QString::fromLatin1(uploaded), child.name);
+    }
+    report(QStringLiteral("LIST space=%1 path=%2 count=%3 entries=%4")
+               .arg(t.key, t.path.isEmpty() ? QStringLiteral("/") : t.path)
+               .arg(entries.size())
+               .arg(entries.join(QLatin1Char('|'))));
 }
 
 void FakeServerProbe::withheld(const QStringList &args)
@@ -749,4 +871,172 @@ void FakeServerProbe::stall()
     _window.restart();
     // the gap just reported must not count again in the next window
     _sinceTick.restart();
+}
+
+void FakeServerProbe::fail(const QStringList &args)
+{
+    const QString verb = QStringLiteral("fail");
+    Target t;
+    if (!target(verb, args, 0, &t)) {
+        return;
+    }
+    if (args.size() != 3) {
+        commandError(verb, QStringLiteral("expected <space> <path> <status|off>"));
+        return;
+    }
+    if (args.at(2).toLower() == QLatin1String("off")) {
+        _fakeAm->errorPaths().remove(t.fullPath);
+        report(QStringLiteral("FAIL space=%1 path=%2 status=off").arg(t.key, t.path));
+        return;
+    }
+    bool ok = false;
+    const int status = args.at(2).toInt(&ok);
+    if (!ok || status < 400 || status > 599) {
+        commandError(verb, QStringLiteral("not an HTTP error status: %1").arg(args.at(2)));
+        return;
+    }
+    _fakeAm->errorPaths().insert(t.fullPath, status);
+    report(QStringLiteral("FAIL space=%1 path=%2 status=%3").arg(t.key, t.path).arg(status));
+}
+
+void FakeServerProbe::hold(const QStringList &args)
+{
+    const QString verb = QStringLiteral("hold");
+    static const QStringList calls = {QStringLiteral("create"), QStringLiteral("modify"), QStringLiteral("delete")};
+    bool ok = false;
+    const qint64 ms = args.size() == 2 ? args.at(1).toLongLong(&ok) : -1;
+    if (args.size() != 2 || !calls.contains(args.first().toLower()) || !ok || ms < 0 || ms > maxHold.count()) {
+        commandError(verb, QStringLiteral("expected <%1> <ms> (0 to %2)").arg(calls.join(QLatin1Char('|'))).arg(maxHold.count()));
+        return;
+    }
+    if (!_host) {
+        commandError(verb, QStringLiteral("not started"));
+        return;
+    }
+    const QString call = args.first().toLower();
+    _host->recordingBackend()->setHold(call, std::chrono::milliseconds(ms));
+    report(QStringLiteral("HOLD call=%1 ms=%2").arg(call).arg(ms));
+}
+
+QString FakeServerProbe::storedId(const QString &verb, const Target &target) const
+{
+    if (!_controller) {
+        commandError(verb, QStringLiteral("not started"));
+        return {};
+    }
+    ItemStore *store = _controller->store();
+    const auto space = store->space(spaceIdFor(target.key));
+    if (!space || space->rootItemId.isEmpty()) {
+        commandError(verb, QStringLiteral("Space %1 is not started").arg(target.key));
+        return {};
+    }
+    QString id = space->rootItemId;
+    for (const auto &name : target.path.split(QLatin1Char('/'))) {
+        const auto child = store->childByName(id, name);
+        if (!child) {
+            commandError(verb, QStringLiteral("%1 is not in the item store (list its directory first)").arg(target.fullPath));
+            return {};
+        }
+        id = child->id;
+    }
+    return id;
+}
+
+void FakeServerProbe::evict(const QStringList &args)
+{
+    const QString verb = QStringLiteral("evict");
+    Target t;
+    if (!target(verb, args, 0, &t)) {
+        return;
+    }
+    if (args.size() != 2) {
+        commandError(verb, QStringLiteral("expected <space> <path>"));
+        return;
+    }
+    const QString id = storedId(verb, t);
+    if (id.isEmpty()) {
+        return;
+    }
+    if (!_host) {
+        commandError(verb, QStringLiteral("no domain"));
+        return;
+    }
+    QPointer<FakeServerProbe> guard(this);
+    _host->evictItem(id, [guard, t, id](const Error &error) {
+        if (guard) {
+            guard->report(QStringLiteral("EVICT space=%1 path=%2 id=%3 error=%4 message=%5").arg(t.key, t.path, id, errorName(error), error.message));
+        }
+    });
+}
+
+void FakeServerProbe::download(const QStringList &args)
+{
+    const QString verb = QStringLiteral("download");
+    Target t;
+    if (!target(verb, args, 0, &t)) {
+        return;
+    }
+    if (args.size() != 2) {
+        commandError(verb, QStringLiteral("expected <space> <path>"));
+        return;
+    }
+    const QString id = storedId(verb, t);
+    if (id.isEmpty()) {
+        return;
+    }
+    if (!_host) {
+        commandError(verb, QStringLiteral("no domain"));
+        return;
+    }
+    report(QStringLiteral("DOWNLOAD space=%1 path=%2 id=%3").arg(t.key, t.path, id));
+    _host->requestDownload(id);
+}
+
+void FakeServerProbe::pinAction(const QString &verb, const QStringList &args)
+{
+    Target t;
+    if (!target(verb, args, 0, &t)) {
+        return;
+    }
+    if (args.size() != 2) {
+        commandError(verb, QStringLiteral("expected <space> <path>"));
+        return;
+    }
+    const QString id = storedId(verb, t);
+    if (id.isEmpty()) {
+        return;
+    }
+    const QString action = verb == QLatin1String("pin") ? pinActionId() : unpinActionId();
+    QPointer<FakeServerProbe> guard(this);
+    _controller->performAction(action, {id}, [guard, verb, t, id](const Error &error) {
+        if (guard) {
+            guard->report(QStringLiteral("%1 space=%2 path=%3 id=%4 error=%5 message=%6").arg(verb.toUpper(), t.key, t.path, id, errorName(error), error.message));
+        }
+    });
+}
+
+void FakeServerProbe::materialized(const QStringList &args)
+{
+    const QString verb = QStringLiteral("materialized");
+    const QStringList keys = spacesArg(verb, args);
+    if (keys.isEmpty()) {
+        return;
+    }
+    if (!_controller) {
+        commandError(verb, QStringLiteral("not started"));
+        return;
+    }
+    ItemStore *store = _controller->store();
+    for (const auto &key : keys) {
+        const auto space = store->space(spaceIdFor(key));
+        QStringList paths;
+        if (space && !space->rootItemId.isEmpty()) {
+            for (const auto &id : store->materializedDescendants(space->rootItemId)) {
+                const QString path = store->relativePath(id).value_or(id);
+                paths << (path.isEmpty() ? QStringLiteral("/") : path);
+            }
+        }
+        paths.sort();
+        report(QStringLiteral("MATERIALIZED_SET space=%1 count=%2 paths=%3").arg(key).arg(paths.size()).arg(paths.join(QLatin1Char('|'))));
+    }
 }
