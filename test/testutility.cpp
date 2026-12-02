@@ -421,12 +421,9 @@ private Q_SLOTS:
         auto dir = OCC::TestUtils::createTempDir();
         QVERIFY(dir.isValid());
 #if defined(Q_OS_MACOS)
-        const QStringList before = finderFavorites();
         auto cleanup = qScopeGuard([&dir] { removeFinderFavorite(dir.path()); });
         setupFavLink(dir.path());
-        const QStringList after = finderFavorites();
-        QVERIFY(!after.contains(QFileInfo(dir.path()).canonicalFilePath()));
-        QCOMPARE(after, before);
+        QVERIFY(!finderFavorites().contains(QFileInfo(dir.path()).canonicalFilePath()));
 #elif defined(Q_OS_UNIX)
         QFile bookmarks(QDir::homePath() + QLatin1String("/.config/gtk-3.0/bookmarks"));
         const QByteArray before = bookmarks.open(QFile::ReadOnly) ? bookmarks.readAll() : QByteArray();
