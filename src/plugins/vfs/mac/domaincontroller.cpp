@@ -1292,7 +1292,11 @@ void DomainController::modifyItem(
         // with a local edit: its Space saves the edit as one of a deleted file, when the item's folder is still there
         const auto deleted = _store.item(item.id, /*includeDeleted=*/true);
         if (deleted && !deleted->isDir && deleted->parentId != rootContainerId()) {
-            const QString parentId = (changedFields & ItemField::ParentItemIdentifier) ? item.parentId : deleted->parentId;
+            QString parentId = (changedFields & ItemField::ParentItemIdentifier) ? item.parentId : deleted->parentId;
+            if (spaceOf(parentId) != deleted->spaceId && !(changedFields & ItemField::ParentItemIdentifier)) {
+                // the stored folder is gone (a scan moved the item into a folder deleted since): the folder the system has it in
+                parentId = item.parentId;
+            }
             if (spaceOf(parentId) == deleted->spaceId) {
                 qCInfo(lcFpDomain) << "Edit of" << item.id << "which is deleted here: routed to its Space" << deleted->spaceId;
                 target = routeToSpace(deleted->spaceId);

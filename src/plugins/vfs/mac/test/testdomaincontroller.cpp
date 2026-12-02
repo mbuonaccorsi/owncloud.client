@@ -1771,7 +1771,8 @@ private Q_SLOTS:
     }
 
     /** A file the store tombstoned (e.g. moved on the server into a folder nobody listed) with a local edit: the edit goes to
-     * its Space when the item's folder is live there; everything else about a tombstoned id stays NoSuchItem.
+     * its Space when the item's folder is live there (the stored one, else the one the system has it in); everything else
+     * about a tombstoned id stays NoSuchItem.
      */
     void testEditOfATombstonedFileIsRouted()
     {
@@ -1817,13 +1818,23 @@ private Q_SLOTS:
             QStringList({QStringLiteral("modify(a-file, a-dir)"), QStringLiteral("modify(a-file, a-other)"), QStringLiteral("modify(a-file, a-dir)")}));
         a->calls.clear();
 
+        // its stored folder is gone too (a scan moved it into a folder deleted since), the system has it in a live one: to the Space
+        QVERIFY(!modify(QStringLiteral("a-deep"), QStringLiteral("a-dir"), ItemField::Contents, true));
+        QVERIFY(!modify(QStringLiteral("a-deep"), QStringLiteral("a-dir"), ItemField::Contents | ItemField::Filename, true));
+        QCOMPARE(a->calls, QStringList({QStringLiteral("modify(a-deep, a-dir)"), QStringLiteral("modify(a-deep, a-dir)")}));
+        a->calls.clear();
+        // ... but not where the system's folder is gone, unknown or in another Space
+        QCOMPARE(modify(QStringLiteral("a-deep"), QStringLiteral("unknown"), ItemField::Contents, true).code, ErrorCode::NoSuchItem);
+        QCOMPARE(modify(QStringLiteral("a-deep"), rootB, ItemField::Contents, true).code, ErrorCode::NoSuchItem);
+
         // nothing to save: NoSuchItem naming the item, as before
         for (const quint64 fields : {quint64(ItemField::Filename), quint64(ItemField::ContentModificationDate), quint64(ItemField::Contents)}) {
             const Error error = modify(QStringLiteral("a-file"), QStringLiteral("a-dir"), fields, false);
             QCOMPARE(error.code, ErrorCode::NoSuchItem);
             QCOMPARE(error.missingId, QStringLiteral("a-file"));
         }
-        // no live folder to save it in: its own folder is gone too, a new one is gone, unknown, the root container or another Space's
+        // no live folder to save it in: its own folder is gone and the system's too, a new one is gone, unknown, the root container
+        // or another Space's
         QCOMPARE(modify(QStringLiteral("a-deep"), QStringLiteral("a-sub"), ItemField::Contents, true).code, ErrorCode::NoSuchItem);
         QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("a-sub"), ItemField::Contents | ItemField::ParentItemIdentifier, true).code,
             ErrorCode::NoSuchItem);

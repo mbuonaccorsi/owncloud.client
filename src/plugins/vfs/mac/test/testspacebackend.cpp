@@ -638,8 +638,6 @@ public:
         /// a modifyItem with contents, as the last launch found the store: the item tombstoned, and the request
         /// routed to its Space by DomainController::modifyItem() (see routeModify())
         bool editOfTombstoned = false;
-        /// the last launch was answered by DomainController without its Space (routeModify())
-        bool answeredByController = false;
         QString lastError;
     };
 
@@ -1644,19 +1642,23 @@ private:
 
     /** What DomainController::modifyItem() does with an edit before its Space sees it, with the same store: an item the
      * store has live goes to its Space as it is; a tombstoned file (not a folder, not a Space root) with contents and a
-     * descriptor goes to its Space when the folder it is in (the new one if the request moves it) is live in that Space;
-     * everything else is answered NoSuchItem naming the item, without the Space. Returns false when it answered.
+     * descriptor goes to its Space when the folder it is in (the new one if the request moves it; the system's when the
+     * stored one is gone) is live in that Space; everything else is answered NoSuchItem naming the item, without the Space.
+     * Returns false when it answered.
      */
     bool routeModify(Op &op, int fd)
     {
         op.editOfTombstoned = false;
-        op.answeredByController = false;
         if (_space.store.item(op.itemId)) {
             return true;
         }
         const auto deleted = _space.store.item(op.itemId, /*includeDeleted=*/true);
         if (deleted && !deleted->isDir && deleted->parentId != rootContainerId()) {
-            const QString parentId = (op.fields & ItemField::ParentItemIdentifier) ? op.parentId : deleted->parentId;
+            QString parentId = (op.fields & ItemField::ParentItemIdentifier) ? op.parentId : deleted->parentId;
+            if (_space.store.spaceIdFor(parentId) != deleted->spaceId && !(op.fields & ItemField::ParentItemIdentifier)) {
+                // the stored folder is gone: the folder the system has the item in
+                parentId = op.item.parentId;
+            }
             if (_space.store.spaceIdFor(parentId) == deleted->spaceId) {
                 op.editOfTombstoned = true;
                 ++_stats["edit-of-tombstoned-routed"];
@@ -1665,7 +1667,6 @@ private:
             }
         }
         ++_stats["edit-of-tombstoned-not-routed"];
-        op.answeredByController = true;
         trace(QStringLiteral("  DomainController: NoSuchItem %1 (tombstoned or unknown, no live folder for it)").arg(op.itemId));
         // the controller closes the descriptor with its answer, and the Space is not asked
         if (fd >= 0) {
@@ -1711,12 +1712,9 @@ private:
                 } else {
                     ++_stats["edit-of-tombstoned-saved-then-no-such-item"];
                 }
-            } else if (editOfItem && !op.answeredByController && !_everWritten.contains(op.token) && _space.store.item(op.parentId)
-                && _space.store.relativePath(op.parentId)) {
+            } else if (editOfItem && !_everWritten.contains(op.token) && _space.store.item(op.parentId) && _space.store.relativePath(op.parentId)) {
                 // the item was live when the edit started and a scan tombstoned it while the edit was on its way: its folder is
-                // live, so the edit is saved as one of a deleted file (SpaceBackend::pathOfEdited()), never dropped. Not when
-                // DomainController answered without the Space: it goes by the folder the store has (a scan may have moved the
-                // item into a folder that is gone since), op.parentId is the system's
+                // live, so the edit is saved as one of a deleted file (SpaceBackend::pathOfEdited()), never dropped
                 _violations.append(QStringLiteral("op %1 (%2): an edit whose item %3 was tombstoned in flight was answered NoSuchItem, its folder %4 is live")
                                        .arg(op.number)
                                        .arg(describe(op), missing, op.parentId));
@@ -3856,6 +3854,52 @@ private Q_SLOTS:
         QVERIFY(space.duplicateNames().isEmpty());
     }
 
+    /** A scan moved the item into another folder before its edit (the system still has it in the first), and while the edit's
+     * PUT is out that folder is deleted and the scan tombstones it with the item: the edit is saved at the place the system has
+     * the item at, never dropped with NoSuchItem. (Found by testModelBasedWrites, seed 87.)
+     */
+    void testEditOfAnItemWhoseStoredFolderIsTombstonedInFlightIsSaved()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString b = space.idOf(QStringLiteral("B"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        QCOMPARE(space.enumerateAll(b).size(), 2);
+        const Item edited = space.stored(a1);
+        const ItemVersion base = space.versionOfStored(a1);
+        // moved on the server into B, and stored there by a scan; the system has not heard of it
+        space.remote().rename(QStringLiteral("A/a1"), QStringLiteral("B/a1"));
+        StoredItem movedRow = *space.store.item(a1);
+        movedRow.parentId = b;
+        QVERIFY(space.store.upsert(movedRow) > 0);
+
+        bool deleted = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!deleted && op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()) == QStringLiteral("B/a1")) {
+                deleted = true;
+                // the PUT meets a changed file (412); meanwhile B goes, and a scan tombstones it with a1
+                space.remote().remove(QStringLiteral("B"));
+                [&] { QVERIFY(space.store.tombstoneSubtree(b) > 0); }();
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 412);
+            }
+            return nullptr;
+        });
+        const auto outcome = space.modify(edited, base, ItemField::Contents, space.newSource(QByteArray(6, 'E')));
+        QVERIFY(deleted);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        // saved where the system has it: A/a1, a new file
+        const FileInfo *saved = space.remote().find(QStringLiteral("A/a1"));
+        QVERIFY(saved);
+        QCOMPARE(saved->contentChar, 'E');
+        QCOMPARE(outcome->item.id, QString::fromUtf8(saved->fileId));
+        QCOMPARE(outcome->item.parentId, a);
+        QCOMPARE(outcome->item.name, QStringLiteral("a1"));
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
     /** A delete whose item's folder was renamed on the server: the stored path answers 404, yet the item is there, at the new
      * path. That is not taken for "deleted already": nothing is tombstoned, CannotSynchronize and a scan; the retry deletes it at
      * its new path. (Found by testModelBasedWrites: a later DELETE of the folder took the item the store had tombstoned.)
@@ -4419,21 +4463,34 @@ private Q_SLOTS:
         }
         QCOMPARE(outcome->calls, 1);
         QVERIFY(outcome->error.code != ErrorCode::FilenameCollision);
-        // the tries at conflict names: one per taken name, and one more when a fifth was free
-        int tries = 0;
+        // every conflict name is looked at before it is written to; a taken one is never written to
+        QStringList looked;
+        QStringList written;
         for (const auto &sent : std::as_const(space.requests)) {
             const QString target = sent.verb == "MOVE" ? sent.destination : sent.path;
-            if (sent.verb != "PROPFIND" && target.startsWith(QStringLiteral("A/") + copyName)) {
-                ++tries;
+            if (!target.startsWith(QStringLiteral("A/") + copyName)) {
+                continue;
+            }
+            if (sent.verb == "PROPFIND") {
+                if (written.isEmpty()) {
+                    looked.append(target);
+                }
+            } else {
+                written.append(target);
             }
         }
+        QStringList fiveNames;
+        for (int i = 0; i < 5; ++i) {
+            fiveNames.append(QStringLiteral("A/") + names.at(i));
+        }
+        QCOMPARE(looked, fiveNames);
         if (taken == 5) {
             QCOMPARE(outcome->error.code, ErrorCode::CannotSynchronize);
-            QCOMPARE(tries, 5);
+            QVERIFY(written.isEmpty());
             QVERIFY(!space.remote().find(QStringLiteral("A/") + names.at(5)));
         } else {
             QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
-            QCOMPARE(tries, 5);
+            QCOMPARE(written, QStringList({QStringLiteral("A/") + names.at(4)}));
             QCOMPARE(outcome->item.name, names.at(4));
             QVERIFY(space.remote().find(QStringLiteral("A/") + names.at(4)));
         }
@@ -4441,6 +4498,167 @@ private Q_SLOTS:
         QVERIFY(ServerItemState::at(space, QStringLiteral("A/x")) == original);
         for (int i = 0; i < taken; ++i) {
             QCOMPARE(space.remote().find(QStringLiteral("A/") + names.at(i))->contentChar, 'C');
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** A conflict name held by something else is looked at first and passed over, whatever the request: a folder there (a PUT
+     * onto it would fail every time) and, on a server that ignores If-None-Match as oCIS does, another file (a PUT would
+     * overwrite it). Both stay as they are; the new item takes the next name.
+     */
+    void testConflictNameHeldByAnotherItem_data()
+    {
+        QTest::addColumn<QString>("request");
+        QTest::addColumn<bool>("folderThere");
+        for (const char *request : {"create file", "create folder", "rename", "edit"}) {
+            QTest::addRow("%s, a folder at the conflict name", request) << QString::fromLatin1(request) << true;
+            QTest::addRow("%s, another file at the conflict name", request) << QString::fromLatin1(request) << false;
+        }
+    }
+
+    void testConflictNameHeldByAnotherItem()
+    {
+        QFETCH(QString, request);
+        QFETCH(bool, folderThere);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        constexpr qint64 mtime = 1700000012;
+        // what the request meets: a1 edited on the server (an edit conflict), or x taken (a create or rename collision)
+        const QString name = request == QLatin1String("edit") ? QStringLiteral("a1") : QStringLiteral("x");
+        if (request == QLatin1String("edit")) {
+            space.remote().setContents(QStringLiteral("A/a1"), 7_B, 'R');
+        } else {
+            space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        }
+        const QString copyName = ConflictPolicy::conflictFileName(name, mtime);
+        const QString copyPath = QStringLiteral("A/") + copyName;
+        if (folderThere) {
+            space.remote().mkdir(copyPath);
+            space.remote().insert(copyPath + QStringLiteral("/inside"), 2_B, 'I');
+        } else {
+            space.remote().insert(copyPath, 2_B, 'C');
+        }
+        const auto before = ServerItemState::at(space, copyPath);
+        // as oCIS: a PUT of a conflict name ignores If-None-Match and overwrites
+        refuseTakenNames(space, [&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device) -> QNetworkReply * {
+            if (op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()).contains(QStringLiteral("(conflicted copy"))) {
+                return new FakePutReply(space.remote(), op, request, device->readAll(), fakeAm(space.account()));
+            }
+            return nullptr;
+        });
+
+        std::shared_ptr<WriteOutcome> outcome;
+        if (request == QLatin1String("rename")) {
+            Item item = space.stored(a1);
+            item.name = QStringLiteral("x");
+            item.mtime = mtime;
+            outcome = space.modify(item, base, ItemField::Filename, -1);
+        } else if (request == QLatin1String("edit")) {
+            Item item = space.stored(a1);
+            item.mtime = mtime;
+            outcome = space.modify(item, base, ItemField::Contents, space.newSource(QByteArray(6, 'E')));
+        } else {
+            const bool isDir = request == QLatin1String("create folder");
+            outcome = space.create(Space::newItem(a, QStringLiteral("x"), isDir, mtime), isDir ? -1 : space.newSource(QByteArray(6, 'L')));
+        }
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        // untouched, and never written to
+        QVERIFY2(ServerItemState::at(space, copyPath) == before, "the item at the conflict name changed");
+        if (folderThere) {
+            QCOMPARE(space.remote().find(copyPath + QStringLiteral("/inside"))->contentChar, 'I');
+        }
+        for (const auto &sent : std::as_const(space.requests)) {
+            const QString target = sent.verb == "MOVE" ? sent.destination : sent.path;
+            QVERIFY2(sent.verb == "PROPFIND" || target != copyPath, qPrintable(QString::fromUtf8(sent.verb) + QLatin1Char(' ') + target));
+        }
+        // the next name has the new item (the edit: its content, next to the server's a1, which is the reply)
+        const QString next = copyPath + QStringLiteral(" (2)");
+        QVERIFY(space.remote().find(next));
+        if (request == QLatin1String("edit")) {
+            QCOMPARE(space.remote().find(next)->contentChar, 'E');
+            QCOMPARE(outcome->item.id, a1);
+            QVERIFY(outcome->shouldFetchContent);
+        } else {
+            QCOMPARE(outcome->item.name, copyName + QStringLiteral(" (2)"));
+            QCOMPARE(outcome->item.id, space.idOf(next));
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** The system sends a create or an edit again after its reply was lost, the copy on the server already: the copy with the
+     * local content is adopted, no second one is made (size and mtime decide, the fake server keeps no checksums).
+     */
+    void testRetryAfterALostReplyAdoptsTheCopy_data()
+    {
+        QTest::addColumn<bool>("edit");
+        QTest::addRow("create") << false;
+        QTest::addRow("edit conflict") << true;
+    }
+
+    void testRetryAfterALostReplyAdoptsTheCopy()
+    {
+        QFETCH(bool, edit);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        constexpr qint64 mtime = 1700000013;
+        const QString name = edit ? QStringLiteral("a1") : QStringLiteral("x");
+        if (edit) {
+            space.remote().setContents(QStringLiteral("A/a1"), 7_B, 'R');
+        } else {
+            space.remote().insert(QStringLiteral("A/x"), 3_B, 'T');
+        }
+        const QString copyPath = QStringLiteral("A/") + ConflictPolicy::conflictFileName(name, mtime);
+        bool lost = false;
+        refuseTakenNames(space, [&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device) -> QNetworkReply * {
+            if (!lost && op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()) == copyPath) {
+                // applied, and the reply never arrives
+                lost = true;
+                FakePutReply::perform(space.remote(), request, device->readAll());
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 500);
+            }
+            return nullptr;
+        });
+        const auto send = [&] {
+            if (edit) {
+                Item item = space.stored(a1);
+                item.mtime = mtime;
+                return space.modify(item, base, ItemField::Contents, space.newSource(QByteArray(6, 'L')));
+            }
+            return space.create(Space::newItem(a, QStringLiteral("x"), false, mtime), space.newSource(QByteArray(6, 'L')));
+        };
+
+        const auto first = send();
+        QVERIFY(lost);
+        QVERIFY(first->error);
+        QVERIFY(space.remote().find(copyPath));
+        const QString copyId = space.idOf(copyPath);
+        space.requests.clear();
+        const auto again = send();
+        QVERIFY2(!again->error, qPrintable(again->error.message));
+        // no second copy, nothing uploaded again under a conflict name
+        for (const auto &sent : std::as_const(space.requests)) {
+            QVERIFY2(sent.verb != "PUT" || !sent.path.contains(QStringLiteral("(conflicted copy")), qPrintable(sent.path));
+        }
+        QVERIFY(!space.remote().find(copyPath + QStringLiteral(" (2)")));
+        QCOMPARE(space.idOf(copyPath), copyId);
+        if (edit) {
+            // the reply is the server's a1, the copy is known
+            QCOMPARE(again->item.id, a1);
+            QVERIFY(again->shouldFetchContent);
+            QVERIFY(space.store.item(copyId));
+        } else {
+            QCOMPARE(again->item.id, copyId);
+            QVERIFY(!again->shouldFetchContent);
+            QCOMPARE(again->item, space.stored(copyId));
         }
         QVERIFY(space.duplicateNames().isEmpty());
     }
@@ -6081,8 +6299,9 @@ private Q_SLOTS:
         const auto outcome = space.modify(item, base, ItemField::Contents, fd);
         QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
         QVERIFY(outcome->shouldFetchContent);
-        QCOMPARE(space.writes(),
-            QStringList({QStringLiteral("PUT A/a1"), QStringLiteral("PUT A/") + copyName, QStringLiteral("PUT A/") + copyName + QStringLiteral(" (2)")}));
+        // the taken name is looked at, not written to
+        QCOMPARE(space.writes(), QStringList({QStringLiteral("PUT A/a1"), QStringLiteral("PUT A/") + copyName + QStringLiteral(" (2)")}));
+        QVERIFY(space.propfinds().contains(QStringLiteral("A/") + copyName + QStringLiteral("@0")));
         // the earlier copy is untouched, ours is next to it
         QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentChar, 'C');
         QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName + QStringLiteral(" (2)"))->contentChar, 'E');
