@@ -1731,6 +1731,10 @@ private Q_SLOTS:
         second.process.write("quit\n");
         QVERIFY(second.waitFinished());
         QCOMPARE(second.process.exitCode(), 0);
+        // both processes used the one item store of the fixed account, in the state dir (not a new one per run)
+        QCOMPARE(QDir(p.stateDir + QStringLiteral("/config/fileprovider")).entryList(QDir::Dirs | QDir::NoDotAndDotDot),
+            (QStringList{probeAccountUuid().toString(QUuid::WithoutBraces)}));
+        QVERIFY(QFile::exists(p.stateDir + QStringLiteral("/config/fileprovider/") + probeAccountUuid().toString(QUuid::WithoutBraces) + QStringLiteral("/items.db")));
     }
 
     void testProcess_usageErrorsExitWith2AndAStateDirThatCantBeMadeWith1()
