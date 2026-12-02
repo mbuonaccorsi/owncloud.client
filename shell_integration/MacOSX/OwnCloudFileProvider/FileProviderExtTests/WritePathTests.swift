@@ -488,27 +488,34 @@ final class WritePathTests: XCTestCase {
         let (ext, _) = try await makeExtension(backend)
         let contents = try makeContents()
 
-        // found without contents: the system keeps what it has
+        // a file found without contents (no URL at all): the system keeps what it has
         let notMatched = await create(ext, SystemItem(), fields: [.filename], contents: nil, options: [.mayAlreadyExist])
         XCTAssertNil(notMatched.error)
         XCTAssertNil(notMatched.item)
         XCTAssertEqual(notMatched.remainingFields, [])
         XCTAssertFalse(notMatched.shouldFetchContent)
-        // a URL without the contents field is not sent: no contents either
-        let unsent = await create(ext, SystemItem(), fields: [.filename], contents: contents, options: [.mayAlreadyExist])
-        XCTAssertNil(unsent.error)
+
+        // otherwise a nil item makes the system delete what it has locally:
+        // a URL without the contents field (no handle is sent, but the local contents exist)
+        let urlWithoutContentsField = await create(ext, SystemItem(), fields: [.filename], contents: contents, options: [.mayAlreadyExist])
         XCTAssertNil(call.handle)
-
-        // with contents a nil item would make the system delete the local file (a never uploaded file on reimport)
+        // a folder never has contents; the system would delete it recursively (a reimported Drafts/ with unuploaded files)
+        let folder = await create(ext, SystemItem(filename: "Drafts", contentType: .folder, size: nil), fields: [.filename], contents: nil,
+                                  options: [.mayAlreadyExist])
+        let directory = await create(ext, SystemItem(filename: "Drafts", contentType: .directory, size: nil), fields: [.filename], contents: nil,
+                                     options: [.mayAlreadyExist])
+        // with contents: a never uploaded file on reimport
         let withContents = await create(ext, SystemItem(), fields: [.filename, .contents], contents: contents, options: [.mayAlreadyExist])
-        XCTAssertNil(withContents.item)
-        assertError(withContents.error, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
-        XCTAssertThrowsError(try call.handle?.offset(), "closed")
-
+        XCTAssertThrowsError(try XCTUnwrap(call.handle).offset(), "the handle is closed")
         let plain = await create(ext, SystemItem(), fields: [.filename], contents: nil)
-        XCTAssertNil(plain.item)
-        assertError(plain.error, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
-        XCTAssertEqual(backend.calls.filter { $0 == "createItem" }.count, 4)
+
+        for (row, result) in [("URL without .contents", urlWithoutContentsField), ("folder", folder), ("directory", directory),
+                              ("contents", withContents), ("no mayAlreadyExist", plain)] {
+            XCTAssertNil(result.item, row)
+            XCTAssertEqual(result.error?.nsError.domain, NSFileProviderErrorDomain, row)
+            XCTAssertEqual(result.error?.nsError.code, NSFileProviderError.Code.cannotSynchronize.rawValue, row)
+        }
+        XCTAssertEqual(backend.calls.filter { $0 == "createItem" }.count, 6)
     }
 
     func testAnUnusableReplyItemCannotSynchronize() async throws {

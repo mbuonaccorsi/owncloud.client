@@ -85,11 +85,12 @@ final class Transfers: @unchecked Sendable {
         let dictionary = Item.dictionary(of: template)
         // what may not exist is the parent the item goes into
         let parent = template.parentItemIdentifier
-        let contents = fields.contains(.contents) ? url : nil
-        // "not matched" only for an item found without contents: with contents the system would delete the local file
-        return upload(template, contents: contents,
+        // "not matched" only for a file the system found without contents (no URL at all): otherwise the
+        // system deletes what it has locally, a directory recursively
+        let isDirectory = template.contentType.map { $0.conforms(to: .folder) || $0.conforms(to: .directory) } ?? false
+        return upload(template, contents: fields.contains(.contents) ? url : nil,
                       excluded: template.contentType?.conforms(to: .package) ?? false,
-                      acceptsNoItem: options.contains(.mayAlreadyExist) && contents == nil,
+                      acceptsNoItem: options.contains(.mayAlreadyExist) && !isDirectory && url == nil,
                       mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: parent) },
                       call: { proxy, handle, transferId, reply in
                           proxy.createItem(fromTemplate: dictionary, fields: fields.rawValue, contents: handle, options: options.rawValue,
@@ -135,7 +136,7 @@ final class Transfers: @unchecked Sendable {
     /// type, without contents), and contents of any other kind (a directory: a package, or a folder the
     /// system treats as one; a link, a pipe) fail locally with excludedFromSync: a plain folder never
     /// carries contents. acceptsNoItem: a reply without item and error completes without either
-    /// (createItem with mayAlreadyExist and no contents: not matched), else it is cannotSynchronize.
+    /// (createItem with mayAlreadyExist of a file found without contents: not matched), else it is cannotSynchronize.
     private func upload(_ item: NSFileProviderItem, contents url: URL?, excluded: Bool, acceptsNoItem: Bool, mapError: @escaping (Error) -> Error,
                         call: @escaping (OCFPBackendProtocol, FileHandle?, String,
                                          @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void,

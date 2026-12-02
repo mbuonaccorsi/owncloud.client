@@ -75,7 +75,8 @@ NS_ASSUME_NONNULL_BEGIN
                              reply:(void (^)(NSDictionary *_Nullable item, NSError *_Nullable error))reply;
 
 /// Create an item from a template. contents is nil for directories, or when fields lacks Contents.
-/// nil item + nil error = not matched; valid only for mayAlreadyExist (NSFileProviderCreateItemOptions) without contents.
+/// nil item + nil error = not matched; valid only for mayAlreadyExist (NSFileProviderCreateItemOptions) for a file the system
+/// found without contents (no URL).
 - (void)createItemFromTemplate:(NSDictionary *)itemTemplate
                         fields:(NSUInteger)fields
                       contents:(NSFileHandle *_Nullable)contents
