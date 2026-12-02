@@ -117,11 +117,23 @@ CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSi
         return CreateCollisionAction::FailWithFilenameCollision;
     }
     // two directories merge, as in the classic client: their children are created one by one
-    if (local.isDir || (createOptions & CreateOption::MayAlreadyExist)) {
+    if (local.isDir) {
         return CreateCollisionAction::AdoptServerItem;
     }
-    if (!local.isDir && sameContent(local.size, local.checksumHeader, server.size, server.checksumHeader)) {
+    if (sameContent(local.size, local.checksumHeader, server.size, server.checksumHeader)) {
         return CreateCollisionAction::AdoptServerItem;
+    }
+    if (createOptions & CreateOption::MayAlreadyExist) {
+        // a re-import: a dataless file has nothing to lose; local bytes that may differ go up as a copy
+        if (!local.hasContents) {
+            return CreateCollisionAction::AdoptServerItem;
+        }
+        // without a checksum to compare, as classic discovery: equal size and mtime count as the same file
+        if (checksumTypeToCompare(server.checksumHeader) == CheckSums::Algorithm::NONE && local.size == server.size && local.mtime > 0
+            && local.mtime == server.mtime) {
+            return CreateCollisionAction::AdoptServerItem;
+        }
+        return CreateCollisionAction::UploadConflictCopy;
     }
     return CreateCollisionAction::FailWithFilenameCollision;
 }

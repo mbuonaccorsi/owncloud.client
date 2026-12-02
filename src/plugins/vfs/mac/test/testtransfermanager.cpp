@@ -1771,6 +1771,68 @@ private Q_SLOTS:
         QVERIFY(!am->currentRemoteState().find(QStringLiteral("gone")));
     }
 
+    void testUploadIfNoneMatchAny()
+    {
+        FileInfo root;
+        root.insert(QStringLiteral("f"), 10_B, 'a');
+        auto accountState = createDummyAccountWithFileSupport(root);
+        auto account = accountState->account();
+        auto am = fakeAm(account);
+        // the fake server does not know If-None-Match: as a server does it, a taken name gets 412
+        QList<QByteArray> ifNoneMatch;
+        am->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (op == QNetworkAccessManager::PutOperation) {
+                ifNoneMatch.append(request.rawHeader("If-None-Match"));
+                if (request.rawHeader("If-None-Match") == "*" && am->currentRemoteState().find(getFilePathFromUrl(request.url()))) {
+                    return new FakeErrorReply(op, request, am, 412);
+                }
+            }
+            return nullptr;
+        });
+        TransferManager manager;
+        const auto upload = [&](const QString &name, const QByteArray &content, std::optional<QString> ifMatch, bool ifNoneMatchAny) {
+            UploadOutcome outcome;
+            const auto [fd, path] = newSource(content);
+            manager.upload(account, account->davUrl(), name, fd, 1, ifMatch, ifNoneMatchAny, QStringLiteral("t"), uploadRecorder(outcome, fd));
+            if (!QTest::qWaitFor([&] { return outcome.calls > 0; }, 5s)) {
+                outcome.calls = -1;
+            }
+            QTest::qWait(10);
+            return outcome;
+        };
+
+        // a free name: created
+        auto outcome = upload(QStringLiteral("new"), QByteArray(4, 'n'), std::nullopt, true);
+        QCOMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(ifNoneMatch.last(), QByteArrayLiteral("*"));
+        QCOMPARE(am->currentRemoteState().find(QStringLiteral("new"))->contentChar, 'n');
+
+        // a taken name: 412, nothing overwritten
+        outcome = upload(QStringLiteral("f"), QByteArray(4, 'x'), std::nullopt, true);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::VersionConflict);
+        QCOMPARE(outcome.httpStatus, 412);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QCOMPARE(am->currentRemoteState().find(QStringLiteral("f"))->contentChar, 'a');
+
+        // without it, no header (and the four-argument form sends none either)
+        outcome = upload(QStringLiteral("other"), QByteArray(4, 'o'), std::nullopt, false);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QVERIFY(ifNoneMatch.last().isEmpty());
+
+        // both conditions: refused at once, the descriptor closed
+        const int puts = ifNoneMatch.size();
+        UploadOutcome both;
+        const auto [fd, path] = newSource(QByteArray(4, 'b'));
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, QStringLiteral("\"etag\""), true, QStringLiteral("t"), uploadRecorder(both, fd));
+        QCOMPARE(both.calls, 1);
+        QCOMPARE(both.error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(both.fdClosedAtCompletion);
+        QTest::qWait(10);
+        QCOMPARE(ifNoneMatch.size(), puts);
+    }
+
     void testUploadHttpErrors_data()
     {
         QTest::addColumn<int>("status");
