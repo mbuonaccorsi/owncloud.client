@@ -825,14 +825,22 @@ private Q_SLOTS:
         QCOMPARE(http("PUT", QStringLiteral("alpha/nodir/x.txt"), uniform).status, 409);
         QCOMPARE(http("PUT", QStringLiteral("alpha/docs"), uniform).status, 409);
 
-        // the list shows both checksums, names with spaces too
+        // the list shows both checksums and the ids, names with spaces too
         QCOMPARE(http("PUT", QStringLiteral("alpha/docs/a b (conflicted copy).txt"), QByteArray(3, 'q')).status, 200);
+        const auto idOf = [this](const QString &path) { return QString::fromUtf8(_probe->fakeAm()->currentRemoteState().find(path)->fileId); };
+        const QString copyId = idOf(QStringLiteral("alpha/docs/a b (conflicted copy).txt"));
+        QVERIFY(!copyId.isEmpty());
+        // the same id as info, which takes no name with blanks
+        QVERIFY(command(QStringLiteral("info alpha docs/notes.txt")).contains(QStringLiteral(" id=%1 ").arg(idOf(QStringLiteral("alpha/docs/notes.txt")))));
         const QString list = command(QStringLiteral("list alpha docs"));
         QCOMPARE(list,
-            QStringLiteral("LIST space=alpha path=docs count=3 entries=f/3/%1/%1/a b (conflicted copy).txt|f/300/%2/-/notes.txt|f/4096/%3/-/report.txt")
+            QStringLiteral("LIST space=alpha path=docs count=3 entries=f/3/%1/%1/%4/a b (conflicted copy).txt|f/300/%2/-/%5/notes.txt|f/4096/%3/-/%6/report.txt")
                 .arg(sha1Hex(QByteArray(3, 'q')), QString::fromLatin1(FakeServerProbe::contentSha1(300, 'N')),
-                    QString::fromLatin1(FakeServerProbe::contentSha1(4096, 'D'))));
-        QVERIFY(command(QStringLiteral("list beta")).startsWith(QStringLiteral("LIST space=beta path=/ count=3 entries=d/0/-/-/deep|d/0/-/-/shared|f/500/")));
+                    QString::fromLatin1(FakeServerProbe::contentSha1(4096, 'D')), copyId, idOf(QStringLiteral("alpha/docs/notes.txt")),
+                    idOf(QStringLiteral("alpha/docs/report.txt"))));
+        QVERIFY(command(QStringLiteral("list beta"))
+                    .startsWith(QStringLiteral("LIST space=beta path=/ count=3 entries=d/0/-/-/%1/deep|d/0/-/-/%2/shared|f/500/")
+                            .arg(idOf(QStringLiteral("beta/deep")), idOf(QStringLiteral("beta/shared")))));
         QCOMPARE(command(QStringLiteral("list beta /")).section(QLatin1Char(' '), 0, 3), QStringLiteral("LIST space=beta path=/ count=3"));
 
         // a server-side edit replaces the uploaded bytes
@@ -2332,9 +2340,51 @@ private Q_SLOTS:
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--remove"), QStringLiteral("--state-dir"), QStringLiteral("x")}), 2);
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--static")}), 2);
         QCOMPARE(run({QStringLiteral("--static"), QStringLiteral("--fake-server")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--event-times")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--event-times"), QString()}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), QStringLiteral("x"), QStringLiteral("--state-dir"), QStringLiteral("y")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--event-times"), QStringLiteral("x"), QStringLiteral("--event-times"), QStringLiteral("y")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--remove"), QStringLiteral("--event-times"), QStringLiteral("x")}), 2);
         QString out;
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), QStringLiteral("/dev/null/state")}, &out), 1);
         QVERIFY2(out.contains(QStringLiteral("ERROR cannot create the state dir")), qPrintable(out));
+        QTemporaryDir state;
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), state.path(), QStringLiteral("--event-times"), QStringLiteral("/dev/null/times")}, &out), 1);
+        QVERIFY2(out.contains(QStringLiteral("ERROR cannot open the event times file /dev/null/times")), qPrintable(out));
+    }
+
+    void testProcess_eventTimesRepeatEveryLineWithTheTimeItWasPrinted()
+    {
+        ProbeProcess p;
+        const QString timesFile = p.stateDir + QStringLiteral("/events.times");
+        const qint64 before = QDateTime::currentMSecsSinceEpoch();
+        // the options in either order
+        QVERIFY(p.start({QStringLiteral("--fake-server"), QStringLiteral("--event-times"), timesFile, QStringLiteral("--state-dir"), p.stateDir}));
+        QVERIFY(p.waitLine(QStringLiteral("^READY$")));
+        p.process.write("info alpha docs/notes.txt\nlist alpha docs\nquit\n");
+        QVERIFY(p.waitFinished());
+        QCOMPARE(p.process.exitCode(), 0);
+        const qint64 after = QDateTime::currentMSecsSinceEpoch();
+
+        QFile file(timesFile);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QStringList timed = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        // line n of the file is line n of stdout: a gate's marks count in both
+        QCOMPARE(timed.size(), p.lines.size());
+        qint64 last = before;
+        for (qsizetype i = 0; i < timed.size(); ++i) {
+            const QString &line = timed.at(i);
+            const qsizetype blank = line.indexOf(QLatin1Char(' '));
+            QVERIFY2(blank > 0, qPrintable(line));
+            bool ok = false;
+            const qint64 ms = line.left(blank).toLongLong(&ok);
+            QVERIFY2(ok, qPrintable(line));
+            QCOMPARE(line.mid(blank + 1), p.lines.at(i));
+            // in the order printed, within the run
+            QVERIFY2(ms >= last && ms <= after, qPrintable(line));
+            last = ms;
+        }
+        QVERIFY(p.indexOf(QStringLiteral("^LIST space=alpha path=docs ")) >= 0);
     }
 
     void testProcess_removeTakesTheDomainOutAndIsRepeatable()
