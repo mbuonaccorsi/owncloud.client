@@ -17,10 +17,27 @@ Q_LOGGING_CATEGORY(lcItemStore, "plugins.vfs.mac.itemstore", QtInfoMsg)
 
 namespace {
 
-constexpr qint64 SchemaVersion = 1;
+/// v1: meta, items, spaces. v2: uploads.
+constexpr qint64 SchemaVersion = 2;
 
 /// The page size changesSince() uses when it gets a non-positive limit.
 constexpr int DefaultChangeLimit = 200;
+
+// v2; upload_offset, as OFFSET is an SQL keyword
+const QByteArray createUploadsSql = QByteArrayLiteral("CREATE TABLE uploads ("
+                                                      "space_id TEXT NOT NULL,"
+                                                      "parent_id TEXT NOT NULL,"
+                                                      "name TEXT NOT NULL,"
+                                                      "size INTEGER NOT NULL,"
+                                                      "mtime INTEGER NOT NULL,"
+                                                      "checksum TEXT NOT NULL,"
+                                                      "upload_url TEXT NOT NULL,"
+                                                      "upload_offset INTEGER NOT NULL DEFAULT 0,"
+                                                      "created INTEGER NOT NULL,"
+                                                      "expires INTEGER NOT NULL DEFAULT 0,"
+                                                      "resumes INTEGER NOT NULL DEFAULT 0,"
+                                                      "restarted INTEGER NOT NULL DEFAULT 0,"
+                                                      "PRIMARY KEY (space_id, parent_id, name))");
 
 /*
  * meta holds one row. next_seq is the change_seq the next wire-visible change
@@ -63,6 +80,7 @@ const QByteArray createSchemaSql[] = {
                       "dav_url TEXT,"
                       "folder_name TEXT,"
                       "last_root_etag TEXT)"),
+    createUploadsSql,
 };
 
 // The column order readItem() expects.
@@ -98,6 +116,26 @@ StoredItem readItem(const SqlQuery &query)
     item.changeSeq = static_cast<qint64>(query.int64Value(15));
     item.deleted = query.intValue(16) != 0;
     return item;
+}
+
+#define UPLOAD_COLUMNS "space_id, parent_id, name, size, mtime, checksum, upload_url, upload_offset, created, expires, resumes, restarted"
+
+UploadRow readUpload(const SqlQuery &query)
+{
+    UploadRow row;
+    row.spaceId = query.stringValue(0);
+    row.parentId = query.stringValue(1);
+    row.name = query.stringValue(2);
+    row.size = static_cast<qint64>(query.int64Value(3));
+    row.mtime = static_cast<qint64>(query.int64Value(4));
+    row.checksum = query.baValue(5);
+    row.uploadUrl = QUrl::fromEncoded(query.baValue(6));
+    row.offset = static_cast<qint64>(query.int64Value(7));
+    row.created = static_cast<qint64>(query.int64Value(8));
+    row.expires = static_cast<qint64>(query.int64Value(9));
+    row.resumes = query.intValue(10);
+    row.restarted = query.intValue(11) != 0;
+    return row;
 }
 
 SpaceRow readSpace(const SqlQuery &query)
@@ -309,8 +347,10 @@ Result<void, QString> ItemStore::open(const QString &path)
         qCWarning(lcItemStore) << "Schema version" << version << "of" << path << "is newer than" << SchemaVersion << "- recreating the store";
         return recreate(path);
     }
-    if (version < SchemaVersion) {
-        // Migrate in place here, one step per version, in a transaction. None exist yet: v1 is the first schema.
+    if (version < SchemaVersion && !migrate(version)) {
+        const QString error = QStringLiteral("Could not migrate %1 from schema version %2: %3").arg(path, QString::number(version), _db.error());
+        close();
+        return error;
     }
 
     reloadSeq();
@@ -551,6 +591,30 @@ bool ItemStore::createSchema()
     }
     _storeUuid = uuid;
     _lastSeq = 0;
+    return true;
+}
+
+bool ItemStore::migrate(qint64 version)
+{
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
+        return false;
+    }
+    if (version < 2) {
+        SqlQuery create(_db);
+        if (!prepare(create, createUploadsSql) || !run(create)) {
+            return false;
+        }
+    }
+    SqlQuery update(_db);
+    if (!prepare(update, QByteArrayLiteral("UPDATE meta SET schema_version = ?1"))) {
+        return false;
+    }
+    update.bindValue(1, SchemaVersion);
+    if (!run(update) || !transaction.commit()) {
+        return false;
+    }
+    qCInfo(lcItemStore) << "Migrated the schema from version" << version << "to" << SchemaVersion;
     return true;
 }
 
@@ -1192,7 +1256,12 @@ bool ItemStore::removeSpace(const QString &spaceId)
         return false;
     }
     remove.bindValue(1, spaceId);
-    return run(remove) && transaction.commit();
+    SqlQuery removeUploads(_db);
+    if (!run(remove) || !prepare(removeUploads, QByteArrayLiteral("DELETE FROM uploads WHERE space_id = ?1"))) {
+        return false;
+    }
+    removeUploads.bindValue(1, spaceId);
+    return run(removeUploads) && transaction.commit();
 }
 
 std::optional<SpaceRow> ItemStore::space(const QString &spaceId)
@@ -1232,6 +1301,86 @@ QList<SpaceRow> ItemStore::spaces()
         }
         out.append(readSpace(query));
     }
+}
+
+std::optional<UploadRow> ItemStore::upload(const QString &spaceId, const QString &parentId, const QString &name)
+{
+    if (!_db.isOpen()) {
+        return {};
+    }
+    SqlQuery query(_db);
+    if (!prepare(query, QByteArrayLiteral("SELECT " UPLOAD_COLUMNS " FROM uploads WHERE space_id = ?1 AND parent_id = ?2 AND name = ?3"))) {
+        return {};
+    }
+    query.bindValue(1, spaceId);
+    query.bindValue(2, parentId);
+    query.bindValue(3, name);
+    const auto next = step(query);
+    if (!next.ok || !next.hasData) {
+        return {};
+    }
+    return readUpload(query);
+}
+
+bool ItemStore::saveUpload(const UploadRow &row)
+{
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
+        return false;
+    }
+    SqlQuery query(_db);
+    if (!prepare(query, QByteArrayLiteral("INSERT OR REPLACE INTO uploads (" UPLOAD_COLUMNS ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"))) {
+        return false;
+    }
+    // the text columns are NOT NULL, and a null QString binds as NULL
+    const auto text = [](const QString &value) { return value.isNull() ? QStringLiteral("") : value; };
+    query.bindValue(1, text(row.spaceId));
+    query.bindValue(2, text(row.parentId));
+    query.bindValue(3, text(row.name));
+    query.bindValue(4, row.size);
+    query.bindValue(5, row.mtime);
+    query.bindValue(6, text(QString::fromUtf8(row.checksum)));
+    query.bindValue(7, text(QString::fromUtf8(row.uploadUrl.toEncoded())));
+    query.bindValue(8, row.offset);
+    query.bindValue(9, row.created);
+    query.bindValue(10, row.expires);
+    query.bindValue(11, row.resumes);
+    query.bindValue(12, row.restarted ? 1 : 0);
+    return run(query) && transaction.commit();
+}
+
+bool ItemStore::removeUpload(const QString &spaceId, const QString &parentId, const QString &name)
+{
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
+        return false;
+    }
+    SqlQuery query(_db);
+    if (!prepare(query, QByteArrayLiteral("DELETE FROM uploads WHERE space_id = ?1 AND parent_id = ?2 AND name = ?3"))) {
+        return false;
+    }
+    query.bindValue(1, spaceId);
+    query.bindValue(2, parentId);
+    query.bindValue(3, name);
+    return run(query) && transaction.commit();
+}
+
+int ItemStore::pruneUploads(qint64 now)
+{
+    ImplicitTransaction transaction(*this);
+    if (!transaction.ok()) {
+        return -1;
+    }
+    SqlQuery query(_db);
+    if (!prepare(query, QByteArrayLiteral("DELETE FROM uploads WHERE expires <= ?1"))) {
+        return -1;
+    }
+    query.bindValue(1, now);
+    if (!run(query)) {
+        return -1;
+    }
+    const int count = query.numRowsAffected();
+    return transaction.commit() ? count : -1;
 }
 
 int ItemStore::pruneTombstones(qint64 belowSeq)
