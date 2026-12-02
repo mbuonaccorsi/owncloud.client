@@ -46,6 +46,7 @@ public:
     void openProviderSettings() override;
     void connectBackend(BackendService *backend) override;
     void signalEnumerator(const QString &containerId) override;
+    /// Completes with the result of setEvictionResult(): success at once by default.
     void evictItem(const QString &id, std::function<void(const Error &error)> completion) override;
     void requestDownload(const QString &id) override;
     /// Completes at once: with the error of setWaitForChangesError(), empty (success) by default.
@@ -79,6 +80,9 @@ public:
     /// What waitForChangesBelow() completes with from now on (empty: success).
     void setWaitForChangesError(const QString &error);
 
+    /// What evictItem() completes with from now on (no error: success): at once, or from the event loop when async.
+    void setEvictionResult(const Error &error, bool async = false);
+
     /// The name of an error code, as recorded by signalErrorResolved().
     static QString errorCodeName(ErrorCode code);
 
@@ -91,6 +95,8 @@ private:
     bool _domainAdded = false;
     bool _userEnabled = true;
     QString _waitForChangesError;
+    Error _evictionError;
+    bool _evictionAsync = false;
 };
 
 } // namespace OCC::FileProvider

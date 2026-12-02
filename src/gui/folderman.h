@@ -17,6 +17,7 @@
 
 #include "gui/owncloudguilib.h"
 
+#include "common/fileproviderpreserveddata.h"
 #include "folder.h"
 #include "scheduling/syncscheduler.h"
 
@@ -315,11 +316,17 @@ public:
     VirtualFilesSwitchResult switchAccountToClassic(AccountState *accountState);
 
     /**
-     * Whether the folder's vfs last reported Vfs::BackendState::DisabledByUser: the user switched the provider off in the system
-     * settings, see Vfs::openProviderSettings(). Tracked from Vfs::backendStateChanged for folders whose vfs doesn't use the sync
-     * engine; backendDisabledByUserChanged() announces changes.
+     * Where removals of the account's File Provider data (a folder's or the account's removal, a switch to classic folders) had
+     * the system keep the user's unsynced files, oldest first (OCC::FileProviderPreservedData), until the user dismisses them.
+     * Kept for an account that is gone, too; preservedUserDataChanged() announces changes.
      */
-    bool isBackendDisabledByUser(Folder *folder) const;
+    QList<FileProviderPreservedData::Entry> preservedUserData(const QUuid &accountId) const;
+
+    /// The accounts with preservedUserData(), also those that were removed since
+    QList<QUuid> accountsWithPreservedUserData() const;
+
+    /// The user has seen where the system kept the unsynced files at path: it is no longer in preservedUserData()
+    void dismissPreservedUserData(const QUuid &accountId, const QString &path);
 
     /// Test seam: replaces AccountState::readyForSync() in switchToFileProviderBlocker(), null restores it
     void setAccountReadyForSyncCheckForTesting(std::function<bool(AccountState *)> check);
@@ -434,8 +441,11 @@ Q_SIGNALS:
     // void unsyncedSpacesChanged(QUuid accountId, QSet<GraphApi::Space *> unsyncedSpaces, int totalSpaceCount);
     void unsyncedSpaceCountChanged(QUuid accountId, int unsyncedCount, int totalSpaces);
 
-    /// isBackendDisabledByUser() changed for the folder
-    void backendDisabledByUserChanged(OCC::Folder *folder);
+    /// preservedUserData() of the account changed, maybe long after the removal that kept the files (its folders may be gone)
+    void preservedUserDataChanged(const QUuid &accountId);
+
+    /// Freeing up space in the folder (Vfs::setPinState() with OnlineOnly) could not remove count files, see Vfs::evictionsFailed()
+    void evictionsFailed(OCC::Folder *folder, const QString &relFilePath, int count);
 
 public Q_SLOTS:
 
@@ -587,6 +597,11 @@ private:
     /// Ends a pending switch to the File Provider: switches when abortReason is empty, else reports it. Calls its done callback.
     void finishSwitchToFileProvider(const QUuid &accountId, const QString &abortReason);
 
+    /// At startup: for each account without a File Provider folder, loaded or kept (hasKeptFileProviderDefinition()), finishes
+    /// the removals of its File Provider data a quit interrupted (Vfs::resumeInterruptedRemovals()); a File Provider folder
+    /// finishes them itself
+    void resumeInterruptedFileProviderRemovals();
+
     bool isAccountReadyForSync(AccountState *accountState) const;
 
     /// Why the folder can't run a final sync before a switch to the File Provider, empty if it can
@@ -651,9 +666,6 @@ private:
     // File Provider folder definitions kept in the settings although addFolder failed (eg the plugin is missing):
     // account id -> space ids. Cleared with the account's folders and on shutdown.
     QHash<QUuid, QSet<QString>> _keptFileProviderSpaces;
-
-    // folders whose vfs last reported Vfs::BackendState::DisabledByUser, see isBackendDisabledByUser()
-    QSet<Folder *> _backendDisabledByUserFolders;
 
     // switches to the File Provider waiting for their final syncs, by account id
     struct PendingFileProviderSwitch;

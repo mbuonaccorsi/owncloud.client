@@ -200,6 +200,11 @@ void VfsMac::startImpl(const VfsSetupParams &params)
         _backendStateMessage = message;
         Q_EMIT backendStateChanged(state);
     });
+    connect(controller, &DomainController::evictionsFailed, this, [this](const QString &spaceId, const QString &relPath, int count) {
+        if (spaceId == _spaceId) {
+            Q_EMIT evictionsFailed(relPath, count);
+        }
+    });
     // the state pushed before start() reaches the Space's backend when it is created
     if (_hostState != HostState::Online) {
         controller->setHostState(_spaceId, _hostState);

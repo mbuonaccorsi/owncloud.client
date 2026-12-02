@@ -33,7 +33,8 @@ namespace FileProvider {
  *
  * Pins: setPinState(), pinState() and availability() take a path relative to the Space's root and
  * resolve it by name through the account's item store (DomainController::setPinState()); they fail
- * (false, none, NoSuchItem) before start(). started() needs no server: the Space
+ * (false, none, NoSuchItem) before start(). evictionsFailed() forwards the Space's
+ * DomainController::evictionsFailed() until stop(). started() needs no server: the Space
  * connects in the background and reports Offline through backendStateChanged()
  * while it can't, and DisabledByUser while the user has switched the domain off
  * (openProviderSettings() shows where to switch it on).

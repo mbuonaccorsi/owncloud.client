@@ -7,11 +7,24 @@
 
 #include <QDateTime>
 #include <QList>
+#include <QObject>
 #include <QSettings>
 #include <QString>
 #include <QUuid>
 
 namespace OCC {
+
+/// See FileProviderPreservedData::notifier()
+class OCSYNC_EXPORT FileProviderPreservedDataNotifier : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+
+Q_SIGNALS:
+    /// add(), dismiss() or dismissAll() changed, or may have changed, the entries of the account
+    void changed(const QUuid &accountUuid);
+};
 
 /** Where removing an account's File Provider domain kept the user's unsynced files (macOS
  * PreserveDirtyUserData), for the GUI to show until the user dismisses them.
@@ -20,6 +33,8 @@ namespace OCC {
  * account's folders, or the account, are gone, and across restarts) and dismisses what was shown. Stored
  * in the settings given (ConfigFile::makeQSettings()), as the list "FileProvider/<account uuid without
  * braces>/preservedUserData" of {path, time}; the group of the account is left as it is otherwise.
+ * Every change through add(), dismiss() or dismissAll() is announced by notifier(), in this process: a removal often ends after
+ * the folders that asked for it are gone, so nothing else would tell the GUI.
  * Not thread-safe; main thread.
  */
 class OCSYNC_EXPORT FileProviderPreservedData
@@ -45,6 +60,9 @@ public:
 
     /// "FileProvider/<account uuid without braces>/preservedUserData"
     static QString key(const QUuid &accountUuid);
+
+    /// Announces the changes of every account's entries; one per process.
+    static FileProviderPreservedDataNotifier *notifier();
 };
 
 } // namespace OCC

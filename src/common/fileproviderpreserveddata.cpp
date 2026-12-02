@@ -25,6 +25,12 @@ void store(QSettings &settings, const QUuid &accountUuid, const QList<FileProvid
 
 }
 
+FileProviderPreservedDataNotifier *FileProviderPreservedData::notifier()
+{
+    static FileProviderPreservedDataNotifier instance;
+    return &instance;
+}
+
 QString FileProviderPreservedData::key(const QUuid &accountUuid)
 {
     return QStringLiteral("FileProvider/%1/preservedUserData").arg(accountUuid.toString(QUuid::WithoutBraces));
@@ -53,6 +59,7 @@ void FileProviderPreservedData::add(QSettings &settings, const QUuid &accountUui
     entries.removeIf([&](const Entry &entry) { return entry.path == path; });
     entries.append({path, time.toUTC()});
     store(settings, accountUuid, entries);
+    Q_EMIT notifier()->changed(accountUuid);
 }
 
 void FileProviderPreservedData::dismiss(QSettings &settings, const QUuid &accountUuid, const QString &path)
@@ -60,9 +67,11 @@ void FileProviderPreservedData::dismiss(QSettings &settings, const QUuid &accoun
     auto entries = list(settings, accountUuid);
     entries.removeIf([&](const Entry &entry) { return entry.path == path; });
     store(settings, accountUuid, entries);
+    Q_EMIT notifier()->changed(accountUuid);
 }
 
 void FileProviderPreservedData::dismissAll(QSettings &settings, const QUuid &accountUuid)
 {
     settings.remove(key(accountUuid));
+    Q_EMIT notifier()->changed(accountUuid);
 }

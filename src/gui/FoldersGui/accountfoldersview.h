@@ -13,6 +13,9 @@
  */
 #pragma once
 
+#include "gui/owncloudguilib.h"
+
+#include <QUuid>
 #include <QWidget>
 
 class QStandardItemModel;
@@ -26,10 +29,21 @@ namespace OCC {
 
 class ButtonDelegate;
 
-class AccountFoldersView : public QWidget
+class OWNCLOUDGUI_EXPORT AccountFoldersView : public QWidget
 {
     Q_OBJECT
 public:
+    /// Where the system kept unsynced files when File Provider data was removed, see setPreservedDataNotices()
+    struct PreservedDataNotice
+    {
+        QUuid accountId;
+        QString path;
+        /// plain text
+        QString text;
+        /// "Show in Finder" is offered only for a path that exists
+        bool pathExists = false;
+    };
+
     explicit AccountFoldersView(QWidget *parent = nullptr);
 
     void setItemModels(QStandardItemModel *model, QItemSelectionModel *selectionModel);
@@ -40,6 +54,8 @@ public:
     void setVirtualFilesSwitch(const QString &text);
     /// The notice that the account's File Provider is switched off in the system settings, with a button to open them
     void setProviderSettingsNotice(bool visible);
+    /// One notice per entry, each with "Show in Finder" and "Dismiss"; none hides the area
+    void setPreservedDataNotices(const QList<PreservedDataNotice> &notices);
     void setMenuActions(QList<QAction *> actions);
     void updatePaletteAndIcons();
 
@@ -47,6 +63,8 @@ signals:
     void addFolderTriggered();
     void virtualFilesSwitchTriggered();
     void openProviderSettingsTriggered();
+    void showPreservedDataTriggered(const QString &path);
+    void dismissPreservedDataTriggered(const QUuid &accountId, const QString &path);
     void requestActionsUpdate();
 
 protected:
@@ -66,6 +84,7 @@ private:
     QPushButton *_addFolderButton = nullptr;
     QPushButton *_virtualFilesSwitchButton = nullptr;
     QWidget *_providerSettingsNotice = nullptr;
+    QWidget *_preservedDataNotices = nullptr;
     QMenu *_itemMenu = nullptr;
     bool _firstShowAfterCreation = true;
 };

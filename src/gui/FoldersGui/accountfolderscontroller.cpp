@@ -15,6 +15,7 @@
 #include "accountfolderscontroller.h"
 
 #include "accountfoldersview.h"
+#include "accountmanager.h"
 #include "accountsgui/accountmodalwidget.h"
 #include "application.h"
 #include "commonstrings.h"
@@ -29,12 +30,18 @@
 
 #include "theme.h"
 
+#include <QLocale>
 #include <QMessageBox>
 #include <QtWidgets/qabstractbutton.h>
+
+#include <optional>
+#include <utility>
 
 namespace OCC {
 
 Q_LOGGING_CATEGORY(lcAccountFoldersController, "gui.accountfolders.controller", QtInfoMsg)
+
+std::chrono::milliseconds AccountFoldersController::availabilityCacheTime = std::chrono::seconds(10);
 
 AccountFoldersController::AccountFoldersController(AccountState *state, AccountFoldersView *view, QObject *parent)
     : QObject{parent}
@@ -64,12 +71,45 @@ AccountFoldersController::AccountFoldersController(AccountState *state, AccountF
     updateVirtualFilesSwitch();
 
     connect(_view, &AccountFoldersView::openProviderSettingsTriggered, this, &AccountFoldersController::onOpenProviderSettingsFromNotice);
-    connect(folderMan, &FolderMan::backendDisabledByUserChanged, this, [this](Folder *folder) {
-        if (folder && folder->accountState() && folder->accountState()->account() && folder->accountState()->account()->uuid() == _accountId) {
+    // Folder::backendState() changes come with a sync state change
+    connect(folderMan, &FolderMan::folderSyncStateChange, this, [this](Folder *folder) {
+        if (!folder) {
+            _availabilityCache.clear();
+            updateProviderSettingsNotice();
+        } else if (isAccountFolder(folder)) {
+            // the backend scanned, went offline, ...: what is downloaded may have changed
+            _availabilityCache.remove(folder->id());
             updateProviderSettingsNotice();
         }
     });
+    // both come before the folders go, which still change their state while they go: once they are gone
+    const auto updateLater = [this](const QUuid &accountId) {
+        if (accountId.isNull() || accountId == _accountId) {
+            QMetaObject::invokeMethod(this, &AccountFoldersController::updateProviderSettingsNotice, Qt::QueuedConnection);
+        }
+    };
+    connect(folderMan, &FolderMan::folderRemoved, this, updateLater);
+    connect(folderMan, &FolderMan::folderRemoved, this, [this](const QUuid &, Folder *folder) {
+        if (folder) {
+            _availabilityCache.remove(folder->id());
+        }
+    });
+    connect(folderMan, &FolderMan::folderListChanged, this, updateLater);
     updateProviderSettingsNotice();
+
+    connect(_view, &AccountFoldersView::showPreservedDataTriggered, this, &AccountFoldersController::onShowPreservedData);
+    connect(_view, &AccountFoldersView::dismissPreservedDataTriggered, this, &AccountFoldersController::onDismissPreservedData);
+    // any account: those of removed accounts are shown with every account
+    connect(folderMan, &FolderMan::preservedUserDataChanged, this, &AccountFoldersController::updatePreservedDataNotices);
+    connect(AccountManager::instance(), &AccountManager::accountRemoved, this, &AccountFoldersController::updatePreservedDataNotices);
+    updatePreservedDataNotices();
+
+    connect(folderMan, &FolderMan::evictionsFailed, this, &AccountFoldersController::onEvictionsFailed);
+}
+
+bool AccountFoldersController::isAccountFolder(Folder *folder) const
+{
+    return folder && folder->accountState() && folder->accountState()->account() && folder->accountState()->account()->uuid() == _accountId;
 }
 
 void AccountFoldersController::onUnsyncedSpaceCountChanged(const QUuid &accountId, int unsyncedSpaceCount, int totalSpaceCount)
@@ -219,9 +259,9 @@ void AccountFoldersController::showVirtualFilesSwitchResult(FolderMan::VirtualFi
                            .arg(files);
         }
     } else {
-        // the plugin only logs where the system preserved unsynced edits
+        // the system tells where once the account's domain is gone, which may take a while: see updatePreservedDataNotices()
         message = tr("<p>The %1 of this account are synchronized to folders in %2 again.</p>"
-                     "<p>If macOS preserved changes that were not uploaded yet, the client's log names the folder it keeps them in.</p>")
+                     "<p>If macOS keeps changes that were not uploaded yet, this account's page shows the folder it keeps them in.</p>")
                       .arg(CommonStrings::spaces(), QDir::toNativeSeparators(_accountState ? _accountState->account()->defaultSyncRoot() : QString()).toHtmlEscaped());
     }
     if (!result.failedSpaces.isEmpty()) {
@@ -246,13 +286,146 @@ void AccountFoldersController::updateProviderSettingsNotice()
 
 Folder *AccountFoldersController::firstFolderDisabledByUser() const
 {
-    FolderMan *folderMan = FolderMan::instance();
-    for (Folder *f : folderMan->foldersForAccount(_accountId)) {
-        if (folderMan->isBackendDisabledByUser(f)) {
+    for (Folder *f : FolderMan::instance()->foldersForAccount(_accountId)) {
+        if (f->backendState() == Vfs::BackendState::DisabledByUser) {
             return f;
         }
     }
     return nullptr;
+}
+
+void AccountFoldersController::updatePreservedDataNotices()
+{
+    FolderMan *folderMan = FolderMan::instance();
+    QList<AccountFoldersView::PreservedDataNotice> notices;
+    const auto addNotices = [&](const QUuid &accountId, bool removedAccount) {
+        for (const auto &entry : folderMan->preservedUserData(accountId)) {
+            const QString when = QLocale().toString(entry.time.toLocalTime(), QLocale::ShortFormat);
+            const QString where = QDir::toNativeSeparators(entry.path);
+            //: %1 is a date and time, %2 the path of a folder
+            const QString text = removedAccount
+                ? tr("macOS kept changes that had not been uploaded yet when the virtual files of a removed account were removed on %1. "
+                     "They are in %2")
+                      .arg(when, where)
+                : tr("macOS kept changes that had not been uploaded yet when virtual files of this account were removed on %1. They are in %2")
+                      .arg(when, where);
+            notices.append({accountId, entry.path, text, QFileInfo::exists(entry.path)});
+        }
+    };
+    addNotices(_accountId, false);
+    for (const QUuid &accountId : folderMan->accountsWithPreservedUserData()) {
+        if (accountId != _accountId && !AccountManager::instance()->accountState(accountId)) {
+            addNotices(accountId, true);
+        }
+    }
+    _view->setPreservedDataNotices(notices);
+}
+
+void AccountFoldersController::onShowPreservedData(const QString &path)
+{
+    if (QFileInfo::exists(path)) {
+        showInFileManager(path);
+    }
+}
+
+void AccountFoldersController::onDismissPreservedData(const QUuid &accountId, const QString &path)
+{
+    // announced: every account's page updates
+    FolderMan::instance()->dismissPreservedUserData(accountId, path);
+}
+
+void AccountFoldersController::onKeepDownloaded()
+{
+    if (!_currentFolder || _currentFolder->definition().virtualFilesMode() != Vfs::MacFileProvider) {
+        return;
+    }
+
+    qCInfo(lcAccountFoldersController) << "Keeping the files of" << _currentFolder->displayName() << "downloaded";
+    _availabilityCache.remove(_currentFolder->id());
+    if (!_currentFolder->vfs().setPinState(QString(), PinState::AlwaysLocal)) {
+        showMessage(QMessageBox::Warning, tr("Always keep downloaded"),
+            tr("The files of “%1” can't be kept downloaded right now: they are not known yet, or the change could not be recorded. "
+               "Try again once they are shown in Finder.")
+                .arg(_currentFolder->displayName()),
+            QStringLiteral("keepDownloadedFailedDialog"));
+    }
+}
+
+void AccountFoldersController::onFreeUpSpace()
+{
+    if (!_currentFolder || _currentFolder->definition().virtualFilesMode() != Vfs::MacFileProvider) {
+        return;
+    }
+
+    qCInfo(lcAccountFoldersController) << "Freeing up the space of" << _currentFolder->displayName();
+    QPointer<Folder> folder = _currentFolder;
+    _availabilityCache.remove(folder->id());
+    _freeingUpSpace = folder;
+    _evictionsFailedWhileFreeingUp = 0;
+    const bool done = folder->vfs().setPinState(QString(), PinState::OnlineOnly);
+    const int failedAtOnce = std::exchange(_evictionsFailedWhileFreeingUp, 0);
+    _freeingUpSpace = nullptr;
+    if (!folder) {
+        return;
+    }
+    // one message: downloads that could not be removed also make the call fail
+    if (failedAtOnce > 0) {
+        showEvictionsFailed(folder, QString(), failedAtOnce);
+    } else if (!done) {
+        showMessage(QMessageBox::Warning, tr("Free up space"),
+            tr("The downloaded files of “%1” can't be removed from this computer right now: they are not known yet, or the change "
+               "could not be recorded. Try again once they are shown in Finder.")
+                .arg(folder->displayName()),
+            QStringLiteral("freeUpSpaceFailedDialog"));
+    }
+}
+
+void AccountFoldersController::onEvictionsFailed(Folder *folder, const QString &relFilePath, int count)
+{
+    if (!isAccountFolder(folder) || count <= 0) {
+        return;
+    }
+    _availabilityCache.remove(folder->id());
+    if (folder == _freeingUpSpace) {
+        _evictionsFailedWhileFreeingUp += count;
+        return;
+    }
+    showEvictionsFailed(folder, relFilePath, count);
+}
+
+void AccountFoldersController::showEvictionsFailed(Folder *folder, const QString &relFilePath, int count)
+{
+    qCWarning(lcAccountFoldersController) << count << "downloaded files of" << folder->displayName() << relFilePath << "could not be removed";
+    const QString name = relFilePath.isEmpty() ? folder->displayName() : QStringLiteral("%1/%2").arg(folder->displayName(), relFilePath);
+    showMessage(QMessageBox::Warning, tr("Free up space"),
+        tr("%n downloaded file(s) of “%1” could not be removed from this computer. They may be open in an application, or have changes "
+           "that were not uploaded yet.",
+            nullptr, count)
+            .arg(name),
+        QStringLiteral("evictionsFailedDialog"));
+}
+
+std::optional<VfsItemAvailability> AccountFoldersController::spaceAvailability(Folder *folder)
+{
+    auto it = _availabilityCache.find(folder->id());
+    if (it != _availabilityCache.end() && it->age.isValid() && it->age.durationElapsed() < availabilityCacheTime) {
+        return it->value;
+    }
+    CachedAvailability cached;
+    if (const auto result = folder->vfs().availability(QString())) {
+        cached.value = *result;
+    }
+    cached.age.start();
+    _availabilityCache.insert(folder->id(), cached);
+    return cached.value;
+}
+
+void AccountFoldersController::showMessage(QMessageBox::Icon icon, const QString &title, const QString &text, const QString &objectName)
+{
+    auto *msgBox = new QMessageBox(icon, title, text, QMessageBox::Ok, _view);
+    msgBox->setObjectName(objectName);
+    msgBox->setAttribute(Qt::WA_DeleteOnClose);
+    msgBox->open();
 }
 
 void AccountFoldersController::onOpenProviderSettingsFromNotice()
@@ -336,6 +509,31 @@ void AccountFoldersController::buildMenuActions()
         }
     }
 
+    // File Provider folders only, see updateActions()
+    _pinSeparator = new QAction(this);
+    _pinSeparator->setSeparator(true);
+    _pinSeparator->setVisible(false);
+    itemActions.push_back(_pinSeparator);
+
+    // what the Space's root has downloaded, for information
+    _availability = new QAction(this);
+    _availability->setObjectName("availabilityAction");
+    _availability->setEnabled(false);
+    _availability->setVisible(false);
+    itemActions.push_back(_availability);
+
+    _keepDownloaded = new QAction(tr("Always keep downloaded"), this);
+    _keepDownloaded->setObjectName("alwaysKeepDownloadedAction");
+    _keepDownloaded->setVisible(false);
+    itemActions.push_back(_keepDownloaded);
+    connect(_keepDownloaded, &QAction::triggered, this, &AccountFoldersController::onKeepDownloaded);
+
+    _freeUpSpace = new QAction(tr("Free up space"), this);
+    _freeUpSpace->setObjectName("freeUpSpaceAction");
+    _freeUpSpace->setVisible(false);
+    itemActions.push_back(_freeUpSpace);
+    connect(_freeUpSpace, &QAction::triggered, this, &AccountFoldersController::onFreeUpSpace);
+
     if (_chooseSync) {
         itemActions.push_back(_chooseSync);
         connect(_chooseSync, &QAction::triggered, this, &AccountFoldersController::onChooseSync);
@@ -404,7 +602,7 @@ void AccountFoldersController::updateActions()
     // a File Provider folder has no subfolder sync, and can't be switched to another vfs mode in place
     const bool isFileProviderFolder = _currentFolder && _currentFolder->definition().virtualFilesMode() == Vfs::MacFileProvider;
 
-    const bool disabledByUser = isFileProviderFolder && FolderMan::instance()->isBackendDisabledByUser(_currentFolder);
+    const bool disabledByUser = isFileProviderFolder && _currentFolder->backendState() == Vfs::BackendState::DisabledByUser;
     _openProviderSettings->setVisible(disabledByUser);
     _openProviderSettings->setEnabled(disabledByUser);
 
@@ -434,6 +632,23 @@ void AccountFoldersController::updateActions()
             _enableVfs->setEnabled(pathError.isEmpty() && _currentFolder->canSync());
         }
     }
+
+    // the Space's downloads: unknown while it isn't shown in Finder yet, then both are offered and the attempt says why it fails
+    std::optional<VfsItemAvailability> availability;
+    bool keptDownloaded = false;
+    if (isFileProviderFolder) {
+        availability = spaceAvailability(_currentFolder);
+        const auto pin = _currentFolder->vfs().pinState(QString());
+        keptDownloaded = pin && *pin == PinState::AlwaysLocal;
+    }
+    _pinSeparator->setVisible(isFileProviderFolder);
+    _availability->setVisible(availability.has_value());
+    _availability->setText(availability ? Utility::enumToDisplayName(*availability) : QString());
+    _keepDownloaded->setVisible(isFileProviderFolder);
+    _keepDownloaded->setEnabled(isFileProviderFolder && !keptDownloaded);
+    _freeUpSpace->setVisible(isFileProviderFolder);
+    _freeUpSpace->setEnabled(isFileProviderFolder
+        && (keptDownloaded || !availability || (*availability != VfsItemAvailability::AllDehydrated && *availability != VfsItemAvailability::OnlineOnly)));
 
     if (_chooseSync) {
         _chooseSync->setVisible(!isFileProviderFolder);

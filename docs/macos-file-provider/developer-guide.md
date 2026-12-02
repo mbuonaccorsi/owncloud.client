@@ -9,9 +9,7 @@ What users see is in [user-guide.md](user-guide.md). The design and its rulings 
 where they disagree, the execution plan wins.
 
 The feature is experimental and off by default (`BUILD_FILE_PROVIDER=OFF`). This guide
-describes the state of the branch after Wave 4 (commit `b2eb49f54`). Where a later package
-changes something, the text says what is true today first, then adds a note in the form
-*(changes with W5-A: …)* naming the package (W4-J, W5-A, W5-B, W5-C or W5-D) and the change.
+describes the state of the branch after Wave 5.
 
 ## Contents
 
@@ -62,12 +60,12 @@ Finder-visible path is `Vfs::filesystemRoot()`, surfaced as `Folder::userVisible
 
 | Class | Files | Role |
 |---|---|---|
-| `VfsMac` | `vfs_mac.{h,cpp}` | The `Vfs` for one `Folder` (one Space). `startImpl()` attaches the Space to the account's `DomainController`; `stop()` detaches; `unregisterFolder()` removes it. Forwards `setHostState()` and reports `backendStateChanged()`. `setPinState`, `pinState` and `availability` are stubs *(changes with W5-A: resolved through the store)*. |
-| `DomainController` | `domaincontroller.{h,cpp}` | One per account (registry keyed by account UUID). Owns the `ItemStore`, the `FileProviderHost` and one `SpaceService` per attached Space. Adds the domain on the first attach and removes it (with `PreserveDirtyUserData`) when the last Space is removed. Implements `BackendService`: answers the synthetic root, the working set, sync anchors and change batches itself, and routes item calls to the owning Space by `ItemStore::spaceIdFor`. Handles the hello and version check, sign-out, pause, quit and the provider being switched off in System Settings. |
-| `SpaceBackend` | `spacebackend.{h,cpp}` | The `SpaceService` of one Space: listings, `fetchContents`, create, modify, delete, the conflict handling of plan §4.7, and the scan trigger. Its header documents every write rule. `performAction` (pinning) replies `Unsupported` *(changes with W5-A: pin and unpin)*. |
-| `ItemStore` | `itemstore.{h,cpp}` | One SQLite file per account, `<config dir>/fileprovider/<account uuid>/items.db`. Id-keyed rows with a change sequence and tombstones; sync anchors are `store_uuid` plus sequence. Main thread only. Schema version 1 *(changes with W5-B: schema v2 adds an `uploads` table for resumable uploads)*. |
-| `RemoteChangeScanner` | `remotechangescanner.{h,cpp}` | The etag-pruned PROPFIND walk. Walks only directories the system has listed and whose etag changed; commits upserts then tombstones in one transaction; signals the working set. No periodic full pass yet *(changes with W5-A: a forced full pass every 6 hours)*. |
-| `TransferManager` | `transfermanager.{h,cpp}` | GET and PUT on descriptors handed over by the extension; at most 4 transfers at once, watchdog, cancel. Uploads are plain PUTs with `X-OC-Mtime`, `OC-Checksum`, and `If-Match` or `If-None-Match: *` as the write requires *(changes with W5-B: TUS uploads that resume, for large files on servers that offer TUS)*. |
+| `VfsMac` | `vfs_mac.{h,cpp}` | The `Vfs` for one `Folder` (one Space). `startImpl()` attaches the Space to the account's `DomainController`; `stop()` detaches; `unregisterFolder()` removes it. Forwards `setHostState()` and reports `backendStateChanged()`. `setPinState`, `pinState` and `availability` resolve the Space-relative path through the store; failed evictions of "free up space" come back as `Vfs::evictionsFailed()`. Forwards `Vfs::preservedUserDataLocation()`; `resumeInterruptedRemovals()` finishes the removals a quit interrupted for an account without a File Provider folder. |
+| `DomainController` | `domaincontroller.{h,cpp}` | One per account (registry keyed by account UUID). Owns the `ItemStore`, the `FileProviderHost` and one `SpaceService` per attached Space. Adds the domain on the first attach. Removing a Space never announces its items deleted while the system may hold a change below them: the last Space (or a fallback) removes the domain with `PreserveDirtyUserData` and records where the system kept unsynced items (`OCC::FileProviderPreservedData`); a Space removed while others stay drains first (`FileProviderHost::waitForChangesBelow()`). Removals are persisted until done. Its header documents the rules, pins and "deliver before delete". Implements `BackendService`: answers the synthetic root, the working set, sync anchors and change batches itself, and routes item calls to the owning Space by `ItemStore::spaceIdFor`. Handles the hello and version check, sign-out, pause, quit and the provider being switched off in System Settings. |
+| `SpaceBackend` | `spacebackend.{h,cpp}` | The `SpaceService` of one Space: listings, `fetchContents`, create, modify, delete, the conflict handling of plan §4.7, and the scan trigger. Its header documents every write rule. `performAction` pins ("Always Keep Downloaded", then asks the system to download) and unpins. Name collisions are resolved on the new item under a conflict name; `FilenameCollision` is never replied. |
+| `ItemStore` | `itemstore.{h,cpp}` | One SQLite file per account, `<config dir>/fileprovider/<account uuid>/items.db`. Id-keyed rows with a change sequence and tombstones; sync anchors are `store_uuid` plus sequence. Main thread only. Schema version 2: the `uploads` table keeps interrupted resumable uploads (version 1 stores migrate in place). |
+| `RemoteChangeScanner` | `remotechangescanner.{h,cpp}` | The etag-pruned PROPFIND walk. Walks only directories the system has listed and whose etag changed; commits upserts then tombstones in one transaction; signals the working set. One forced full pass every 6 hours per Space (etags ignored, listed directories only) catches changes whose etag did not propagate. |
+| `TransferManager` | `transfermanager.{h,cpp}` | GET and PUT on descriptors handed over by the extension; at most 4 transfers at once, watchdog, cancel. Uploads send `X-OC-Mtime`, `OC-Checksum`, and `If-Match` or `If-None-Match: *` as the write requires. A new file larger than one chunk goes by `TusUploadJob` when the server offers TUS with creation-with-upload; an interrupted one keeps a row in the store and resumes (HEAD, PATCH) when the system sends it again. Edits (`If-Match`) stay on PUT. |
 | `RemoteListingJob` | `remotelisting.{h,cpp}` | A `PropfindJob` parsed into `RemoteItem`s, including the directory's own entry (its `oc:id` and etag). |
 | `ConflictPolicy` | `conflictpolicy.{h,cpp}` | Conflict file names (`Utility::makeConflictFileName`), excluded names, and the pure decision functions of plan §4.7. |
 | item conversion | `itemconversion.{h,cpp}` | The single conversion from a stored row to the wire `Item`: versions, capabilities from `oc:permissions`, content policy. |
@@ -75,6 +73,14 @@ Finder-visible path is `Vfs::filesystemRoot()`, surfaced as `Folder::userVisible
 | XPC adapter | `xpcbackendadapter_mac.{h,mm}` | The Objective-C object exported on the connection. Converts arguments, hops to the main thread, calls `BackendService`, converts replies and errors. The only place that changes threads. |
 
 Everything behind the XPC adapter runs on the Qt main thread.
+
+### GUI side: `src/gui`
+
+| Class | Role for File Provider folders |
+|---|---|
+| `Folder` | Never syncs. Pushes `Vfs::setHostState()` from the account state and the pause; maps `Vfs::backendStateChanged()` to its sync state and keeps it as `Folder::backendState()`. |
+| `FolderMan` | Creates and removes the folders, the account-level mode switch, and at startup `Vfs::resumeInterruptedRemovals()` for each account without a File Provider folder, loaded or kept (a kept definition's Space is still in the domain). Forwards `Vfs::evictionsFailed()` (`FolderMan::evictionsFailed`) and the changes of the preserved-data list (`FolderMan::preservedUserDataChanged`, from `FileProviderPreservedData::notifier()`: a domain removal often ends after the folders that asked for it are gone). |
+| `AccountFoldersController`, `AccountFoldersView` (`FoldersGui/`) | The account's folder list: the "Use virtual files" / "Stop using virtual files" switch, the System Settings notice and action while the provider is switched off, "Always keep downloaded" and "Free up space" with the availability on a Space's row (`Vfs::setPinState("")`, `Vfs::availability("")`; the availability walks the Space's items, about 65 ms for 50,000 items in a debug build, so it is cached for 10 s and dropped on the folder's state changes and the pin actions), and a notice per preserved-data location (this account's and removed accounts') with "Show in Finder" and "Dismiss". Exported from `owncloudGui` for `AccountFoldersControllerTest`. |
 
 ### Extension side: `shell_integration/MacOSX/OwnCloudFileProvider`
 
@@ -302,13 +308,14 @@ ctest --test-dir build-dev --output-on-failure -R "SpaceBackend|DomainController
 | `FolderManFileProviderTest` | `test/testfoldermanfileprovider.cpp` | `BUILD_FILE_PROVIDER` | A File Provider folder is never scheduled, watched or registered with the socket API; stub and settings handling; status mapping. |
 | `FileProviderOptInTest` | `test/testfileprovideroptin.cpp` | always | The new-account wizard's virtual-files option. |
 | `FileProviderModeSwitchTest` | `test/testfileprovidermodeswitch.cpp` | always (skips its File Provider cases without the plugin) | Switching an account both ways, including randomised scenarios. |
+| `AccountFoldersControllerTest` | `test/testaccountfolderscontroller.cpp` | always (skips its File Provider cases without the plugin; offscreen) | The account's folder list: the switch offer, the System Settings notice and action, the pin actions with their refusals and eviction failures (at once, later, and after the system was given the pin change, through the plugin's classes and the loopback host's `setEvictionResult()`), the preserved-data notices, the startup resume of interrupted removals. |
 | `TusUploadJobTest` | `test/testtusuploadjob.cpp` | always | The TUS upload job extracted into libsync. |
 | `StaticBackendTest` | `test/fileprovider/teststaticbackend.cpp` | `BUILD_FILE_PROVIDER` | The probe's static backend. |
 | `FakeServerProbeTest` | `test/fileprovider/testfakeserverprobe.cpp` | `BUILD_FILE_PROVIDER` | The probe's `--fake-server` mode on the loopback host. |
 | `LiveGateL1LogicTest`, `LiveGateL2LogicTest` | `test/fileprovider/test_live_gate_l{1,2}_logic.sh` | `BUILD_FILE_PROVIDER` (macOS only) | The gate scripts' logic against a fake probe: their functions and step blocks, cut out of the scripts and loaded after `live_gate_lib.sh`. |
 
-`FolderManFileProviderTest`, `FileProviderOptInTest` and `FileProviderModeSwitchTest` run with
-the plugin loaded; the other plugin tests link the plugin's object library directly.
+`FolderManFileProviderTest`, `FileProviderOptInTest`, `FileProviderModeSwitchTest` and
+`AccountFoldersControllerTest` run with the plugin loaded; the other plugin tests link the plugin's object library directly.
 
 The suite runs in a branded build too (`setup_dev_branding.sh`, or `-DOEM_THEME_DIR=<dir>` for
 a branding directory elsewhere): `AppConfigTest` takes the expected names from the branding.
@@ -449,11 +456,12 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 ## Resetting
 
 1. **Remove the domain through the app.** Removing the account, "Stop using virtual files", or
-   removing every Space folder of the account removes the domain when the last Space goes
-   (with `preserveDirtyUserData`), deletes `items.db` and the stub directories. If macOS
-   reports a location where it preserved unsynced edits, it is written to the client's log at
-   warning level. Removing a Space that is not the last one does not ask macOS to preserve
-   anything (see [Known limits](#known-limits)).
+   removing every Space folder of the account removes the domain (with `preserveDirtyUserData`),
+   deletes `items.db` and the stub directories. If macOS reports a location where it preserved
+   unsynced edits, it is logged at warning level, added to
+   `FileProvider/<account uuid>/preservedUserData` in the client's settings and shown on the
+   account's page until dismissed. A removal the app was quit during is finished at the next
+   start (`FileProvider/<account uuid>/removingSpaces` lists the Spaces still to remove).
 2. **Probe domains:** `owncloud-fpprobe --remove` and `owncloud-fpprobe --fake-server --remove`;
    delete `$TMPDIR/owncloud-fpprobe-fake` to start the fake server from its seed.
 3. **The item store:** `<config dir>/fileprovider/<account uuid>/` holds `items.db` and the stubs.
@@ -485,31 +493,25 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
   readable and listed folders browsable; everything else fails until the app is back.
 - All backend work runs on the GUI thread. Listing a 5,000-entry folder stalled the main thread
   for at most 279 ms in the live gates.
-- **Name collisions rename the server's file (until W4-J).** At `b2eb49f54` a `createItem`
-  whose name exists on the server with other content replies `FilenameCollision` carrying the
-  server's item, and Live Gate L2 step 6 showed `fileproviderd` then renaming the server's
-  existing file (possibly another user's) through `modifyItem`. A rename or move onto an
-  existing name (`MOVE` answering 412) also replies `FilenameCollision`, carrying the item now at
-  that name when its listing succeeds; what the system does then was not observed. *(changes with W4-J: ruling 6a,
-  the backend uploads or moves the new item under a conflict name and never replies
-  `FilenameCollision`; that the system then leaves the server's file alone is to be confirmed by
-  the L2 re-run.)*
-- **Unsynced edits on Space removal.** `removeSpace` of a Space that is not the account's last
-  drops its rows and signals the deletions to the system; only the last Space's removal calls
-  `removeDomain(PreserveDirtyUserData)`. Pending uploads in the other Spaces are therefore
-  probably lost, also during "Stop using virtual files", which removes the Spaces one by one.
-  Whether `PreserveDirtyUserData` actually preserves anything has not been verified live. Under
-  investigation in W5-A.
-- Pinning ("Always Keep Downloaded") replies `Unsupported`; `VfsMac` pin state and availability
-  are stubs *(changes with W5-A)*.
-- A recursive delete of a folder nobody has opened is rejected until it has been listed
-  *(changes with W5-A: listed inside the delete, with the same limits)*.
-- No periodic full re-list of listed directories; a change whose etag did not propagate is
-  missed until something else changes *(changes with W5-A: a forced pass every 6 hours)*.
-- Uploads are plain PUTs and start over after an interruption *(changes with W5-B)*. Downloads
+- **Name collisions** are resolved on the new item (ruling 6a): the system accepted the
+  conflict-named reply and left the server's file alone in Live Gate L2 (fake server); not yet
+  confirmed against oCIS, which ignores `If-None-Match: *` on PUT and TUS.
+- **Unsynced edits on domain removal.** Whether `PreserveDirtyUserData` actually preserves
+  anything, and where, has not been verified live. Removing one Space while others stay drains
+  it for at most `DomainController::drainTimeout()` (2 minutes) and otherwise falls back to
+  removing and setting up the whole domain again, which makes the staying Spaces enumerate afresh.
+- Preserved-data notices of a removed account are shown on every other account's page; with no
+  account left they appear once one is added. Nothing removes the list's entries but "Dismiss"
+  (also not removing an account).
+- `resumeInterruptedRemovals()` needs the account: a removal interrupted by a quit while the
+  account itself was being removed is not finished. An account with a File Provider definition
+  that could not be loaded waits until it loads.
+- A recursive delete of a folder nobody has opened lists it inside the delete, up to 200 folders
+  and 5,000 entries; a bigger one is rejected.
+- Only new files are resumable uploads; edits (`If-Match`) and small files start over. Downloads
   are not resumed: the extension hands a fresh temp file to every fetch.
-- The location where macOS preserved unsynced data after a domain removal is only logged
-  *(changes with W5-D: shown in a message)*.
+- The client's "Always keep downloaded" and "Free up space" act on a Space's root only; Finder's
+  actions act on any item.
 - Names that clash by case or Unicode normalisation: the second one is withheld and logged, not
   shown in the client's GUI.
 - Packages, symbolic links and other non-regular files are not uploaded.

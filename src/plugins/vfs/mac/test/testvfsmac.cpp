@@ -579,6 +579,58 @@ private Q_SLOTS:
         QCOMPARE(FileProviderPreservedData::key(account), QStringLiteral("FileProvider/%1/preservedUserData").arg(account.toString(QUuid::WithoutBraces)));
     }
 
+    /// Every change of the list is announced (FileProviderPreservedData::notifier()): a removal often ends after the folders that
+    /// asked for it are gone, and the GUI learns of it only so.
+    void testPreservedDataChangesAreAnnounced()
+    {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const QUuid account = QUuid::createUuid();
+        QSignalSpy changed(FileProviderPreservedData::notifier(), &FileProviderPreservedDataNotifier::changed);
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/a"));
+        FileProviderPreservedData::add(settings, account, QStringLiteral("/b"));
+        FileProviderPreservedData::dismiss(settings, account, QStringLiteral("/a"));
+        FileProviderPreservedData::dismissAll(settings, account);
+        QCOMPARE(changed.count(), 4);
+        for (const auto &args : std::as_const(changed)) {
+            QCOMPARE(args.first().toUuid(), account);
+        }
+        // an empty path adds nothing
+        FileProviderPreservedData::add(settings, account, QString());
+        QCOMPARE(changed.count(), 4);
+    }
+
+    /// Evictions of "free up space" that fail reach the folder of their Space (Vfs::evictionsFailed()), until stop()
+    void testEvictionsFailedAreForwarded()
+    {
+        DomainController::setHostFactory([](const QString &, QObject *parent) { return new RecordingHost(parent); });
+        DomainController::setSpaceServiceFactory([](Account *, const SpaceRow &row, ItemStore *, FileProviderHost *, QObject *parent) {
+            return new RecordingSpaceService(row, parent);
+        });
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        VfsMac personal;
+        VfsMac project;
+        QSignalSpy personalFailed(&personal, &Vfs::evictionsFailed);
+        QSignalSpy projectFailed(&project, &Vfs::evictionsFailed);
+        personal.start(setupParams(account, QStringLiteral("Personal"), QStringLiteral("space-a")));
+        project.start(setupParams(account, QStringLiteral("Project"), QStringLiteral("space-b")));
+        auto *controller = DomainController::forAccount(account);
+
+        Q_EMIT controller->evictionsFailed(QStringLiteral("space-b"), QStringLiteral("docs"), 2);
+        QCOMPARE(personalFailed.count(), 0);
+        QCOMPARE(projectFailed.count(), 1);
+        QCOMPARE(projectFailed.first().at(0).toString(), QStringLiteral("docs"));
+        QCOMPARE(projectFailed.first().at(1).toInt(), 2);
+
+        project.stop();
+        Q_EMIT controller->evictionsFailed(QStringLiteral("space-b"), QString(), 1);
+        QCOMPARE(projectFailed.count(), 1);
+        personal.stop();
+        personal.unregisterFolder();
+        project.unregisterFolder();
+    }
+
     void testStopOvertakesStart()
     {
         QPointer<RecordingHost> host;
