@@ -48,9 +48,9 @@
 #    6  (Q4) a name collision on create (the server got the name first): the server's file keeps its
 #       name, id and bytes, no other server item changes name or id, no reply is FilenameCollision
 #       (ruling 6a), the local file reaches the server under another name and both show locally;
-#       .DS_Store stays local; a 507 (probe fail) is InsufficientQuota and its createItem calls,
-#       time-stamped as the gate sees them over a minute, are at most QUOTA_MAX_PER_MIN with intervals
-#       that don't shrink (ruling 6b: the system's backoff, not a loop)
+#       .DS_Store stays local; a 507 (probe fail) is InsufficientQuota and its createItem calls over a
+#       minute, time-stamped by the probe (--event-times; an older probe's as the gate sees them), are at
+#       most QUOTA_MAX_PER_MIN with intervals that don't shrink (ruling 6b: the system's backoff, not a loop)
 #    7  (Q5) a deletion held by the probe while the server changes the file and a scan sees it: the
 #       backend rejects it (DeletionRejected), the server keeps the file, the server version reappears
 #    8  (Q6) an xattr and a Finder tag on a writable file: kept? how many modifyItem calls, with which
@@ -90,10 +90,18 @@
 # Env: OC_L2_DRY_RUN_APPS_DIR  stands in for /Applications, with --dry-run only
 set -uo pipefail
 
-PB=/usr/libexec/PlistBuddy
-PROBE_NAME=owncloud-fpprobe
-STOCK_ID=com.owncloud.desktopclient
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=live_gate_lib.sh
+. "$here/live_gate_lib.sh"
+
+GATE=live_gate_l2.sh
+GATE_TITLE="Live Gate L2"
 DOMAIN_ID=fpprobe-fake
+DOMAIN_NAME="Probe Fake"
+REMOVE_FLAGS="--fake-server --remove"
+ABSENT_IS_GONE=1   # an absent domain is a success, as in L1
+last_step=17
+
 WS=NSFileProviderWorkingSetContainerItemIdentifier
 ROOT_CONTAINER=NSFileProviderRootContainerItemIdentifier
 BIG_ENTRIES=5000   # FakeServerProbe::bigFolderEntries
@@ -137,8 +145,6 @@ QUOTA_JITTER_MS=1000 # step 6: how much shorter than the one before an interval 
 WATCH_POLL=0.5       # seconds between two looks at the probe's events while calls are watched
 LOOP_THRESHOLD=3   # more calls than this for one item in a settle window: a retry loop
 
-die() { echo "live_gate_l2.sh: $*" >&2; exit 100; }
-
 # ---------------------------------------------------------------------------------------------
 # arguments and guard
 # ---------------------------------------------------------------------------------------------
@@ -159,41 +165,13 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$app" ] || die "$usage_line"
 
-apps_dir=/Applications
-if [ -n "${OC_L2_DRY_RUN_APPS_DIR:-}" ]; then
-    [ "$dry_run" = 1 ] || die "OC_L2_DRY_RUN_APPS_DIR is honoured with --dry-run only"
-    apps_dir="${OC_L2_DRY_RUN_APPS_DIR%/}"
-fi
-
-[ -f "$app/Contents/Info.plist" ] || die "not an app bundle: $app"
-bundle_id="$("$PB" -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" || die "$app has no CFBundleIdentifier"
-[ "$bundle_id" != "$STOCK_ID" ] || die "$app has the stock bundle id $STOCK_ID: it would share File Provider domains with an installed ownCloud client; use a branded dev build (admin/osx/setup_dev_branding.sh)"
-app="$(cd "$app" && pwd -P)"
-apps_real="$(cd "$apps_dir" 2>/dev/null && pwd -P)" || die "no such directory: $apps_dir"
-case "$app" in
-    "$apps_real"/*) ;;
-    *) die "$app is not under $apps_dir: the File Provider refuses translocated apps; install it with admin/osx/install_dev.sh" ;;
-esac
-probe="$app/Contents/MacOS/$PROBE_NAME"
-appex="$app/Contents/PlugIns/FileProviderExt.appex"
-[ -x "$probe" ] || die "no probe at $probe: build with BUILD_TESTING=ON and BUILD_FILE_PROVIDER=ON, then mac_sign_dev, then install"
-# the probe is not run here: its usage text is in the binary
+guard_bundle OC_L2_DRY_RUN_APPS_DIR
 grep -aq -- '--fake-server' "$probe" || die "the probe at $probe has no --fake-server mode: build and install a newer one"
 # the L2 commands (fpprobe.mm prints this line with its usage)
 grep -aq -- 'fail hold evict download pin unpin materialized' "$probe" || die "the probe at $probe has no L2 commands (evict, hold, pin, ...): build and install a newer one"
-[ -d "$appex" ] || die "no File Provider extension at $appex: build with BUILD_FILE_PROVIDER=ON"
 "$PB" -c 'Print :NSExtension:NSExtensionFileProviderActions' "$appex/Contents/Info.plist" 2>/dev/null | grep -qF "$PIN_ACTION" \
     || die "the extension at $appex has no \"Always Keep Downloaded\" action ($PIN_ACTION): build and install a newer one"
-codesign --verify --strict --deep "$app" >/dev/null 2>&1 || die "$app is not validly signed: build the mac_sign_dev target after the last build, then install again"
-probe_identifier="$(codesign -dv "$probe" 2>&1 | sed -n 's/^Identifier=//p')"
-[ "$probe_identifier" = "$bundle_id" ] || die "the probe is signed as '$probe_identifier', not as the app ($bundle_id): sign with the mac_sign_dev target"
-group="$("$PB" -c 'Print :NSExtension:NSExtensionFileProviderDocumentGroup' "$appex/Contents/Info.plist" 2>/dev/null)" || die "the extension has no NSExtensionFileProviderDocumentGroup"
-probe_entitlements="$(codesign -d --entitlements :- "$probe" 2>/dev/null)"
-# a here-string, not a pipe: PlistBuddy reads an empty pipe when it is faster than codesign
-probe_group="$("$PB" -c 'Print :com.apple.security.application-groups:0' /dev/stdin <<< "$probe_entitlements" 2>/dev/null)"
-[ "$probe_group" = "$group" ] || die "the probe's app group entitlement is '$probe_group', the extension's document group '$group': sign with the mac_sign_dev target"
-team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-[ "$team" != "not set" ] || team=""
+guard_signature
 
 # before the dry-run exit, so that a dry run reports it too
 pgrep -f "/Contents/MacOS/$PROBE_NAME" >/dev/null 2>&1 && die "an $PROBE_NAME is already running (pgrep -fl $PROBE_NAME); stop it first"
@@ -206,6 +184,7 @@ if [ "$dry_run" = 1 ]; then
     echo "  bundle id $bundle_id, team '${team:-none: ad hoc, informational only}', app group $group"
     echo "  would run steps 1-17 with $probe --fake-server (domain $DOMAIN_ID), $([ "$interactive" = 1 ] && echo "asking for the manual observations" || echo "recording the manual observations as OBSERVE")"
     echo "  TextEdit in step 5: $([ "$with_apps" = 1 ] && echo "yes (--apps)" || echo "no (without --apps)")"
+    echo "  event times: $([ "$probe_event_times" = 1 ] && echo "the probe's (--event-times)" || echo "none from this probe: the gate stamps the lines when it sees them")"
     echo "  and write the report to ${out:-a new live_gate_l2.<time> dir in ${TMPDIR:-/tmp}}"
     exit 0
 fi
@@ -215,377 +194,21 @@ fi
 # report
 # ---------------------------------------------------------------------------------------------
 
-if [ -z "$out" ]; then
-    out="$(mktemp -d "${TMPDIR:-/tmp}/live_gate_l2.$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "cannot create a report directory"
-else
-    mkdir -p "$out" || die "cannot create $out"
-fi
-out="$(cd "$out" && pwd -P)"
-report="$out/report.txt"
+open_report live_gate_l2
 state_dir="$out/state"
-: > "$report"
-start_ts="$(date '+%Y-%m-%d %H:%M:%S')"
-
-say() { printf '%s\n' "$*" | tee -a "$report"; }
-attach() { { printf '\n---- %s (%s)\n' "$1" "$(basename "$2")"; if [ -s "$2" ]; then cat "$2"; else echo "(empty)"; fi; } >> "$report"; }
-
-step_names=(); step_results=()
-current_step=0
-last_step=17
-begin() { current_step="$1"; say ""; say "== Step $1: $2"; }
-result() { # PASS|FAIL|SKIP|INFO|OBSERVE <detail>
-    step_names+=("$current_step"); step_results+=("$1${2:+ - $2}")
-    say "-- Step $current_step: $1${2:+ - $2}"
-}
-note() { say "   $*"; }
-
-# answers to the L2 questions, for the summary: answer <Qn> <text>
-answers=()
-answer() { answers+=("$1|$2"); note "$1: $2"; }
-
-# ask <Q> <question>: the user's answer when run interactively, else an OBSERVE line
-ask() {
-    local q="$1" question="$2" reply=""
-    if [ "$interactive" = 1 ]; then
-        say ""
-        say ">>> $question"
-        printf '>>> your answer (Enter when done): '
-        if read -r -t "$T_PROMPT" reply < /dev/tty; then
-            echo "$reply" >> "$report"
-            answer "$q" "observed: $question -> ${reply:-(no answer)}"
-        else
-            echo >> "$report"
-            answer "$q" "OBSERVE (no answer within ${T_PROMPT}s): $question"
-        fi
-    else
-        answer "$q" "OBSERVE (not asked, not interactive): $question"
-    fi
-}
 
 say "Live Gate L2 - $(date '+%Y-%m-%d %H:%M:%S %Z')"
-say "app        $app"
-say "bundle id  $bundle_id"
-say "team       ${team:-none (ad hoc: informational only)}"
-say "app group  $group"
+say_bundle
 say "probe      $probe --fake-server --state-dir $state_dir"
 say "macOS      $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
 say "prompts    $([ "$interactive" = 1 ] && echo yes || echo "no (manual observations are OBSERVE)")"
 say "apps       $([ "$with_apps" = 1 ] && echo "TextEdit in step 5" || echo "none (no --apps)")"
 say "report     $report"
-if pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1; then
-    note "NOTE: a process of $app is running: $(pgrep -fl "$app/Contents/MacOS/" | tr '\n' ';')"
-fi
+note_app_running
 
-# ---------------------------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------------------------
-
-RC=0; LINE=""; CMD_MARK=0
-probe_pid=""; probe_out=""; probe_err=""; probe_run=0; probe_started=0; control_open=0
-user_disabled=0
-stuck=""
-domain_removed=0; root=""; alpha=""; beta=""
-removal=""; removal_attempted=0
-
-now_ms() {
-    if [ -n "${EPOCHREALTIME:-}" ]; then
-        local t="${EPOCHREALTIME/[.,]/}"
-        echo $((t / 1000))
-    else
-        perl -MTime::HiRes=time -e 'printf("%d\n", time * 1000)' 2>/dev/null || echo $(($(date +%s) * 1000))
-    fi
-}
-
-sha1_of() { # <file>: the hex SHA1, empty when unreadable
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 1 "$1" 2>/dev/null | cut -d' ' -f1
-    else
-        openssl sha1 -r "$1" 2>/dev/null | cut -d' ' -f1
-    fi
-}
-
-# field <line> <name>: the value of name=<value> in an event line (values without spaces)
-field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
-
-# run_timed <seconds> <label> <command...>: RC (124 when timed out); stdout+stderr in $out/<label>.txt
-run_timed() {
-    local secs="$1" label="$2" pid deadline
-    shift 2
-    "$@" > "$out/$label.txt" 2>&1 &
-    pid=$!
-    deadline=$((SECONDS + secs))
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$SECONDS" -ge "$deadline" ]; then
-            kill -TERM "$pid" 2>/dev/null; sleep 1; kill -KILL "$pid" 2>/dev/null
-            local i=0
-            while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do sleep 0.2; i=$((i + 1)); done
-            if kill -0 "$pid" 2>/dev/null; then stuck="$stuck $pid"; else wait "$pid" 2>/dev/null; fi
-            echo "(timed out after ${secs}s)" >> "$out/$label.txt"
-            RC=124; return
-        fi
-        sleep 0.1
-    done
-    wait "$pid"; RC=$?
-}
-
-# wait_line <file> <extended regex> <seconds> [after line n]: LINE = the first matching line after
-# line n; status 1 on timeout or when the probe exits
-wait_line() {
-    local file="$1" regex="$2" deadline=$((SECONDS + $3)) after="${4:-0}"
-    while :; do
-        LINE="$(tail -n +"$((after + 1))" "$file" 2>/dev/null | grep -m1 -E "$regex")"
-        [ -z "$LINE" ] || return 0
-        if [ -n "$probe_pid" ] && ! kill -0 "$probe_pid" 2>/dev/null; then
-            LINE="$(tail -n +"$((after + 1))" "$file" 2>/dev/null | grep -m1 -E "$regex")"
-            [ -n "$LINE" ] && return 0 || return 1
-        fi
-        [ "$SECONDS" -lt "$deadline" ] || return 1
-        sleep 0.2
-    done
-}
-lines_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
-# since <mark> <regex>: the probe's event lines after line mark matching regex
-since() { tail -n +"$(($1 + 1))" "$probe_out" 2>/dev/null | grep -E "$2"; }
-count_since() { since "$1" "$2" | grep -c . | tr -d ' '; }
-
-start_probe() {
-    probe_run=$((probe_run + 1))
-    probe_out="$out/probe-$probe_run.out"; probe_err="$out/probe-$probe_run.err"
-    local fifo="$out/control-$probe_run"
-    rm -f "$fifo"
-    mkfifo "$fifo" || { note "cannot create the control FIFO $fifo"; return 1; }
-    : > "$probe_out"
-    # the real File Provider, never the unit tests' loopback host; stdin is the control FIFO
-    env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --fake-server --state-dir "$state_dir" < "$fifo" > "$probe_out" 2> "$probe_err" &
-    probe_pid=$!
-    # opens once the probe's side is open; the probe quits at the end of its stdin
-    exec 3> "$fifo"
-    control_open=1
-    probe_started=$SECONDS
-    note "started $PROBE_NAME --fake-server (run $probe_run, pid $probe_pid)"
-}
-
-close_control() { if [ "$control_open" = 1 ]; then exec 3>&-; control_open=0; fi; }
-
-# cmd_reply <command> <regex> [seconds]: sends a control line; LINE = the reply matching regex
-cmd_reply() {
-    CMD_MARK="$(lines_of "$probe_out")"
-    # in a subshell: a write to the FIFO of a probe that died ends the subshell (SIGPIPE), not the gate
-    if [ "$control_open" = 0 ] || ! (printf '%s\n' "$1" >&3) 2>/dev/null; then
-        LINE=""; note "could not send '$1': the probe's control channel is closed"; return 1
-    fi
-    wait_line "$probe_out" "$2" "${3:-$T_CMD}" "$CMD_MARK"
-}
-
-# scan_space <space>: scan, then the SCAN_DONE of the pass that saw everything changed before
-scan_space() {
-    cmd_reply "scan $1" "^(SCAN_REQUESTED space=$1 |ERROR command scan)" || return 1
-    local n; n="$(field "$LINE" wait_for)"
-    [ -n "$n" ] || return 1
-    wait_line "$probe_out" "^SCAN_DONE space=$1 n=$n " "$T_SCAN" "$CMD_MARK" || return 1
-    case "$LINE" in *" error=None") return 0 ;; *) return 1 ;; esac
-}
-
-# server_info <space> <path>: LINE = the probe's INFO line about the fake server's item
-server_info() { cmd_reply "info $1 $2" "^(INFO space=$1 path=$2 |ERROR command info)" && [ "${LINE#INFO }" != "$LINE" ]; }
-
-# wait_ls <dir> <label> <seconds> {+name|-name}...: polls ls until every +name is listed and no
-# -name is; WAITED_MS = how long it took
-WAITED_MS=0
-wait_ls() {
-    local dir="$1" label="$2" deadline=$((SECONDS + $3)) t0 spec ok
-    shift 3
-    t0="$(now_ms)"
-    while :; do
-        run_timed "$T_LS" "$label" ls -1A "$dir"
-        ok=0
-        if [ "$RC" = 0 ]; then
-            ok=1
-            for spec in "$@"; do
-                case "$spec" in
-                    +*) grep -qxF "${spec#+}" "$out/$label.txt" || ok=0 ;;
-                    -*) grep -qxF "${spec#-}" "$out/$label.txt" && ok=0 ;;
-                esac
-            done
-        fi
-        WAITED_MS=$(($(now_ms) - t0))
-        [ "$ok" = 1 ] && return 0
-        [ "$SECONDS" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
-
-# cat_check <path> <expected sha1> <label>: RC of cat; status 0 when the bytes match
-cat_check() {
-    run_timed "$T_CAT" "$3" sh -c 'cat "$1" > "$2"' sh "$1" "$out/$3.bytes"
-    local rc="$RC" got
-    got="$(sha1_of "$out/$3.bytes")"
-    RC="$rc"
-    [ "$rc" = 0 ] && [ -n "$2" ] && [ "$got" = "$2" ]
-}
-
-# quit_probe: the quit command, the end of stdin, then SIGTERM, then SIGKILL; status 0 when it
-# exited with 0 on quit within T_EXIT
-quit_probe() {
-    [ -n "$probe_pid" ] || return 0
-    local pid="$probe_pid" deadline=$((SECONDS + T_EXIT)) status
-    if ! kill -0 "$pid" 2>/dev/null; then
-        probe_pid=""; close_control
-        wait "$pid" 2>/dev/null; status=$?
-        note "the probe (pid $pid) had already exited with status $status"
-        return 1
-    fi
-    [ "$control_open" = 1 ] && (printf 'quit\n' >&3) 2>/dev/null
-    close_control
-    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
-    probe_pid=""
-    if kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null
-        deadline=$((SECONDS + T_EXIT))
-        while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
-        if kill -0 "$pid" 2>/dev/null; then
-            kill -KILL "$pid" 2>/dev/null
-            note "the probe (pid $pid) ignored quit and SIGTERM: killed"
-            sleep 0.5; kill -0 "$pid" 2>/dev/null && stuck="$stuck $pid" || wait "$pid" 2>/dev/null
-            return 1
-        fi
-        wait "$pid" 2>/dev/null; status=$?
-        note "the probe (pid $pid) ignored quit for ${T_EXIT}s, exited with $status after SIGTERM"
-        return 1
-    fi
-    wait "$pid" 2>/dev/null; status=$?
-    note "the probe (pid $pid) exited with status $status after quit"
-    [ "$status" = 0 ]
-}
-
-pending_adds() {
-    local f
-    for f in "$out"/probe-*.out; do
-        [ -f "$f" ] || continue
-        grep -qE '^(DOMAIN_ADDED$|ERROR adding the domain)' "$f" || printf '%s ' "$(basename "$f" .out)"
-    done
-}
-
-# remove_domain <label>: owncloud-fpprobe --fake-server --remove, until DOMAIN_REMOVED, at most 3 tries.
-# Sets removal and domain_removed (1 for removed or absent); status 0 when the domain is confirmed
-# gone: DOMAIN_REMOVED, or absent (never found, and no addDomain can still be pending). Unlike L0,
-# where only DOMAIN_REMOVED counts, an absent domain is a success here, as it is for the cleanup.
-remove_domain() {
-    local label="$1" try=0 last="" pause pending
-    for pause in 0 $REMOVE_RETRY_WAITS; do
-        if [ "$pause" -gt 0 ]; then
-            note "waiting ${pause}s before trying --remove again (an addDomain may still be in flight)"
-            sleep "$pause"
-        fi
-        try=$((try + 1))
-        run_timed "$T_REMOVE" "$label-$try" env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --fake-server --remove
-        attach "$PROBE_NAME --fake-server --remove, try $try (exit $RC)" "$out/$label-$try.txt"
-        if [ "$RC" = 0 ] && grep -q '^DOMAIN_REMOVED$' "$out/$label-$try.txt"; then
-            last=removed; note "--remove try $try: DOMAIN_REMOVED"; break
-        elif [ "$RC" = 0 ] && grep -q '^DOMAIN_NOT_FOUND$' "$out/$label-$try.txt"; then
-            last=not-found; note "--remove try $try: DOMAIN_NOT_FOUND"
-        else
-            last=error; note "--remove try $try failed (exit $RC): $(tail -1 "$out/$label-$try.txt" 2>/dev/null)"
-        fi
-    done
-    removal_attempted=1
-    case "$last" in
-        removed) removal=removed; domain_removed=1; return 0 ;;
-        not-found)
-            pending="$(pending_adds)"; pending="${pending% }"
-            if [ -z "$pending" ]; then
-                removal=absent; domain_removed=1
-                note "not found in $try tries; every addDomain had reported, so none is pending: the domain is absent"
-                return 0
-            else
-                removal=uncertain
-                note "not found in $try tries, but the addDomain of $pending never reported: it may still register the domain"
-            fi
-            ;;
-        *) removal=failed ;;
-    esac
-    return 1
-}
-
-removal_report() {
-    case "$removal" in
-        removed) note "domain $DOMAIN_ID: removed" ;;
-        absent) note "domain $DOMAIN_ID: absent (never found by --remove, no add pending)" ;;
-        *)
-            note "CLEANUP FAILED: domain $DOMAIN_ID is not confirmed gone (${removal:-no --remove ran})"
-            note "  check: ls ~/Library/CloudStorage (an entry for \"Probe Fake\"), or fileproviderctl dump"
-            note "  then:  '$probe' --fake-server --remove   (until it prints DOMAIN_REMOVED or DOMAIN_NOT_FOUND)"
-            ;;
-    esac
-}
-
-check() { # <description> <0|1>: one sub-check of a step; sets step_ok=0 on failure
-    if [ "$2" = 0 ]; then note "ok   $1"; else note "FAIL $1"; step_ok=0; fi
-}
-
-running() { [ -n "$probe_pid" ] && kill -0 "$probe_pid" 2>/dev/null; }
-
-# ---------------------------------------------------------------------------------------------
-# finish: always runs, also on failure and Ctrl-C
-# ---------------------------------------------------------------------------------------------
-
-finished=0
-finish() {
-    [ "$finished" = 0 ] || return
-    finished=1
-    trap - INT TERM EXIT
-    say ""
-    say "== Cleanup"
-    if [ -n "$probe_pid" ]; then quit_probe; fi
-    close_control
-    if [ "$removal_attempted" = 0 ]; then
-        remove_domain cleanup-remove
-    else
-        note "removal already tried in step 17"
-    fi
-    removal_report
-    if [ -n "$stuck" ]; then
-        note "WARNING: processes that ignored SIGKILL (blocked on the File Provider):$stuck"
-        note "         $(ps -o pid=,stat=,command= -p "$(echo $stuck | tr ' ' ',')" 2>/dev/null | tr '\n' ';')"
-    fi
-
-    say ""
-    say "== Logs"
-    local predicate='subsystem CONTAINS[c] "fileprovider" OR process == "FileProviderExt" OR process == "fileproviderd" OR process == "'"$PROBE_NAME"'"'
-    run_timed "$T_LOG" log-fileprovider log show --info --style compact --start "$start_ts" --predicate "$predicate"
-    note "File Provider log since $start_ts: $out/log-fileprovider.txt ($(lines_of "$out/log-fileprovider.txt") lines, log show exit $RC)"
-    local tcc='subsystem == "com.apple.TCC" AND (eventMessage CONTAINS[c] "'"$bundle_id"'" OR eventMessage CONTAINS[c] "'"$PROBE_NAME"'" OR eventMessage CONTAINS[c] "fileprovider" OR eventMessage CONTAINS[c] "CloudStorage")'
-    run_timed "$T_LOG" log-tcc log show --info --style compact --start "$start_ts" --predicate "$tcc"
-    note "TCC log: $out/log-tcc.txt ($(lines_of "$out/log-tcc.txt") lines, log show exit $RC)"
-    local prompts; prompts="$(grep -iE 'prompt|AUTHREQ' "$out/log-tcc.txt" 2>/dev/null | head -20)"
-    if [ -n "$prompts" ]; then note "TCC prompt lines:"; printf '%s\n' "$prompts" | sed 's/^/     /' | tee -a "$report"; else note "no TCC prompt in the log"; fi
-    note "extension errors (FileProviderExt, first 20):"
-    grep -E 'FileProviderExt' "$out/log-fileprovider.txt" 2>/dev/null | grep -iE 'error|fail|denied|refus|invalid' | head -20 | sed 's/^/     /' | tee -a "$report"
-    note "the disconnect reason in the system's log (first 5):"
-    grep -iE 'not running|disconnect' "$out/log-fileprovider.txt" 2>/dev/null | grep -iE 'owncloud|fpprobe|reason' | head -5 | sed 's/^/     /' | tee -a "$report"
-
-    say ""
-    say "== Registration, user switch, dial routes and bell (probe stderr)"
-    local f
-    for f in "$out"/probe-*.err; do
-        [ -f "$f" ] || continue
-        note "$(basename "$f"):"
-        grep -E 'Registering the File Provider extension|pluginkit -a|lsregister -f|No File Provider extension at|registering the app and its extension again|Adding the domain failed|is switched (on|off)|Got a connection to the extension through|Dialling the extension|rang the bell|Connecting to the extension failed|code signature is not checked|Connected to the extension|stalled for' "$f" \
-            | sed 's/^/     /' | tee -a "$report"
-    done
-
-    for f in "$out"/probe-*.out "$out"/probe-*.err; do [ -f "$f" ] && attach "probe output" "$f"; done
-
-    say ""
-    say "== L2 answers"
-    local q a
-    for q in Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14; do
-        local any=0
-        for a in "${answers[@]+"${answers[@]}"}"; do
-            if [ "${a%%|*}" = "$q" ]; then say "$q: ${a#*|}"; any=1; fi
-        done
-        [ "$any" = 1 ] || say "$q: (no answer: its step did not run)"
-    done
+# the answers to Q1-Q14 and the checklist for oCIS, before the summary (live_gate_lib.sh's finish)
+finish_extra() {
+    answers_report "L2 answers" Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14
 
     say ""
     say "== By hand against oCIS (the installed app, an account on the local oCIS with virtual files)"
@@ -599,29 +222,10 @@ finish() {
     say "Q1, Q2, Q5: once on oCIS too: Finder create/edit/rename/move/delete reach the web UI; an edit in the web UI and"
     say "     one in Finder while the app is offline leave a conflict copy; deleting a file changed in the web UI brings"
     say "     the server version back."
-
-    say ""
-    say "== Summary"
-    local i failed=0
-    for i in "${!step_names[@]}"; do
-        say "Step ${step_names[$i]}: ${step_results[$i]}"
-        case "${step_results[$i]}" in FAIL*) failed=$((failed + 1)) ;; esac
-    done
-    if [ "${#step_names[@]}" -lt "$last_step" ]; then
-        say "(interrupted after step $current_step)"; failed=$((failed + 1))
-    fi
-    if [ "$domain_removed" = 0 ]; then say "CLEANUP FAILED: domain $DOMAIN_ID is not confirmed gone (${removal:-no --remove ran}; see Cleanup)"; failed=$((failed + 1)); fi
-    say "Domain $DOMAIN_ID: ${removal:-not removed (no --remove ran)}"
-    say "Live Gate L2: $([ "$failed" = 0 ] && echo PASS || echo "FAIL ($failed)")"
-    say "Exit status: $failed (0 pass; 1..99 failures; 100 is reserved for usage/guard errors)"
-    say "Report: $report"
-    exit "$failed"
 }
+
 trap 'say ""; say "Interrupted"; finish' INT TERM
 trap finish EXIT
-
-# skip_rest <from> <reason>: SKIP every step from <from> to 16
-skip_rest() { local s; for s in $(seq "$1" 16); do begin "$s" "skipped"; result SKIP "$2"; done; }
 
 # ---------------------------------------------------------------------------------------------
 # step 1: start
@@ -700,35 +304,23 @@ local_write() {
     [ "$RC" = 0 ]
 }
 
-# wait_server <seconds> <space> <path> <regex>: polls info until its reply matches regex (e.g. ' uploaded=<sha>$',
-# '^ERROR command info: no ' for gone); WAITED_MS; LINE = the last reply
-wait_server() {
-    local deadline=$((SECONDS + $1)) space="$2" path="$3" regex="$4" t0
-    t0="$(now_ms)"
-    while :; do
-        cmd_reply "info $space $path" "^(INFO space=$space |ERROR command info)" || { WAITED_MS=$(($(now_ms) - t0)); return 1; }
-        WAITED_MS=$(($(now_ms) - t0))
-        printf '%s\n' "$LINE" | grep -qE -- "$regex" && return 0
-        [ "$SECONDS" -lt "$deadline" ] || return 1
-        sleep 0.5
-    done
-}
-GONE='^ERROR command info: no '
+# with_ids: LIST entries on stdin, each with an id: an older probe's entry (<d|f>/<size>/<sha1>/<uploaded>/<name>) gets "-"
+with_ids() { awk -F/ 'NF == 5 { print $1 "/" $2 "/" $3 "/" $4 "/-/" $5; next } { print }'; }
 
-# server_entries <space> <dir> <label>: the server's directory, one entry a line (<d|f>/<size>/<sha1>/<uploaded>/<name>)
+# server_entries <space> <dir> <label>: the server's directory, one entry a line (<d|f>/<size>/<sha1>/<uploaded>/<id>/<name>)
 # in $out/<label>.entries; status 1 when the probe didn't list it
 server_entries() {
     : > "$out/$3.entries"
     cmd_reply "list $1 $2" "^(LIST space=$1 |ERROR command list)" || return 1
     [ "${LINE#LIST }" != "$LINE" ] || return 1
     local entries="${LINE#* entries=}"
-    [ -z "$entries" ] || printf '%s\n' "$entries" | tr '|' '\n' > "$out/$3.entries"
+    [ -z "$entries" ] || printf '%s\n' "$entries" | tr '|' '\n' | with_ids > "$out/$3.entries"
 }
 # entry_names <label>: the names of server_entries' entries
-entry_names() { cut -d/ -f5- "$out/$1.entries" 2>/dev/null; }
+entry_names() { cut -d/ -f6- "$out/$1.entries" 2>/dev/null; }
 # entry_with_bytes <label> <sha1> [except name]: the first file name whose uploaded or served bytes have that SHA1
 entry_with_bytes() {
-    awk -F/ -v sha="$2" -v except="${3:-}" '$1 == "f" { name = $0; sub(/^([^\/]*\/){4}/, "", name); if (name != except && ($3 == sha || $4 == sha)) { print name; exit } }' "$out/$1.entries" 2>/dev/null
+    awk -F/ -v sha="$2" -v except="${3:-}" '$1 == "f" { name = $0; sub(/^([^\/]*\/){5}/, "", name); if (name != except && ($3 == sha || $4 == sha)) { print name; exit } }' "$out/$1.entries" 2>/dev/null
 }
 
 # write_calls <mark> [regex]: the CREATE, MODIFY and DELETE events after mark (matching regex)
@@ -751,8 +343,9 @@ settle() {
 }
 
 # watch_calls <mark> <regex> <seconds> <label>: watches the probe's events after mark for that long and time-stamps each
-# line matching regex when the gate sees it (the probe prints no times; the gate looks every WATCH_POLL s):
-# $out/<label>.times, one line per call, the ms since the watch began
+# line matching regex: $out/<label>.times, one line per call, the ms since the watch began. The times are the probe's
+# own (probe_times, --event-times: when it printed the line; a call before the watch is negative); a probe without
+# them is time-stamped when the gate sees the line (it looks every WATCH_POLL s)
 watch_calls() {
     local mark="$1" regex="$2" deadline=$((SECONDS + $3)) times="$out/$4.times" t0 seen=0 n
     t0="$(now_ms)"
@@ -760,9 +353,15 @@ watch_calls() {
     while :; do
         n="$(count_since "$mark" "$regex")"
         while [ "$seen" -lt "$n" ]; do echo $(($(now_ms) - t0)) >> "$times"; seen=$((seen + 1)); done
-        [ "$SECONDS" -lt "$deadline" ] || return 0
+        [ "$SECONDS" -lt "$deadline" ] || break
         sleep "$WATCH_POLL"
     done
+    # line n of probe_times is line n of probe_out (the probe prints one line per event to both)
+    if [ -n "$probe_times" ] && [ -s "$probe_times" ]; then
+        tail -n +"$((mark + 1))" "$probe_times" | RE="$regex" awk -v t0="$t0" -v end="$(now_ms)" '
+            { ms = $1; line = substr($0, length($1) + 2) }
+            line ~ ENVIRON["RE"] && ms <= end { print ms - t0 }' > "$times"
+    fi
 }
 
 # call_rate <times file>: RATE = what the times of watch_calls say; status 0 when at most QUOTA_MAX_PER_MIN calls fall in
@@ -788,21 +387,23 @@ call_rate() {
         }' "$1")"
 }
 
-# server_ids <label>: "<name> <id>" of each entry of server_entries' <label> (in Alpha/l2) whose name has no blank (the
-# probe's info takes none), in $out/<label>.ids
+# server_ids <label>: "<name> <id>" of each entry of server_entries' <label> (in Alpha/l2), in $out/<label>.ids: the id of
+# the listing; an older probe's listing has none, then info's, for the names without a blank (info takes none)
 server_ids() {
-    local name
+    local id name
     : > "$out/$1.ids"
-    while IFS= read -r name; do
-        case "$name" in ''|*[[:space:]]*) continue ;; esac
+    while IFS=/ read -r _ _ _ _ id name; do
+        [ -n "$name" ] || continue
+        if [ "$id" != - ]; then printf '%s %s\n' "$name" "$id" >> "$out/$1.ids"; continue; fi
+        case "$name" in *[[:space:]]*) continue ;; esac
         server_info alpha "l2/$name" && printf '%s %s\n' "$name" "$(field "$LINE" id)" >> "$out/$1.ids"
-    done < <(entry_names "$1")
+    done < "$out/$1.entries"
 }
 
 # changed_entries <before> <after>: the entries of server_entries' <before> that <after> lacks (by type, size, served bytes
 # and name), then the "<name> <id>" lines of server_ids' <before> that <after> lacks: items renamed, replaced or changed
 changed_entries() {
-    local strip='{ name = $0; sub(/^([^\/]*\/){4}/, "", name); print $1 "/" $2 "/" $3 "/" name }'
+    local strip='{ name = $0; sub(/^([^\/]*\/){5}/, "", name); print $1 "/" $2 "/" $3 "/" name }'
     awk -F/ "$strip" "$out/$2.entries" 2>/dev/null | sort > "$out/$2.cmp"
     awk -F/ "$strip" "$out/$1.entries" 2>/dev/null | sort | comm -23 - "$out/$2.cmp"
     sort "$out/$2.ids" 2>/dev/null > "$out/$2.ids.cmp"
@@ -1069,7 +670,7 @@ content q4-quota 100 q
 # only the PUT, as a full quota does: the listing before it is answered as usual
 cmd_reply "fail alpha l2/quota.bin 507 PUT" '^(FAIL |ERROR command )'; check "the server answers 507 to a PUT of l2/quota.bin: $LINE" "$([ "${LINE#FAIL }" != "$LINE" ]; echo $?)"
 local_write q4-quota "create l2/quota.bin" cp "$CONTENT" "$l2/quota.bin"
-# ruling 6b: the system retries a refused upload by itself; its calls, time-stamped as they arrive, for a minute
+# ruling 6b: the system retries a refused upload by itself; its calls, time-stamped, for a minute
 watch_calls "$mark6b" '^CREATE .* name=quota\.bin ' "$T_QUOTA_WATCH" q4-quota
 ds_calls="$(write_calls "$mark6b" '^CREATE .* name=\.DS_Store ')"
 note ".DS_Store: $(printf '%s\n' "$ds_calls" | grep -c . | tr -d ' ') createItem call(s): $(printf '%s\n' "$ds_calls" | sed 's/.* error=//' | tr '\n' ' ') (none: the system kept it local by itself)"

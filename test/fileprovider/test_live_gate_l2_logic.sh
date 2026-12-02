@@ -3,8 +3,9 @@
 # SPDX-FileCopyrightText: 2026 ownCloud GmbH
 #
 # The logic of test/fileprovider/live_gate_l2.sh, without an app, a probe or a File Provider: as
-# test_live_gate_l1_logic.sh, the gate's own functions and step blocks are cut out of the script and
-# run against a fake probe, a shell script that answers the control commands from a table of rules.
+# test_live_gate_l1_logic.sh, the gate's own functions and step blocks are cut out of the script, after the
+# definitions of the gates' library live_gate_lib.sh next to it, and run against a fake probe, a shell
+# script that answers the control commands from a table of rules.
 #
 # What it covers:
 #   - the parts shared with L1 that L2 numbers differently: skip_rest (steps 2-16), finish (17 steps,
@@ -13,13 +14,15 @@
 #     the extension (the action ids, the marker of the L2 commands) are theirs
 #   - the guard's L2 checks: a probe without the L2 commands, an extension without the pin action
 #   - step 1: the Space paths must be inside the domain root (the gate writes and deletes under them)
-#   - the helpers of the write steps: content, wait_server (polling the probe), server_entries,
-#     entry_names and entry_with_bytes (names with spaces), settle (failed writes, ExcludedFromSync is
+#   - the helpers of the write steps: content, wait_server (polling the probe), server_entries (with the
+#     ids of the listing, and an older probe's listing without them), entry_names and entry_with_bytes
+#     (names with spaces), settle (failed writes, ExcludedFromSync is
 #     none, writes while idle), materialized_has and wait_materialized; step 5 settles before it asks
 #   - step 2: a domain that refuses the folder is read-only and steps 3-8 are skipped
 #   - step 4 (Q2): the conflict copy found by its bytes, the mode (app-made or VersionConflict), no copy
 #   - step 6 (Q4): the collision (ruling 6a: the server's items keep name, id and bytes, one new item, no
-#     FilenameCollision, both files locally), .DS_Store, the quota (ruling 6b: call_rate, watch_calls)
+#     FilenameCollision, both files locally; the ids from the listing, names with blanks too), .DS_Store, the
+#     quota (ruling 6b: call_rate, watch_calls with the probe's times and without)
 #   - step 7 (Q5): DeletionRejected passes, a deletion that went through fails, a deletion never held
 #   - step 10 (Q8): the extension's plist, and the pin replies Unsupported, NotPermitted, None, nothing
 #
@@ -34,6 +37,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 gate="${1:-$here/live_gate_l2.sh}"
 source_root="$(cd "$here/../.." && pwd -P)"
 [ -f "$gate" ] || { echo "no gate script at $gate" >&2; exit 100; }
+# the library the gate sources, next to it
+lib="$(cd "$(dirname "$gate")" && pwd -P)/live_gate_lib.sh"
+[ -f "$lib" ] || { echo "no gate library at $lib" >&2; exit 100; }
 work="$(mktemp -d "${TMPDIR:-/tmp}/oc-l2-logic.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
 
@@ -60,10 +66,11 @@ assert_not_contains() { case "$2" in *"$3"*) fail "$1" "must not contain '$3', g
 # cutting the gate apart (as test_live_gate_l1_logic.sh)
 # ---------------------------------------------------------------------------------------------
 
+# fn <name>: the function, in the library or the gate (the gate's comes last and wins)
 fn() {
     awk -v n="$1" '
         !on && index($0, n "() {") == 1 { print; if ($0 ~ /\}[[:space:]]*$/ && $0 !~ /\{[[:space:]]*(#.*)?$/) { next } on = 1; next }
-        on { print; if ($0 == "}") on = 0 }' "$gate"
+        on { print; if ($0 == "}") on = 0 }' "$lib" "$gate"
 }
 rng() {
     S="$1" E="$2" I="${3:-}" awk '
@@ -84,25 +91,24 @@ step_block() {
     esac
 }
 
+# the library (definitions and the run's state only), then the gate's constants and its own functions
 build_prelude() {
     {
         echo 'set -uo pipefail'
-        rng '^PB=' '^LOOP_THRESHOLD=' incl
-        fn die
-        rng '^step_names=\(\)' '^last_step=' incl
-        for f in say attach begin result note; do fn "$f"; done
-        echo 'answers=()'
-        fn answer; fn ask
-        echo 'finished=0'
-        rng '^RC=0; LINE=""' '^removal=""; removal_attempted=0' incl
-        for f in now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control cmd_reply scan_space server_info wait_ls cat_check \
-            quit_probe pending_adds remove_domain removal_report check running finish skip_rest \
-            content local_write wait_server server_entries entry_names entry_with_bytes write_calls failed_writes settle watch_calls call_rate \
-            server_ids changed_entries materialized_has wait_materialized dataless unlisted_folder; do
+        cat "$lib"
+        rng '^GATE=' '^LOOP_THRESHOLD=' incl
+        for f in say attach begin result note answer ask now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control \
+            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running finish \
+            skip_rest answers_report; do
+            if [ -z "$(fn "$f")" ]; then echo "neither the gate nor its library has a function $f(): this test needs updating" >&2; exit 100; fi
+        done
+        # the gate's own
+        for f in finish_extra content local_write with_ids server_entries entry_names entry_with_bytes write_calls failed_writes settle watch_calls \
+            call_rate server_ids changed_entries materialized_has wait_materialized dataless unlisted_folder; do
             if [ -z "$(fn "$f")" ]; then echo "the gate has no function $f(): this test needs updating" >&2; exit 100; fi
             fn "$f"
         done
-        grep -E '^(GONE|CONTENT=|IDLE_WRITES=|RATE=)' "$gate"
+        grep -E '^(CONTENT=|IDLE_WRITES=|RATE=)' "$gate"
     } > "$work/prelude.sh"
     # scaled down, as in the L1 test: a timeout n waits n-1 to n seconds, so n >= 2 for anything the fake probe does
     cat >> "$work/prelude.sh" <<'EOF'
@@ -214,7 +220,7 @@ test_guard() {
     /usr/libexec/PlistBuddy -c 'Add :NSExtension:NSExtensionFileProviderActions array' -c 'Add :NSExtension:NSExtensionFileProviderActions:0 dict' \
         -c 'Add :NSExtension:NSExtensionFileProviderActions:0:NSExtensionFileProviderActionIdentifier string com.owncloud.fileprovider.action.pin' "$d/new.plist" >/dev/null
     guard() { # <probe file> <plist>
-        OUT="$(bash -c "$(rng '^PB=' '^PIN_ACTION=' incl; fn die)
+        OUT="$(bash -c "$(cat "$lib"; rng '^GATE=' '^PIN_ACTION=' incl)
 probe='$1'; appex='$d/appex'; mkdir -p \"\$appex/Contents\"; cp '$2' \"\$appex/Contents/Info.plist\"
 $probe_line
 $ext_line
@@ -239,13 +245,21 @@ test_helpers() {
     section "helpers: content, server_entries, entry_with_bytes"
     runcase helpers-entries <<'EOF'
 content t 5 x; echo "SHA=$SHA BYTES=$(cat "$CONTENT")"
-LINE='LIST space=alpha path=l2 count=3 entries=f/250/abc/def/conflict.txt|f/250/def/def/conflict (conflicted copy 2026-12-01 101010).txt|d/0/-/-/sub dir'
+LINE='LIST space=alpha path=l2 count=3 entries=f/250/abc/def/fpC/conflict.txt|f/250/def/def/7a9/conflict (conflicted copy 2026-12-01 101010).txt|d/0/-/-/fpD/sub dir'
 cmd_reply() { return 0; }
 server_entries alpha l2 e; echo "STATUS=$?"
 printf 'NAME=[%s]\n' "$(entry_names e | tr '\n' '|')"
 printf 'COPY=[%s]\n' "$(entry_with_bytes e def conflict.txt)"
 printf 'SERVED=[%s]\n' "$(entry_with_bytes e abc)"
 printf 'NONE=[%s]\n' "$(entry_with_bytes e 999)"
+server_info() { echo "INFO CALLED for a listing with ids: $2"; return 1; }
+server_ids e; printf 'IDS=[%s]\n' "$(tr '\n' '|' < "$out/e.ids")"
+# an older probe: no ids in the listing; info gives them, for the names without a blank
+LINE='LIST space=alpha path=l2 count=2 entries=f/250/abc/def/conflict.txt|f/250/def/def/conflict (copy).txt'
+server_entries alpha l2 old; printf 'OLD=[%s]\n' "$(tr '\n' '|' < "$out/old.entries")"
+printf 'OLDNAME=[%s]\n' "$(entry_names old | tr '\n' '|')"
+server_info() { LINE="INFO space=alpha path=$2 type=file size=1 sha1=x id=info-${2#l2/} etag=e"; echo "INFO CALLED $2"; return 0; }
+server_ids old; printf 'OLDIDS=[%s]\n' "$(tr '\n' '|' < "$out/old.ids")"
 LINE='LIST space=alpha path=empty count=0 entries='
 server_entries alpha empty e2; printf 'EMPTY=%s [%s]\n' "$?" "$(entry_names e2)"
 LINE='ERROR command list: no directory alpha/x'
@@ -254,6 +268,13 @@ EOF
     assert_line "content: the bytes and their SHA1" "SHA=$(printf xxxxx | shasum -a 1 | cut -d' ' -f1) BYTES=xxxxx"
     assert_line "server_entries succeeds on LIST" "STATUS=0"
     assert_line "names with spaces and parentheses survive" "NAME=[conflict.txt|conflict (conflicted copy 2026-12-01 101010).txt|sub dir|]"
+    assert_line "the ids come from the listing, names with blanks too" "IDS=[conflict.txt fpC|conflict (conflicted copy 2026-12-01 101010).txt 7a9|sub dir fpD|]"
+    assert_no_line "... without an info call" "INFO CALLED for a listing with ids"
+    assert_line "an older probe's listing gets '-' for the id" "OLD=[f/250/abc/def/-/conflict.txt|f/250/def/def/-/conflict (copy).txt|]"
+    assert_line "... its names survive" "OLDNAME=[conflict.txt|conflict (copy).txt|]"
+    assert_line "... the ids from info, for the names without a blank" "OLDIDS=[conflict.txt info-conflict.txt|]"
+    assert_line "... info is asked for that name" "INFO CALLED l2/conflict.txt"
+    assert_no_line "... and never for a name with a blank" "INFO CALLED l2/conflict (copy).txt"
     assert_line "the copy is found by its uploaded bytes, the original excepted" "COPY=[conflict (conflicted copy 2026-12-01 101010).txt]"
     assert_line "... or by its served bytes" "SERVED=[conflict.txt]"
     assert_line "no entry with other bytes" "NONE=[]"
@@ -422,7 +443,7 @@ $STUBS
 content q2-local 250 L; local_sha="\$SHA"; content q2-server 300 S; server_sha="\$SHA"
 wait_server() { LINE="INFO space=alpha path=l2/conflict.txt type=file size=300 sha1=\$server_sha id=CID etag=e"; return 0; }
 cmd_reply() { case "\$1" in edit*) LINE="CHANGED edit alpha/l2/conflict.txt"; printf '%s\n' $3 >> "\$probe_out" ;; esac; return 0; }
-server_entries() { printf '%s\n' $2 | sed "s/LOCAL/\$local_sha/g; s/SERVER/\$server_sha/g" > "\$out/\$3.entries"; }
+server_entries() { printf '%s\n' $2 | sed "s/LOCAL/\$local_sha/g; s/SERVER/\$server_sha/g" | with_ids > "\$out/\$3.entries"; }
 step_ok=1
 $(step_block 4)
 printf 'ANSWER: %s\n' "\${answers[@]}"
@@ -524,7 +545,7 @@ $STUBS
 $SAFE
 local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; [ "\$label" != q3-rename ] || { [ -z '${5:-}' ] || printf '%s\n' '${5:-}' >> "\$probe_out"; }; return \$RC; }
 wait_server() { WAITED_MS=1; LINE="INFO space=alpha path=\$3 type=file size=1 sha1=x id=DOC etag=e"; case "\$4" in *" sha1="*) [ "$2" = 1 ];; *) return 0;; esac; }
-server_entries() { printf '%s\n' $3 > "\$out/\$3.entries"; }
+server_entries() { printf '%s\n' $3 | with_ids > "\$out/\$3.entries"; }
 step_ok=1
 $(step_block 5)
 printf 'ANSWER: %s\n' "\${answers[@]}"
@@ -559,22 +580,30 @@ test_step6() {
     section "step 6 (Q4): collision, .DS_Store, the quota (507 on the PUT only)"
     # step6 <name> <quota events> <.DS_Store events> <entries of Alpha/l2 after the create> <.DS_Store on the server: 1|0>
     #       <quota.bin on the server: 1|0> [<clash.txt events>] [<names whose id differs after the create>]
-    # Before the create the server has BEFORE (the server's clash.txt and an older file); ids are "id-<name>".
+    # Before the create the server has BEFORE (the server's clash.txt S1 and an older file O1, plus BEFORE_EXTRA; entries
+    # with ids, as the probe lists them); with OLD_LIST=1 the entries have no ids (an older probe) and info answers
+    # "id-<name>", or "new-<name>" after the create for the names in the 8th argument.
     step6() {
         runcase "s6-$1" <<EOF
 alpha="\$CASE_DIR/alpha"; l2="\$alpha/l2"; mkdir -p "\$l2"; T_SYNC=2
 probe_out="\$out/probe.out"; : > "\$probe_out"; : > "\$CASE_DIR/cmds"
 $STUBS
 $SAFE
-# server_ids reads the entry names; ask never reads here (not interactive)
+# server_ids reads the entries; ask never reads here (not interactive)
 read() { builtin read "\$@"; }
 cmd_reply() { printf '%s\n' "\$1" >> "\$CASE_DIR/cmds"; case "\$1" in add*) LINE="CHANGED \$1" ;; fail*) LINE="FAIL x" ;; *) LINE="" ;; esac; return 0; }
 local_write() { local label="\$1"; shift 2; "\$@" > /dev/null 2>&1; RC=\$?; case "\$label" in q4-create) touch "\$CASE_DIR/created"; printf '%s\n' ${7:-} >> "\$probe_out" ;; q4-dsstore) printf '%s\n' $3 >> "\$probe_out" ;; q4-quota) printf '%s\n' $2 >> "\$probe_out" ;; esac; return \$RC; }
 wait_server() { WAITED_MS=1; if [ "\$4" = "\$GONE" ]; then case "\$3" in l2/.DS_Store) [ "$5" = 0 ] ;; l2/quota.bin) [ "$6" = 0 ] ;; *) return 0 ;; esac; else return 0; fi; }
-server_entries() { printf '%s\n' "server_entries \$3" >> "\$CASE_DIR/cmds"; if [ -e "\$CASE_DIR/created" ]; then printf '%s\n' $4; else printf '%s\n' "\$BEFORE"; fi | sed "s/LOCAL/\${local_clash_sha:-}/g" > "\$out/\$3.entries"; }
+server_entries() { printf '%s\n' "server_entries \$3" >> "\$CASE_DIR/cmds"; if [ -e "\$CASE_DIR/created" ]; then printf '%s\n' $4; else printf '%s\n' "\$BEFORE"; fi | sed "s/LOCAL/\${local_clash_sha:-}/g" | with_ids > "\$out/\$3.entries"; }
 server_info() { printf '%s\n' "info alpha \$2" >> "\$CASE_DIR/cmds"; local name="\${2#l2/}" id; id="id-\$name"; if [ -e "\$CASE_DIR/created" ]; then case " ${8:-} " in *" \$name "*) id="new-\$name" ;; esac; fi; LINE="INFO space=alpha path=\$2 type=file size=1 sha1=x id=\$id etag=e"; return 0; }
+if [ "${OLD_LIST:-0}" = 1 ]; then
 BEFORE='f/100/S/-/clash.txt
 f/300/O/-/older.txt'
+else
+BEFORE='f/100/S/-/S1/clash.txt
+f/300/O/-/O1/older.txt${BEFORE_EXTRA:+
+$BEFORE_EXTRA}'
+fi
 step_ok=1
 $(step_block 6)
 sed 's/^/CMD: /' "\$CASE_DIR/cmds"
@@ -584,7 +613,7 @@ EOF
     local quota4 quota7
     quota4="$(for i in 1 2 3 4; do printf "'CREATE parent=p name=quota.bin error=InsufficientQuota' "; done)"
     quota7="$(for i in 1 2 3 4 5 6 7; do printf "'CREATE parent=p name=quota.bin error=InsufficientQuota' "; done)"
-    local copy="'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/300/O/-/older.txt'"
+    local copy="'f/100/S/-/S1/clash.txt' 'f/120/LOCAL/LOCAL/N1/clash (conflicted copy).txt' 'f/300/O/-/O1/older.txt'"
     local created="'CREATE parent=p name=clash.txt fields=5c7 error=None'"
     step6 clean "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
     assert_line "all as it should be: PASS" "-- Step 6: PASS"
@@ -600,22 +629,34 @@ EOF
     assert_eq "... after the one that set it" "507 PUT|off" "$(printf '%s\n' "$OUT" | sed -n 's/^CMD: fail alpha l2\/quota\.bin \(.*\)$/\1/p' | paste -sd '|' -)"
     assert_eq "the server is listed before the create, then after it" "q4-before|q4-after" \
         "$(printf '%s\n' "$OUT" | sed -nE 's/^CMD: server_entries (q4-before|q4-after)$/\1/p' | paste -sd '|' -)"
-    assert_eq "the ids are asked before and after the create, of the names without blanks" "4" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/(clash|older)\.txt$')"
+    assert_eq "the ids come from the listing: no info call for them" "0" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/(clash|older)')"
+    # an older probe's listing has no ids: info gives them, for the names without blanks
+    OLD_LIST=1 step6 old-probe "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/300/O/-/older.txt'" 0 0 "$created"
+    assert_line "an older probe's listing: PASS all the same" "-- Step 6: PASS"
+    assert_eq "... the ids are asked before and after the create, of the names without blanks" "4" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/(clash|older)\.txt$')"
     assert_eq "... never of a name with blanks (the probe's info takes none)" "0" "$(printf '%s\n' "$OUT" | grep -cE '^CMD: info alpha l2/clash \(')"
-    step6 collision-lost "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/300/O/-/older.txt'" 0 0 "$created"
+    OLD_LIST=1 step6 old-probe-id-changed "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/300/O/-/older.txt'" 0 0 "$created" "clash.txt"
+    assert_line "an older probe, the server's clash.txt replaced: FAIL" "-- Step 6: FAIL"
+    assert_line "... naming it with info's ids" "(changed: clash.txt id-clash.txt;)"
+    step6 collision-lost "$quota_ok" "$ds_ok" "'f/100/S/-/S1/clash.txt' 'f/300/O/-/O1/older.txt'" 0 0 "$created"
     assert_line "the local clash.txt never reached the server: FAIL" "-- Step 6: FAIL"
     # L2 run 1: the system renamed the server's file ("clash 2.txt") and created the local one under the name
-    step6 server-renamed "$quota_ok" "$ds_ok" "'f/100/S/-/clash 2.txt' 'f/120/LOCAL/LOCAL/clash.txt' 'f/300/O/-/older.txt'" 0 0 \
-        "'CREATE parent=p name=clash.txt fields=5c7 error=FilenameCollision' 'MODIFY id=S fields=2 error=None' $created" "clash.txt"
+    step6 server-renamed "$quota_ok" "$ds_ok" "'f/100/S/-/S1/clash 2.txt' 'f/120/LOCAL/LOCAL/N1/clash.txt' 'f/300/O/-/O1/older.txt'" 0 0 \
+        "'CREATE parent=p name=clash.txt fields=5c7 error=FilenameCollision' 'MODIFY id=S fields=2 error=None' $created"
     assert_line "the server's file renamed (L2 run 1): FAIL" "-- Step 6: FAIL"
-    assert_line "... naming what changed" "FAIL no server item other than the new one changed name, id or bytes (changed: f/100/S/clash.txt;clash.txt id-clash.txt;)"
+    assert_line "... naming what changed" "FAIL no server item other than the new one changed name, id or bytes (changed: f/100/S/clash.txt;clash.txt S1;)"
     assert_line "... and the FilenameCollision" "FAIL no write call answered FilenameCollision (1)"
-    step6 id-changed "$quota_ok" "$ds_ok" "$copy" 0 0 "$created" "clash.txt"
+    step6 id-changed "$quota_ok" "$ds_ok" "'f/100/S/-/X9/clash.txt' 'f/120/LOCAL/LOCAL/N1/clash (conflicted copy).txt' 'f/300/O/-/O1/older.txt'" 0 0 "$created"
     assert_line "the server's clash.txt replaced by another item of the same name and bytes: FAIL" "-- Step 6: FAIL"
-    assert_line "... naming it" "(changed: clash.txt id-clash.txt;)"
-    step6 older-changed "$quota_ok" "$ds_ok" "'f/100/S/-/clash.txt' 'f/120/LOCAL/LOCAL/clash (conflicted copy).txt' 'f/301/P/-/older.txt'" 0 0 "$created"
+    assert_line "... naming it" "(changed: clash.txt S1;)"
+    # a name with blanks: its id is compared too (info could not be asked for it)
+    BEFORE_EXTRA='f/5/B/-/B1/notes copy.txt' step6 blank-name-id-changed "$quota_ok" "$ds_ok" "$copy 'f/5/B/-/B2/notes copy.txt'" 0 0 "$created"
+    assert_line "a server file with blanks in its name replaced (another id): FAIL" "-- Step 6: FAIL"
+    assert_line "... naming it" "(changed: notes copy.txt B1;)"
+    assert_line "... still one new item" "ok   one new item on the server (1)"
+    step6 older-changed "$quota_ok" "$ds_ok" "'f/100/S/-/S1/clash.txt' 'f/120/LOCAL/LOCAL/N1/clash (conflicted copy).txt' 'f/301/P/-/O1/older.txt'" 0 0 "$created"
     assert_line "another server file changed its bytes: FAIL" "-- Step 6: FAIL"
-    step6 two-new "$quota_ok" "$ds_ok" "$copy 'f/120/LOCAL/LOCAL/clash (conflicted copy) (2).txt'" 0 0 "$created"
+    step6 two-new "$quota_ok" "$ds_ok" "$copy 'f/120/LOCAL/LOCAL/N2/clash (conflicted copy) (2).txt'" 0 0 "$created"
     assert_line "two new items for one create: FAIL" "-- Step 6: FAIL"
     assert_line "... counted" "FAIL one new item on the server (2)"
     CAT_OK=0 step6 local-not-converged "$quota_ok" "$ds_ok" "$copy" 0 0 "$created"
@@ -694,6 +735,24 @@ awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { d = b - a; print "COUNT=" NR " 
 EOF
     assert_line "watch_calls: the calls after the mark that match, one line each" "COUNT=2"
     assert_contains "... time-stamped as they arrive (the first after about 0.3 s, the next 0.9 s later)" "$OUT" "GAP_OK=1 FIRST_OK=1"
+
+    # with the probe's own times (--event-times, probe_times): those, not when the gate saw the lines; a call before the
+    # watch began is negative, one printed after the watch ended doesn't count
+    runcase watch-times <<'EOF'
+probe_out="$out/probe.out"; probe_times="$out/probe.times"
+t="$(now_ms)"
+printf '%s\n' 'CREATE parent=p name=quota.bin error=InsufficientQuota' > "$probe_out"
+printf '%s %s\n' "$((t - 5000))" 'CREATE parent=p name=quota.bin error=InsufficientQuota' > "$probe_times"
+mark="$(lines_of "$probe_out")"
+for e in "$((t - 2000)) CREATE parent=p name=quota.bin error=InsufficientQuota" "$((t - 1500)) CREATE parent=p name=other error=None" \
+    "$((t + 300)) CREATE parent=p name=quota.bin error=InsufficientQuota" "$((t + 900000)) CREATE parent=p name=quota.bin error=InsufficientQuota"; do
+    printf '%s\n' "${e#* }" >> "$probe_out"; printf '%s\n' "$e" >> "$probe_times"
+done
+watch_calls "$mark" '^CREATE .* name=quota\.bin ' 2 w
+awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { print "COUNT=" NR " BEFORE_OK=" ((a >= -2600 && a <= -1900) ? 1 : 0) " AFTER_OK=" ((b >= -300 && b <= 300) ? 1 : 0) }' "$out/w.times"
+EOF
+    assert_line "watch_calls with the probe's times: the matching calls after the mark, none after the watch" "COUNT=2"
+    assert_contains "... at the probe's times (2 s before the watch, 0.3 s into it), not when the gate saw them" "$OUT" "BEFORE_OK=1 AFTER_OK=1"
 }
 
 test_step9() {

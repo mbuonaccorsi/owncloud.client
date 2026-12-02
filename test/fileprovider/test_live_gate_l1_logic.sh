@@ -3,14 +3,17 @@
 # SPDX-FileCopyrightText: 2026 ownCloud GmbH
 #
 # The logic of test/fileprovider/live_gate_l1.sh, without an app, a probe or a File Provider: the
-# gate's own functions and step blocks are cut out of the script (so a change of the gate is what is
-# tested, not a copy of it) and run against a fake probe, a shell script that prints made-up events
-# and quits, ignores quit or ignores SIGTERM as told.
+# gate's own functions and step blocks are cut out of the script, after the definitions of the gates'
+# library live_gate_lib.sh next to it (so a change of the gate is what is tested, not a copy of it), and
+# run against a fake probe, a shell script that prints made-up events and quits, ignores quit or ignores
+# SIGTERM as told.
 #
 # What it covers (the reviewer's per-step harness covered steps 6, 9 and 12 against made-up logs):
 #   - step 1: READY, the READY timeout diagnostics, the probe exiting early, no ROOT_PATH, an
 #     "ERROR adding the domain", DOMAIN_USER_DISABLED (and the skipped steps), a missing
 #     DOMAIN_USER_ENABLED, a missing root directory
+#   - step 8 (Q9): writes reach the server (the domain is writable since W4-A); a refused write, a write
+#     the server never gets, a failed write call, a retry loop and a changed server file fail it
 #   - step 9 (Q8) without the file's id: no claim, a failed check
 #   - step 10 (Q7): OBSERVE only when no way to evict was available; a probe that answered with an error fails
 #   - quit_probe: quit, SIGTERM, SIGKILL, an already exited probe, a failing exit status
@@ -32,6 +35,9 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 gate="${1:-$here/live_gate_l1.sh}"
 [ -f "$gate" ] || { echo "no gate script at $gate" >&2; exit 100; }
+# the library the gate sources, next to it
+lib="$(cd "$(dirname "$gate")" && pwd -P)/live_gate_lib.sh"
+[ -f "$lib" ] || { echo "no gate library at $lib" >&2; exit 100; }
 work="$(mktemp -d "${TMPDIR:-/tmp}/oc-l1-logic.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
 
@@ -58,11 +64,12 @@ assert_not_contains() { case "$2" in *"$3"*) fail "$1" "must not contain '$3', g
 # cutting the gate apart
 # ---------------------------------------------------------------------------------------------
 
-# fn <name>: the function definition (one-liner or up to the closing brace on its own line)
+# fn <name>: the function definition (one-liner or up to the closing brace on its own line), in the library or
+# the gate (both, when the gate redefines it: the gate's comes last and wins)
 fn() {
     awk -v n="$1" '
         !on && index($0, n "() {") == 1 { print; if ($0 ~ /\}[[:space:]]*$/ && $0 !~ /\{[[:space:]]*(#.*)?$/) { next } on = 1; next }
-        on { print; if ($0 == "}") on = 0 }' "$gate"
+        on { print; if ($0 == "}") on = 0 }' "$lib" "$gate"
 }
 # rng <start regex> <end regex> [incl]: from the first line matching start to the first line after it matching end
 # (not printed, unless incl)
@@ -81,24 +88,20 @@ step_block() {
     esac
 }
 
-# the gate's definitions, without its arguments, guard and report setup
+# the gate's definitions, without its arguments, guard and report setup: the library (definitions and the run's state
+# only), then the gate's constants and its own functions
 build_prelude() {
     {
         echo 'set -uo pipefail'
-        rng '^PB=' '^LOOP_THRESHOLD=' incl
-        fn die
-        rng '^step_names=\(\)' '^last_step=' incl
-        for f in say attach begin result note; do fn "$f"; done
-        echo 'answers=()'
-        fn answer; fn ask
-        grep -qxF 'finished=0' "$gate" || { echo 'the gate has no finished=0: this test needs updating' >&2; exit 100; }
-        echo 'finished=0'
-        rng '^RC=0; LINE=""' '^removal=""; removal_attempted=0' incl
-        for f in now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control cmd_reply scan_space server_info wait_ls cat_check \
-            quit_probe pending_adds remove_domain removal_report check running finish skip_rest; do
-            if [ -z "$(fn "$f")" ]; then echo "the gate has no function $f(): this test needs updating" >&2; exit 100; fi
-            fn "$f"
+        grep -qxF 'finished=0' "$lib" || { echo 'the library has no finished=0: this test needs updating' >&2; exit 100; }
+        cat "$lib"
+        rng '^GATE=' '^LOOP_THRESHOLD=' incl
+        for f in say attach begin result note answer ask now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control \
+            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running finish \
+            skip_rest answers_report finish_extra; do
+            if [ -z "$(fn "$f")" ]; then echo "neither the gate nor its library has a function $f(): this test needs updating" >&2; exit 100; fi
         done
+        fn finish_extra
     } > "$work/prelude.sh"
     # the gate's own timeouts take minutes: scaled down for the fake probe. A timeout of n seconds is a deadline at
     # SECONDS + n, and SECONDS counts whole seconds: the wait is between n-1 and n seconds, so n must be 2 or more
@@ -166,7 +169,7 @@ assert_no_line() { if has_line "$2"; then fail "$1" "unexpected '$2' in: $OUT"; 
 
 build_prelude
 make_fake_app
-for needed in '^begin 1 ' '^begin 9 ' '^begin 10 ' '^trap finish EXIT'; do
+for needed in '^begin 1 ' '^begin 8 ' '^begin 9 ' '^begin 10 ' '^trap finish EXIT' '^\. "\$here/live_gate_lib\.sh"$'; do
     grep -qE "$needed" "$gate" || { echo "the gate has no line matching '$needed': this test needs updating" >&2; exit 100; }
 done
 bash -n "$work/prelude.sh" || { echo "the cut-out prelude doesn't parse" >&2; exit 100; }
@@ -265,6 +268,66 @@ READY' coop
 DOMAIN_USER_ENABLED
 ERROR attaching space=alpha: no store' coop
     assert_contains "ERROR attaching: FAIL with the line" "$OUT" "-- Step 1: FAIL - not READY within 3s: ERROR attaching space=alpha: no store"
+}
+
+# ---------------------------------------------------------------------------------------------
+# step 8 (Q9): writes reach the server
+# ---------------------------------------------------------------------------------------------
+
+# step8 <name> <paths the server never gets> <events of the settle window> [<report.txt's SHA1 after>] [shell before the block]:
+# the local writes run for real in a scratch Alpha; info and the settle sleep are made up
+step8() {
+    runcase "s8-$1" <<EOF
+alpha="\$CASE_DIR/alpha"; mkdir -p "\$alpha/docs"; echo data > "\$alpha/docs/report.txt"
+probe_out="\$out/probe-1.out"; : > "\$probe_out"
+LOOP_THRESHOLD=3; T_WRITE=5; T_SETTLE=7; T_SYNC=2; T_LS=5
+n_info=0
+server_info() { n_info=\$((n_info + 1)); local sha=abc; [ "\$n_info" = 1 ] || sha='${4:-abc}'; LINE="INFO space=alpha path=docs/report.txt type=file size=4096 sha1=\$sha id=R etag=e"; return 0; }
+wait_server() { WAITED_MS=1; case " $2 " in *" \$3 "*) return 1 ;; esac; return 0; }
+sleep() { if [ "\${1:-}" = 7 ]; then printf '%s\n' $3 >> "\$probe_out"; else command sleep "\${1:-0}"; fi; return 0; }
+${5:-}
+step_ok=1
+$(step_block 8)
+echo "STEP_OK=\$step_ok"
+printf 'ANSWER: %s\n' "\${answers[@]}"
+EOF
+}
+
+test_step8() {
+    section "step 8 (Q9): writes reach the server"
+    local clean="'CREATE parent=fpD name=l1-local.txt fields=1 error=None' 'CREATE parent=fpD name=l1-dir fields=1 error=None' 'MODIFY id=fpL fields=6 error=None' 'DELETE id=fpL error=None' 'DELETE id=fpDIR error=None'"
+    step8 clean "" "$clean"
+    assert_line "every write on the server, nothing failed or retried: PASS" "-- Step 8: PASS"
+    assert_line "... the create" "ok   docs/l1-local.txt is on the server after 1ms"
+    assert_line "... the move" "ok   moved: docs/l1-dir/l1-moved.txt is on the server after 1ms"
+    assert_line "... the delete" "ok   deleted: docs/l1-dir is gone from the server after 1ms"
+    assert_line "... nothing left locally" "ok   after 7s: report.txt still there, no l1-local.txt or l1-dir"
+    assert_contains "... Q9 says writable" "$OUT" "ANSWER: Q9|writable (W4-A): touch, mkdir, mv and rm reached the server"
+    assert_contains "... and counts the calls" "$OUT" "5 write calls"
+    assert_no_line "... never 'refused' (the read-only domain of Wave 3 is gone)" "is refused"
+
+    step8 notuploaded "docs/l1-local.txt" "$clean"
+    assert_line "a file the server never gets: FAIL" "-- Step 8: FAIL"
+    assert_line "... naming it" "FAIL docs/l1-local.txt is on the server after 1ms"
+    assert_contains "... Q9 says so" "$OUT" "ANSWER: Q9|writes NOT clean: see step 8"
+    step8 notdeleted "docs/l1-dir" "$clean"
+    assert_line "a folder the server keeps: FAIL" "FAIL deleted: docs/l1-dir is gone from the server after 1ms"
+
+    step8 refused "" "" "" 'touch() { echo "touch: Operation not permitted" >&2; return 1; }'
+    assert_line "a refused write (the read-only domain): FAIL" "-- Step 8: FAIL"
+    assert_line "... naming the command and its error" "FAIL touch docs/l1-local.txt (exit 1: touch: Operation not permitted)"
+
+    step8 failedcall "" "'CREATE parent=fpD name=l1-local.txt fields=1 error=CannotSynchronize' 'DELETE id=fpDIR error=None'"
+    assert_line "a failed write call: FAIL" "-- Step 8: FAIL"
+    assert_contains "... naming it" "$OUT" "FAIL no write call failed (failed: CREATE parent=fpD name=l1-local.txt fields=1 error=CannotSynchronize;)"
+    step8 excluded "" "'CREATE parent=fpD name=.DS_Store fields=1 error=ExcludedFromSync' $clean"
+    assert_line "ExcludedFromSync (a .DS_Store staying local) is no failed write: PASS" "-- Step 8: PASS"
+
+    step8 loop "" "'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None' 'MODIFY id=fpL fields=1 error=None'"
+    assert_line "four calls for one item: a retry loop, FAIL" "FAIL no retry loop (at most 3 calls per item)"
+
+    step8 serverchanged "" "$clean" other
+    assert_line "the server's report.txt changed: FAIL" "FAIL the server's docs/report.txt is unchanged (SHA1)"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -709,6 +772,7 @@ EOF
 }
 
 test_step1
+test_step8
 test_step9
 test_step10
 test_quit_probe
