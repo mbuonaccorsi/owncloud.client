@@ -8208,6 +8208,40 @@ private Q_SLOTS:
         QCOMPARE(space.remote().find(QStringLiteral("A/raced.bin"))->contentChar, 'Q');
     }
 
+    /** Through SpaceBackend, a TUS upload whose last reply was lost (the server has the file whole, the upload's row stays): the system's retry
+     * finds the file under the name before it uploads anything and adopts it (no HEAD, no second copy, no conflict copy of the user's own
+     * file) when nobody changed it, and when another user's file took the name between that look and the HEAD, the resumed upload that the
+     * HEAD calls complete is not a success (testTusUploadWithoutEtagIsComparedByChecksum pins that case, W5-A review 2).
+     */
+    void testTusRetryAfterALostLastReplyAdoptsTheCompleteFile()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        TusServer tus(space, 10);
+        const QByteArray mine(25, 'M');
+        constexpr qint64 mtime = 1700000000;
+        tus.loseReply = [](const QByteArray &verb, int count) { return verb == "PATCH" && count == 2; };
+        const auto lost = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w1"));
+        tus.loseReply = {};
+        QCOMPARE(lost->error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(space.store.upload(spaceId, a, QStringLiteral("mine.bin")));
+
+        tus.verbs.clear();
+        const auto retried = space.create(Space::newItem(a, QStringLiteral("mine.bin"), false, mtime), space.newSource(mine), 0, QStringLiteral("w2"));
+        QVERIFY2(!retried->error, qPrintable(retried->error.message));
+        QVERIFY(!retried->shouldFetchContent);
+        QCOMPARE(retried->item.name, QStringLiteral("mine.bin"));
+        QCOMPARE(retried->item.id, space.idOf(QStringLiteral("A/mine.bin")));
+        // nothing was uploaded again, and the user's own file was not renamed into a copy
+        QVERIFY(!tus.verbs.contains(QStringLiteral("POST")));
+        QVERIFY(!tus.verbs.contains(QStringLiteral("PATCH")));
+        QCOMPARE(space.remote().find(QStringLiteral("A/mine.bin"))->contentChar, 'M');
+        QVERIFY(space.duplicateNames().isEmpty());
+        QCOMPARE(space.remote().find(QStringLiteral("A"))->children.size(), 3);
+    }
+
     /** Writes against a server that other people change, with failures: a simulated fileproviderd, and the checks of WriteModel.
      *
      * No local edit believed uploaded is lost, no server content is overwritten or deleted that the user did not have, the

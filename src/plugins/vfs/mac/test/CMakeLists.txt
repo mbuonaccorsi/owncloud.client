@@ -15,6 +15,7 @@ if(APPLE)
         RemoteChangeScanner
         SpaceBackend
         DomainController
+        DomainControllerRemovalModel
         FpIntegration
     )
     foreach(_test IN LISTS _vfs_mac_tests)
