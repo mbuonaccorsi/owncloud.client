@@ -1255,7 +1255,7 @@ private Q_SLOTS:
                                      failure = replyError;
                                      *done = true;
                                  }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto list = [&](const QString &container) {
@@ -1267,7 +1267,7 @@ private Q_SLOTS:
                                              failure = replyError;
                                              *done = true;
                                          }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto fetch = [&](const QString &id) {
@@ -1284,7 +1284,7 @@ private Q_SLOTS:
                                               failure = replyError;
                                               *done = true;
                                           }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto create = [&](const QString &parentId) {
@@ -1303,7 +1303,7 @@ private Q_SLOTS:
                                           failure = replyError;
                                           *done = true;
                                       }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto modify = [&](const QString &id, const QString &parentId, quint64 fields) {
@@ -1323,7 +1323,7 @@ private Q_SLOTS:
                               failure = replyError;
                               *done = true;
                           }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto remove = [&](const QString &id) {
@@ -1336,7 +1336,7 @@ private Q_SLOTS:
                                             failure = replyError;
                                             *done = true;
                                         }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
         const auto action = [&](const QStringList &ids) {
@@ -1352,7 +1352,7 @@ private Q_SLOTS:
                                                failure = replyError;
                                                *done = true;
                                            }];
-            QTest::qWaitFor([&] { return done->load(); }, 5000);
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
             return failure;
         };
 

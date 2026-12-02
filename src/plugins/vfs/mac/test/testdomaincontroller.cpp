@@ -1069,6 +1069,42 @@ private Q_SLOTS:
         QCOMPARE(a->scans, 1);
     }
 
+    /// Nothing starts a Space again while its start() runs: the host coming back online, the server announcing the Space, the retry timer.
+    void testNoSecondStartWhileStarting()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"1\"")}}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-a")));
+        DomainController *controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        // the first start fails, the timer starts the second, which waits
+        _serviceConfigs[QStringLiteral("space-a")].startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        a->config.startError = {};
+        a->config.deferStart = true;
+        QTRY_COMPARE(a->calls.count(QStringLiteral("start")), 2);
+
+        // while it waits
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"2\"")}}));
+        QSignalSpy changed(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(changed.size(), 1);
+        QTest::qWait(50);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(a->scans, 0);
+
+        // it ends once
+        a->finishStart();
+        QCOMPARE(a->scans, 1);
+        QTest::qWait(50);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+    }
+
     /** A start() that completes after the Space was detached, removed, shut down with the app, or attached again.
      *
      * A SpaceService answers a pending start() from stop() (ServerUnreachable) and nothing afterwards, but the
