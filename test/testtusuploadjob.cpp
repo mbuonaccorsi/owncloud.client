@@ -6,6 +6,7 @@
  */
 
 #include "common/syncjournaldb.h"
+#include "jobqueue.h"
 #include "syncengine.h"
 #include "tusuploadjob.h"
 
@@ -506,20 +507,29 @@ private Q_SLOTS:
         QVERIFY(!fakeFolder->applyLocalModificationsAndSync());
         server->takeLog();
 
-        // The last chunk did arrive, only the reply was lost; and the file can't be read now
-        // (a stand-in for a file another program holds locked). The resume HEAD reports the
-        // upload complete, so the file is never opened and the upload succeeds.
+        // The last chunk did arrive, only the reply was lost; and the file can't be read (a
+        // stand-in for a file another program holds locked). The resume HEAD reports the upload
+        // complete, so the file is never opened and the upload succeeds.
         const QString location = fakeFolder->account()->url().toString() + QStringLiteral("/tus/1");
-        const QString localFile = fakeFolder->localPath() + QStringLiteral("A/tus");
         server->requestHook = [&](const QByteArray &verb, QNetworkAccessManager::Operation, const QNetworkRequest &, QObject *) -> QNetworkReply * {
             if (verb == "HEAD") {
                 server->completeUpload(location, QByteArray(2, 'T'));
-                QFile::setPermissions(localFile, {});
             }
             return nullptr;
         };
+        // The file becomes unreadable at the first progress report of the upload: after the
+        // checksum, which must read it (so not before the sync), and before doStartUpload could
+        // open it ahead of the HEAD.
+        const QString localFile = fakeFolder->localPath() + QStringLiteral("A/tus");
+        bool madeUnreadable = false;
+        connect(fakeFolder->syncEngine(), &SyncEngine::transmissionProgress, this, [&](const ProgressInfo &progress) {
+            if (!madeUnreadable && progress._currentItems.contains(QStringLiteral("A/tus"))) {
+                madeUnreadable = QFile::setPermissions(localFile, {});
+            }
+        });
         fakeFolder->syncJournal()->wipeErrorBlacklist();
         const bool synced = fakeFolder->syncOnce();
+        QVERIFY(madeUnreadable);
         QFile::setPermissions(localFile, QFile::ReadOwner | QFile::WriteOwner);
         QVERIFY(synced);
         QCOMPARE(server->takeLog(),
@@ -1013,6 +1023,69 @@ private Q_SLOTS:
         request->abort();
         QTRY_COMPARE(finished.count(), 1);
         QCOMPARE(job->error(), QNetworkReply::OperationCanceledError);
+    }
+
+    void testAbortWhileQueued()
+    {
+        // a request that waits in a blocked JobQueue was never sent, so it doesn't own its body yet
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        guard.block();
+        auto devices = std::make_shared<Devices>();
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get(), devices);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QCOMPARE(devices->handedOut.size(), 1);
+        QVERIFY(devices->handedOut.first());
+        job->abort();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!devices->handedOut.first());
+        guard.unblock();
+        QTest::qWait(20);
+        QVERIFY(server->log.isEmpty());
+        QCOMPARE(finished.count(), 0);
+    }
+
+    void testDeletingAQueuedJob()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        guard.block();
+        auto devices = std::make_shared<Devices>();
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get(), devices);
+        job->start();
+        QVERIFY(devices->handedOut.first());
+        delete job;
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!devices->handedOut.first());
+        guard.unblock();
+        QTest::qWait(20);
+        QVERIFY(server->log.isEmpty());
+    }
+
+    void testQueueDropsTheRequest()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        JobQueueGuard guard(fakeFolder->account()->jobQueue());
+        guard.block();
+        auto devices = std::make_shared<Devices>();
+        auto *job = makeJob(*fakeFolder, QByteArrayLiteral("0123456789"), fakeFolder.get(), devices);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        // what a sign-out does: the queued request is aborted, which deletes it without a finish
+        QVERIFY(guard.clear());
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(job->error(), QNetworkReply::OperationCanceledError);
+        QVERIFY(!job->errorString().isEmpty());
+        QVERIFY(!job->lastRequest());
+        QVERIFY(!devices->handedOut.first());
+        QVERIFY(server->log.isEmpty());
     }
 
     void testDeletingARunningJob()

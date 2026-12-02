@@ -86,7 +86,7 @@ void TusUploadJob::abort()
     if (_currentRequest) {
         disconnect(_currentRequest, nullptr, this, nullptr);
         _currentRequest->abort();
-        _currentRequest.clear();
+        _currentRequest = nullptr;
     }
 }
 
@@ -152,8 +152,10 @@ void TusUploadJob::startNextChunk()
         job = new SimpleNetworkJob(_account, _davUrl, {}, "POST", device.get(), req, this);
     }
 
-    // the request owns its body from here on
+    // The request owns its body from here on. AbstractNetworkJob takes it only once the request is
+    // sent; a request that waits in a blocked JobQueue and is aborted or deleted there must not leak it.
     _currentBody = device.release();
+    _currentBody->setParent(job);
     job->setPriority(QNetworkRequest::LowPriority);
     qCDebug(lcTusUploadJob) << "Offset:" << _offset << _offset / (_size + 1) * 100 << "Chunk:" << chunkSize << chunkSize / (_size + 1) * 100;
 
@@ -168,6 +170,18 @@ void TusUploadJob::startRequest(SimpleNetworkJob *job)
     _currentRequest = job;
     Q_EMIT requestStarted(job);
     connect(job, &SimpleNetworkJob::finishedSignal, this, &TusUploadJob::slotRequestFinished);
+    // JobQueue::clear() aborts a request that waits in the queue, which deletes it without a finish
+    connect(job, &QObject::destroyed, this, [this, job] {
+        if (_currentRequest != job) {
+            return;
+        }
+        qCWarning(lcTusUploadJob) << _relPath << "The request was deleted before it finished";
+        _currentRequest = nullptr;
+        _lastRequest.clear();
+        _error = QNetworkReply::OperationCanceledError;
+        _errorString = tr("The request was cancelled");
+        Q_EMIT finished();
+    });
     job->start();
 }
 
@@ -175,7 +189,7 @@ void TusUploadJob::slotRequestFinished()
 {
     SimpleNetworkJob *job = qobject_cast<SimpleNetworkJob *>(sender());
     Q_ASSERT(job);
-    _currentRequest.clear();
+    _currentRequest = nullptr;
     _lastRequest = job;
     // SimpleNetworkJob closed it already; the file is free before anyone hears of the result
     if (_currentBody) {

@@ -48,6 +48,8 @@ class SimpleNetworkJob;
  * emitted once, when the server holds the whole file or a request failed; uploadUrl() and offset()
  * then tell where to resume. A request after the creation that fails with
  * QNetworkReply::TimeoutError is followed by one HEAD of uploadUrl() for the offset before the upload goes on or fails.
+ * A request waiting in the account's blocked JobQueue that the queue drops (JobQueue::clear()) ends
+ * the job with OperationCanceledError and no lastRequest().
  */
 class OWNCLOUDSYNC_EXPORT TusUploadJob : public QObject
 {
@@ -144,7 +146,8 @@ private:
     qint64 _offset = 0;
     bool _aborted = false;
 
-    QPointer<SimpleNetworkJob> _currentRequest;
+    /// The request in flight; cleared when it finishes, is aborted here, or is deleted.
+    SimpleNetworkJob *_currentRequest = nullptr;
     QPointer<QIODevice> _currentBody;
     QPointer<SimpleNetworkJob> _lastRequest;
 
