@@ -176,10 +176,9 @@ Without a certificate, leave out the last two `-D` options: everything builds an
 tests run with ad hoc signatures. Whether an ad hoc signed build can register a domain has not
 been tested; the live gates were run with an Apple Development identity.
 
-The plugin's source and test lists are filtered by `EXISTS`: a new file must also be added to
-the list in `src/plugins/vfs/mac/CMakeLists.txt` or `src/plugins/vfs/mac/test/CMakeLists.txt`.
-If a newly added file isn't picked up, delete the build directory and configure again.
-*(changes with W5-C: explicit lists.)*
+The plugin's sources and tests are explicit lists in `src/plugins/vfs/mac/CMakeLists.txt` and
+`src/plugins/vfs/mac/test/CMakeLists.txt` (no globbing): a new file must be added there, and a
+listed file that is missing fails the configure.
 
 **Never run the File Provider from a build with the stock identity** (`com.owncloud.desktopclient`).
 It would share domains, settings and keychain entries with an installed ownCloud client. The
@@ -306,10 +305,13 @@ ctest --test-dir build-dev --output-on-failure -R "SpaceBackend|DomainController
 | `TusUploadJobTest` | `test/testtusuploadjob.cpp` | always | The TUS upload job extracted into libsync. |
 | `StaticBackendTest` | `test/fileprovider/teststaticbackend.cpp` | `BUILD_FILE_PROVIDER` | The probe's static backend. |
 | `FakeServerProbeTest` | `test/fileprovider/testfakeserverprobe.cpp` | `BUILD_FILE_PROVIDER` | The probe's `--fake-server` mode on the loopback host. |
-| `LiveGateL1LogicTest`, `LiveGateL2LogicTest` | `test/fileprovider/test_live_gate_l{1,2}_logic.sh` | `BUILD_FILE_PROVIDER` | The gate scripts' parsing logic against a fake probe. |
+| `LiveGateL1LogicTest`, `LiveGateL2LogicTest` | `test/fileprovider/test_live_gate_l{1,2}_logic.sh` | `BUILD_FILE_PROVIDER` (macOS only) | The gate scripts' logic against a fake probe: their functions and step blocks, cut out of the scripts and loaded after `live_gate_lib.sh`. |
 
 `FolderManFileProviderTest`, `FileProviderOptInTest` and `FileProviderModeSwitchTest` run with
 the plugin loaded; the other plugin tests link the plugin's object library directly.
+
+The suite runs in a branded build too (`setup_dev_branding.sh`, or `-DOEM_THEME_DIR=<dir>` for
+a branding directory elsewhere): `AppConfigTest` takes the expected names from the branding.
 
 ### Extension tests (XCTest)
 
@@ -331,6 +333,23 @@ the default, needs nothing built), the generated `Info.plist` and entitlements f
 team and identity settings (`configure`), and a real ad hoc signed bundle (`build`, with
 `OC_TEST_BUILD_DIR`). It never launches an app, never runs `pluginkit` and never signs with
 anything but the ad hoc identity. Its exit status is the number of failed checks.
+
+### Continuous integration
+
+The macOS jobs of [.github/workflows/conan-build.yml](../../.github/workflows/conan-build.yml)
+build with `BUILD_FILE_PROVIDER=ON`; Craft's macOS job in `main.yml` keeps testing the default.
+
+| Job | Configuration | Runs |
+|---|---|---|
+| `macos-armv8` | ad hoc settings (no team, no peer check) | `ctest`, the XCTests (`xcodebuild test` as above), `test_dev_packaging.sh scripts` |
+| `macos-armv8-fp-team` | `SOCKETAPI_TEAM_IDENTIFIER_PREFIX=ABCDE12345.` and `OC_CODESIGN_IDENTITY="Apple Development: CI (ABCDE12345)"`: a made-up team, so the peer team is set | checks the built extension's `OCFPTeamIdentifier`, then `ctest` |
+| `macos-x86_64` | ad hoc settings | `ctest` |
+
+The team job builds the code-signing requirement into the host and the extension; the unit
+tests get past it only through `MacFileProviderHostSeam::skipPeerRequirement`, so
+`XpcAdapterTest` fails there if that seam breaks. Nothing is signed: `mac_sign_dev` is not part
+of the build, and the extension is always built with `CODE_SIGN_IDENTITY=-`. To do the same
+locally, configure a separate build directory with those two options.
 
 ### Environment variables
 
@@ -366,8 +385,12 @@ scripts never run `pluginkit` or `lsregister` themselves. **The probe is never p
 | Gate | Script | What it checks |
 |---|---|---|
 | L0 | [test/fileprovider/live_gate_l0.sh](../../test/fileprovider/live_gate_l0.sh) | `owncloud-fpprobe --static`: domain add, dial, hello both ways, `ls`, `cat`, reconnect, the bell after the extension is killed, domain removal. 9 steps. |
-| L1 | [test/fileprovider/live_gate_l1.sh](../../test/fileprovider/live_gate_l1.sh) | `--fake-server`: the real `DomainController` and `SpaceBackend` against a fake server with two Spaces: a 5,000-entry folder, remote changes, clashing names, refused writes, eviction, offline and online, quit and relaunch, self-registration. 14 steps. Written for the read-only domain of Wave 3: since W4-A made the domain writable, step 8 (writes must be refused) is expected to fail; L2 covers the writes *(changes with W5-C: the gate is updated)*. |
+| L1 | [test/fileprovider/live_gate_l1.sh](../../test/fileprovider/live_gate_l1.sh) | `--fake-server`: the real `DomainController` and `SpaceBackend` against a fake server with two Spaces: a 5,000-entry folder, remote changes, clashing names, writes reaching the server (step 8: create, mkdir, move, delete; L2 covers the write matrix), eviction, offline and online, quit and relaunch, self-registration. 14 steps. |
 | L2 | [test/fileprovider/live_gate_l2.sh](../../test/fileprovider/live_gate_l2.sh) | `--fake-server`, writable: create, edit, rename, move, delete, conflicts, safe-save, collisions, excluded names, quota, rejected deletes, xattrs and tags, eviction, pin actions, sign-out, pause, provider switched off, timing, quit. 17 steps; some ask for a manual observation. |
+
+The three scripts share [test/fileprovider/live_gate_lib.sh](../../test/fileprovider/live_gate_lib.sh)
+(the guard, the report, the probe's control channel, the removal and the summary); it is
+sourced from next to the gate, so keep the directory together.
 
 Prerequisites: a build with `BUILD_FILE_PROVIDER=ON` and `BUILD_TESTING=ON`, signed by
 `mac_sign_dev` after the last build, installed to `/Applications` with `install_dev.sh`, and the
@@ -401,8 +424,13 @@ P=/Applications/owncloud-dev.app/Contents/MacOS/owncloud-fpprobe
 $P --static                 # domain "fpprobe-static"; one event per line on stdout
 $P --remove                 # remove it
 $P --fake-server            # domain "fpprobe-fake"; commands on stdin (add, edit, scan, offline, ...)
+$P --fake-server --event-times <file>   # also every event line, prefixed with its time (ms since the epoch)
 $P --fake-server --remove
 ```
+
+L1 and L2 pass `--event-times` to a probe that has it; L2 times the system's retries of a refused
+upload (step 6) with it. The probe's `list` reply carries each item's id, so names with blanks
+can be compared by id too.
 
 The fake server's store lives in `$TMPDIR/owncloud-fpprobe-fake` unless `--state-dir` says
 otherwise. The probe's usage text lists all control commands; `test/fileprovider/probe/fakeserverprobe.h` documents them.
@@ -449,7 +477,7 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 | Setup error "The File Provider extension of … was not found. Reinstall …" | The system can't find the provider (`NSFileProviderErrorProviderNotFound`): reinstall with `install_dev.sh --register`. |
 | `sign_dev.sh` reports a team mismatch | Set `OC_DEVELOPMENT_TEAM` (or the prefix) to the certificate's organisational unit, reconfigure and build again. |
 | `codesign --verify` fails after a build | Build `mac_sign_dev` again. |
-| A new source or test file is not compiled | Add it to the planned list in the plugin's CMake file and reconfigure *(changes with W5-C: explicit lists)*. |
+| A new source or test file is not compiled | Add it to the explicit list in the plugin's CMake file and reconfigure. |
 
 ## Known limits
 
@@ -489,4 +517,3 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 - Orphaned domains are not cleaned up automatically.
 - Release signing, notarisation, the Craft pipeline and Sparkle updates with the extension are
   not done.
-- macOS CI does not build with `BUILD_FILE_PROVIDER=ON` yet *(changes with W5-C)*.
