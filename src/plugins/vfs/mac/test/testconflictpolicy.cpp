@@ -106,6 +106,14 @@ private Q_SLOTS:
         QTest::newRow("DS_Store without dot") << QStringLiteral("DS_Store") << false << false;
         QTest::newRow("conflict copy") << QStringLiteral("a (conflicted copy 2026-12-01 101500).txt") << false << false;
         QTest::newRow("new-style conflict") << QStringLiteral("a_conflict-20261201-101500.txt") << false << false;
+        QTest::newRow("conflict copy dir") << QStringLiteral("d/Photos (conflicted copy 2026-12-01 101500)") << true << false;
+        // the patterns still apply to conflict copies' editor and partial files
+        QTest::newRow("backup ~ of a conflict copy") << QStringLiteral("notes (conflicted copy 2026-12-01 101500).txt~") << false << true;
+        QTest::newRow("vim swap of a conflict copy") << QStringLiteral(".notes (conflicted copy 2026-12-01 101500).txt.swp") << false << true;
+        QTest::newRow("partial conflict copy") << QStringLiteral("big.iso (conflicted copy 2026-12-01 101500).part") << false << true;
+        QTest::newRow("partial conflict copy in a subdir") << QStringLiteral("a/b/big.iso (conflicted copy 2026-12-01 101500).part") << false << true;
+        QTest::newRow("backup ~ of a new-style conflict") << QStringLiteral("a_conflict-20261201-101500.txt~") << false << true;
+        QTest::newRow("AppleDouble of a conflict copy") << QStringLiteral("._a (conflicted copy 2026-12-01 101500).txt") << false << true;
         QTest::newRow("Unicode") << QStringLiteral("Café 🍰.txt") << false << false;
         QTest::newRow("empty") << QString() << false << false;
     }
@@ -214,7 +222,8 @@ private Q_SLOTS:
         QTest::newRow("local not hashed") << quint64(0) << fileSide(5, {}) << fileSide(5, "SHA1:abc") << collide;
         QTest::newRow("both unknown") << quint64(0) << fileSide(5, {}) << fileSide(5, {}) << collide;
         QTest::newRow("empty files without checksums") << quint64(0) << fileSide(0, {}) << fileSide(0, {}) << collide;
-        QTest::newRow("two dirs") << quint64(0) << dirSide() << dirSide() << collide;
+        // directories merge, as in the classic client
+        QTest::newRow("two dirs") << quint64(0) << dirSide() << dirSide() << adopt;
         QTest::newRow("dir on file") << quint64(0) << dirSide() << fileSide(5, "SHA1:abc") << collide;
         QTest::newRow("file on dir") << quint64(0) << fileSide(5, "SHA1:abc") << dirSide() << collide;
 

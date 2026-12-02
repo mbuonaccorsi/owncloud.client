@@ -28,8 +28,8 @@ class ExcludedFiles;
  * 2. The same with ModifyOption::FailOnConflict: onEditVersionConflict() → FailWithVersionConflict,
  *    no copy.
  * 3. createItem whose name the server has: onCreateCollision() → AdoptServerItem (reply with the
- *    server's item) or FailWithFilenameCollision (Error::item = the server's item; fpd renames the
- *    local item and retries).
+ *    server's item; two directories always merge) or FailWithFilenameCollision (Error::item = the
+ *    server's item; fpd renames the local item and retries).
  * 4. deleteItem of something changed remotely since its base version: onDelete() → Delete
  *    (directories, unchanged files) or RejectDeletion (DeletionRejected with the current item).
  * 5. An edit upload of something deleted remotely (PUT 404/409, NoSuchItem; or a 412 whose
@@ -60,7 +60,8 @@ std::unique_ptr<ExcludedFiles> createDefaultExcludes();
  * journal and log names). Not excluded: hidden files in general (.gitignore syncs), and conflict
  * copies — in a File Provider domain every conflict copy is created on the server (row 1), so a
  * local file with such a name is the user's own; the classic client's conflict exclusion
- * (CSYNC_FILE_EXCLUDE_CONFLICT) is skipped, and with it the patterns for such a name.
+ * (CSYNC_FILE_EXCLUDE_CONFLICT) is skipped. The patterns still apply to such a name: an editor's
+ * backup, swap or partial file of a conflict copy stays local.
  * The parents of relPath are not checked (they exist on the server).
  */
 bool isExcludedName(const ExcludedFiles &excludes, const QString &relPath, bool isDir);
@@ -96,9 +97,10 @@ enum class CreateCollisionAction {
 
 /** Row 3: createItem of a name the server already has.
  *
- * Adopt when the types agree and either CreateOption::MayAlreadyExist is set or both are files with
- * the same content (sameContent()). Otherwise, also for two directories without MayAlreadyExist and
- * for any type mismatch, FilenameCollision.
+ * Adopt when the types agree and either both are directories (they merge, as in the classic
+ * client: the user creates "Photos" while another device has just created it on the server),
+ * CreateOption::MayAlreadyExist is set, or both are files with the same content (sameContent()).
+ * Otherwise (files with different or unknown content, any type mismatch) FilenameCollision.
  */
 CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSide &local, const CollisionSide &server);
 

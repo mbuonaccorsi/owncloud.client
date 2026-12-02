@@ -203,13 +203,33 @@ private:
 
 namespace {
 
-/// A request parked in the JobQueue for a credential refresh: its reply finished, no finishedSignal
-/// yet. Not one that is streaming or not sent yet.
-bool isParked(const AbstractNetworkJob *job)
+/// Knows a job's current reply, to tell a job parked in the JobQueue (its reply finished, no
+/// finishedSignal yet) from one that is streaming or not sent yet (no reply at all: never call
+/// AbstractNetworkJob::reply() on such a job, it asserts).
+class ReplyTracker
 {
-    const auto reply = job->reply();
-    return reply && reply->isFinished();
-}
+public:
+    bool isParked() const { return _currentReply && _currentReply->isFinished(); }
+
+protected:
+    QPointer<QNetworkReply> _currentReply;
+};
+
+template <typename Job>
+class TrackedJob : public Job, public ReplyTracker
+{
+public:
+    using Job::Job;
+
+    void newReplyHook(QNetworkReply *reply) override
+    {
+        Job::newReplyHook(reply);
+        _currentReply = reply;
+    }
+};
+
+using DownloadJob = TrackedJob<GETFileJob>;
+using UploadJob = TrackedJob<PUTFileJob>;
 
 /** The checksum of the file behind fd, read with pread() (the descriptor's offset is untouched).
  *
@@ -299,8 +319,10 @@ struct TransferManager::Transfer
     /// the descriptor once the PUTFileJob owns it (its child; outlives the job's own destructor)
     QPointer<QFile> device;
 
-    /// the running GETFileJob or PUTFileJob
+    /// the running DownloadJob or UploadJob
     QPointer<AbstractNetworkJob> job;
+    /// job's ReplyTracker; only valid while job is
+    const ReplyTracker *replyTracker = nullptr;
     /// no progress for this long (including time parked in the JobQueue) ends the transfer
     QPointer<QTimer> watchdog;
     QMetaObject::Connection authFailedConnection;
@@ -505,9 +527,10 @@ void TransferManager::startDownload(Transfer *download)
 {
     qCInfo(lcFpTransfers) << "Downloading" << download->transferId << download->relPath;
     // not parented to us: a completion may destroy us while the job is inside its own signal
-    auto job = new GETFileJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0);
+    auto job = new DownloadJob(download->account, download->davUrl, download->relPath, download->file.get(), {}, download->expectedEtag, 0);
     job->setTimeout(_timeout);
     download->job = job;
+    download->replyTracker = job;
     download->file->setExpectedHeaderSource([job = QPointer<GETFileJob>(job)] {
         if (!job) {
             return QByteArray();
@@ -627,9 +650,10 @@ void TransferManager::startPut(Transfer *upload)
     const auto timeout = uploadTimeout(_timeout, upload->size);
     // not parented to us: a completion may destroy us while the job is inside its own signal;
     // the job owns the device (and so the descriptor) from here on
-    auto job = new PUTFileJob(upload->account, upload->davUrl, upload->relPath, std::unique_ptr<QIODevice>(upload->source.release()), headers);
+    auto job = new UploadJob(upload->account, upload->davUrl, upload->relPath, std::unique_ptr<QIODevice>(upload->source.release()), headers);
     job->setTimeout(timeout);
     upload->job = job;
+    upload->replyTracker = job;
     upload->device = device;
 
     // upload stays valid while connected: complete() disconnects before destroying it
@@ -676,7 +700,7 @@ void TransferManager::watchJob(Transfer *transfer, std::chrono::seconds timeout)
         transfer->authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this, transfer] {
             // may be emitted from inside any network job's slotFinished: delete no job at once
             const JobCallbackScope scope(this, nullptr);
-            if (!transfer->job || !isParked(transfer->job)) {
+            if (!transfer->job || !transfer->replyTracker->isParked()) {
                 return;
             }
             const auto credentials = transfer->account ? transfer->account->credentials() : nullptr;

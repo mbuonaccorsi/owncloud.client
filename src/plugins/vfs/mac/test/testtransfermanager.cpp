@@ -2300,6 +2300,78 @@ private Q_SLOTS:
         QCOMPARE(outcome.calls, 1);
     }
 
+    // review round 1 (W3-E), 1: a failed refresh while a request waits unsent in the blocked
+    // JobQueue (it has no reply yet) must not ask the job for its reply; the JobQueue drops it
+    void testAuthFailedWhileQueuedUnsent_data()
+    {
+        QTest::addColumn<bool>("upload");
+        QTest::addColumn<bool>("signedOut");
+        QTest::addColumn<ErrorCode>("expected");
+        QTest::newRow("download, transient") << false << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("download, signed out") << false << true << ErrorCode::NotAuthenticated;
+        QTest::newRow("upload, transient") << true << false << ErrorCode::ServerUnreachable;
+        QTest::newRow("upload, signed out") << true << true << ErrorCode::NotAuthenticated;
+    }
+
+    void testAuthFailedWhileQueuedUnsent()
+    {
+        QFETCH(bool, upload);
+        QFETCH(bool, signedOut);
+        QFETCH(ErrorCode, expected);
+        auto accountState = createDummyAccountWithFileSupport(FileInfo::A12_B12_C12_S12());
+        auto account = accountState->account();
+        auto credentials = account->credentials();
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return nullptr;
+        });
+        // a refresh is in progress: the account's own guard blocks the JobQueue
+        Q_EMIT credentials->authenticationStarted();
+
+        Outcome downloaded;
+        UploadOutcome uploaded;
+        Outcome next;
+        TransferManager manager;
+        manager.setMaxConcurrent(1);
+        int fd = -1;
+        if (upload) {
+            fd = newSource("data").first;
+            manager.upload(account, account->davUrl(), QStringLiteral("A/up"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(uploaded, fd));
+        } else {
+            fd = newDestination().first;
+            manager.download(account, account->davUrl(), QStringLiteral("A/a1"), fd, {}, QStringLiteral("t"), recorder(downloaded, fd));
+        }
+        const auto [nextFd, nextPath] = newDestination();
+        manager.download(account, account->davUrl(), QStringLiteral("B/b1"), nextFd, {}, QStringLiteral("next"), recorder(next, nextFd));
+        QTRY_COMPARE(account->jobQueue()->size(), size_t(1));
+        QCOMPARE(manager.runningCount(), 1);
+        QCOMPARE(manager.queuedCount(), 1);
+        QCOMPARE(requests, 0);
+
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(false);
+        }
+        // Account clears the JobQueue: the unsent job is aborted and deletes itself
+        Q_EMIT credentials->authenticationFailed();
+        const int calls = upload ? uploaded.calls : downloaded.calls;
+        QCOMPARE(calls, 0);
+        QTRY_COMPARE(upload ? uploaded.calls : downloaded.calls, 1);
+        QCOMPARE(upload ? uploaded.error.code : downloaded.error.code, expected);
+        QVERIFY(upload ? uploaded.fdClosedAtCompletion : downloaded.fdClosedAtCompletion);
+        if (signedOut) {
+            static_cast<FakeCredentials *>(credentials)->setReady(true);
+        }
+
+        // the slot is free again
+        QTRY_COMPARE(next.calls, 1);
+        QVERIFY2(!next.error, qPrintable(next.error.message));
+        QCOMPARE(contents(nextPath).size(), 16);
+        QCOMPARE(requests, 1);
+        QTest::qWait(50);
+        QCOMPARE(upload ? uploaded.calls : downloaded.calls, 1);
+    }
+
     void testUploadCompletionDestroysManager()
     {
         FileInfo root;

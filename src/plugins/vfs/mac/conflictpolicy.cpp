@@ -48,7 +48,18 @@ bool isExcludedName(const ExcludedFiles &excludes, const QString &relPath, bool 
         return true;
     }
 
-    const auto match = excludes.traversalPatternMatch(path, isDir ? ItemTypeDirectory : ItemTypeFile);
+    const ItemType type = isDir ? ItemTypeDirectory : ItemTypeFile;
+    auto match = excludes.traversalPatternMatch(path, type);
+    if (match == CSYNC_FILE_EXCLUDE_CONFLICT) {
+        // ExcludedFiles answers CONFLICT before it looks at the patterns: match them against the
+        // name with its conflict marker defused, so that "a (conflicted copy …).txt~" or a ".part"
+        // of a conflict copy stays local while the conflict copy itself syncs
+        QString defused = name.toString();
+        defused.replace(QLatin1String("(conflicted copy"), QLatin1String("(conflicted-copy"));
+        defused.replace(QLatin1String("_conflict-"), QLatin1String("_conflict_"));
+        const QString defusedPath = path.left(path.size() - name.size()).toString() + defused;
+        match = excludes.traversalPatternMatch(defusedPath, type);
+    }
     return match != CSYNC_NOT_EXCLUDED && match != CSYNC_FILE_EXCLUDE_CONFLICT;
 }
 
@@ -65,7 +76,8 @@ CreateCollisionAction onCreateCollision(quint64 createOptions, const CollisionSi
     if (local.isDir != server.isDir) {
         return CreateCollisionAction::FailWithFilenameCollision;
     }
-    if (createOptions & CreateOption::MayAlreadyExist) {
+    // two directories merge, as in the classic client: their children are created one by one
+    if (local.isDir || (createOptions & CreateOption::MayAlreadyExist)) {
         return CreateCollisionAction::AdoptServerItem;
     }
     if (!local.isDir && sameContent(local.size, local.checksumHeader, server.size, server.checksumHeader)) {
