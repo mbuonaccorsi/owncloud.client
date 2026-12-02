@@ -2062,6 +2062,53 @@ private Q_SLOTS:
         QVERIFY(controller->store()->space(QStringLiteral("S1")));
     }
 
+    /** The domain removal that one Space needs covers the drains in flight: A drains (its barrier hangs), the server of another Space goes
+     * away, B can't drain and the domain goes. When the system has removed it, A is gone as well, without its barrier (which is then
+     * ignored when it passes late), and the domain was removed once.
+     */
+    void testDomainRemovalCoversTheDrainsInFlight()
+    {
+        FileInfo remote;
+        for (const auto &space : {QStringLiteral("S0"), QStringLiteral("S1"), QStringLiteral("S2")}) {
+            remote.mkdir(space);
+            remote.insert(space + QStringLiteral("/readme.txt"), quint64(10), 'R');
+        }
+        Fixture f(remote);
+        for (const auto &space : {QStringLiteral("S0"), QStringLiteral("S1"), QStringLiteral("S2")}) {
+            QVERIFY(f.attach(space));
+        }
+        QPointer<ModelHost> host = f.host;
+        host->immediate = false;
+        int done = 0;
+        f.controller->detachSpace(QStringLiteral("S0"));
+        f.controller->removeSpace(QStringLiteral("S0"), [&] { ++done; });
+        QTRY_VERIFY(!host->ops.isEmpty() && host->ops.first().kind == ModelHost::Op::Barrier);
+        const auto barrier = host->ops.takeFirst();
+        QCOMPARE(done, 0);
+        // the server of S2 goes away: S1 can't be drained
+        f.controller->setHostState(QStringLiteral("S2"), Vfs::HostState::Offline);
+        f.controller->detachSpace(QStringLiteral("S1"));
+        f.controller->removeSpace(QStringLiteral("S1"), [&] { ++done; });
+        QTRY_VERIFY(!host->ops.isEmpty() && host->ops.last().kind == ModelHost::Op::Remove);
+        QCOMPARE(host->ops.size(), 1);
+        const auto removal = host->ops.takeFirst();
+        host->finishRemoval(removal, {}, {});
+        // both are gone, the domain is set up again for S2 (its setup waits for us)
+        QVERIFY(!f.controller->store()->space(QStringLiteral("S0")));
+        QVERIFY(!f.controller->store()->space(QStringLiteral("S1")));
+        QVERIFY(f.controller->store()->space(QStringLiteral("S2")));
+        QCOMPARE(done, 2);
+        QVERIFY(f.controller->spacesBeingRemoved().isEmpty());
+        // S0's barrier passes late: nothing happens (no second removal, no deletion announced for rows that are gone)
+        host->clearCalls();
+        barrier.done({});
+        QTest::qWait(20);
+        QVERIFY(!host->calls().contains(QStringLiteral("signalEnumerator(%1)").arg(workingSetId())));
+        for (const auto &op : std::as_const(host->ops)) {
+            QVERIFY(op.kind == ModelHost::Op::Add);
+        }
+    }
+
     /** The barrier of a drain passes when no other Space stays any more (the others went meanwhile, here: their rows are gone and none is
      * attached): the Space can't just be dropped from a domain that then has no Space; the domain goes with it, and nothing is left.
      */
