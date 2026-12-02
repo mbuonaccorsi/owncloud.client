@@ -10,6 +10,7 @@
 #include <QSet>
 
 #include <algorithm>
+#include <functional>
 #include <tuple>
 
 using namespace OCC;
@@ -110,7 +111,9 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
 
     ItemStore::Transaction transaction(*store);
 
-    // the listings that pass the directory-level guard
+    // the listings that pass the directory-level guard; one that doesn't holds back the deletions of
+    // the pass, as a failed listing does: what moved into its directory is in no applied listing
+    bool listingSkipped = false;
     QList<const DirectoryListing *> passing;
     for (const auto &listing : listings) {
         const auto existing = store->item(listing.dirId, /*includeDeleted=*/true);
@@ -120,6 +123,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
             if (live != listing.listedLive || childrenEtag.isNull() != listing.listedChildrenEtag.isNull() || childrenEtag != listing.listedChildrenEtag) {
                 qCInfo(lcFpScanner) << "Skipping the listing of" << listing.dirId << ": the directory changed since it was listed";
                 result.skipped = true;
+                listingSkipped = true;
                 continue;
             }
         }
@@ -127,6 +131,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
             // its children would land under a tombstone
             qCWarning(lcFpScanner) << "Skipping the listing of" << listing.dirId << ": it has no live row";
             result.skipped = true;
+            listingSkipped = true;
             continue;
         }
         passing.append(&listing);
@@ -141,6 +146,45 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
         }
     }
 
+    // ids listed somewhere in this pass: when they sit below a row being tombstoned they moved, and their upserts move them
+    QSet<QString> movedIfBelow(listedIn.keyBegin(), listedIn.keyEnd());
+    for (const auto *listing : std::as_const(passing)) {
+        movedIfBelow.insert(listing->dirId);
+    }
+    // tombstones id with its subtree, except for what moved out of it (see movedIfBelow); false on a database error
+    std::function<bool(const QString &)> tombstoneLeavingMoved = [&](const QString &id) {
+        bool anyMoved = false;
+        QStringList pending;
+        for (const auto &child : store->children(id, {}, -1)) {
+            pending.append(child.id);
+        }
+        while (!pending.isEmpty() && !anyMoved) {
+            const QString current = pending.takeLast();
+            anyMoved = movedIfBelow.contains(current);
+            for (const auto &child : store->children(current, {}, -1)) {
+                pending.append(child.id);
+            }
+        }
+        if (!anyMoved) {
+            return store->tombstoneSubtree(id) >= 0;
+        }
+        if (store->tombstone(id) < 0) {
+            return false;
+        }
+        for (const auto &child : store->children(id, {}, -1)) {
+            if (movedIfBelow.contains(child.id)) {
+                qCInfo(lcFpScanner) << "Keeping" << child.id << child.name << ": it moved out of" << id;
+                continue;
+            }
+            if (!tombstoneLeavingMoved(child.id)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // listed directories whose children_etag stays: a listed child directory has changes nobody walked yet
+    QSet<QString> holdChildrenEtag;
+
     QSet<QString> seen;
     QList<std::pair<const DirectoryListing *, QSet<QString>>> applied;
     for (const auto *listing : std::as_const(passing)) {
@@ -154,6 +198,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
         if (!existing) {
             // tombstoned by an earlier listing of this commit
             result.skipped = true;
+            listingSkipped = true;
             continue;
         }
         if (isNewer(existing)) {
@@ -196,10 +241,16 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
                 continue;
             }
             seen.insert(child.id);
-            if (options.guardSeq >= 0 && isNewer(store->item(child.id, /*includeDeleted=*/true))) {
+            const auto storedChild = store->item(child.id, /*includeDeleted=*/true);
+            if (options.guardSeq >= 0 && isNewer(storedChild)) {
                 qCInfo(lcFpScanner) << "Not overwriting" << child.id << child.name << ": it changed since it was listed";
                 result.skipped = true;
                 continue;
+            }
+            if (options.holdForChangedListedChildren && child.isDir && storedChild && !storedChild->deleted && storedChild->isDir
+                && !storedChild->childrenEtag.isNull() && storedChild->childrenEtag != child.etag) {
+                // the scan reaches that child only through this directory: it must still look changed
+                holdChildrenEtag.insert(listing->dirId);
             }
             // a new item took the name of one that is gone: the old row goes now, also while
             // other tombstones are held back, so that no two live rows share a name
@@ -215,7 +266,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
                     break;
                 }
                 qCInfo(lcFpScanner) << "Replaced on the server:" << old.id << old.name << "by" << child.id;
-                if (store->tombstoneSubtree(old.id) < 0) {
+                if (!tombstoneLeavingMoved(old.id)) {
                     return result;
                 }
             }
@@ -255,7 +306,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
             }
         }
 
-        if (!options.tombstoneMissing) {
+        if (!options.tombstoneMissing || listingSkipped) {
             continue;
         }
         for (const auto &stored : store->children(listing->dirId, {}, -1)) {
@@ -279,15 +330,19 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
         if (!listing->makeUnlisted) {
             continue;
         }
+        const auto children = store->children(listing->dirId, {}, -1);
+        if (options.guardSeq >= 0 && std::any_of(children.cbegin(), children.cend(), [&](const StoredItem &child) { return subtreeHasNewer(child.id); })) {
+            // written meanwhile: unlisting now would leave that row live below an unlisted directory,
+            // which no pass visits; it stays listed, and the follow-up pass tries again
+            qCInfo(lcFpScanner) << "Not making" << listing->dirId << "unlisted yet: a row below it changed since the pass started";
+            result.skipped = true;
+            continue;
+        }
         qCInfo(lcFpScanner) << "Making" << listing->dirId << "unlisted";
         if (!store->setChildrenEtag(listing->dirId, QString())) {
             return result;
         }
-        for (const auto &stored : store->children(listing->dirId, {}, -1)) {
-            if (options.guardSeq >= 0 && subtreeHasNewer(stored.id)) {
-                result.skipped = true;
-                continue;
-            }
+        for (const auto &stored : children) {
             if (store->tombstoneSubtree(stored.id) < 0) {
                 return result;
             }
@@ -298,7 +353,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
     if (options.recordChildrenEtags && !result.skipped) {
         for (const auto &entry : std::as_const(applied)) {
             const DirectoryListing *listing = entry.first;
-            if (listing->withChildren && !options.keepChildrenEtag.contains(listing->dirId)) {
+            if (listing->withChildren && !options.keepChildrenEtag.contains(listing->dirId) && !holdChildrenEtag.contains(listing->dirId)) {
                 // false for a vanished row; a database error fails the transaction
                 std::ignore = store->setChildrenEtag(listing->dirId, listing->self.etag);
             }
@@ -322,6 +377,7 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
     }
     result.ok = true;
     result.changed = store->currentSeq() != seqBefore;
+    result.childrenEtagHeld = !holdChildrenEtag.isEmpty();
     return result;
 }
 
@@ -525,6 +581,8 @@ void RemoteChangeScanner::commit()
 
     ApplyOptions options;
     options.guardSeq = _guardSeq;
+    // this pass walks those children itself
+    options.holdForChangedListedChildren = false;
     options.tombstoneMissing = tombstones;
     options.recordChildrenEtags = tombstones;
     for (const auto &[dirId, error] : std::as_const(_failures)) {

@@ -68,6 +68,12 @@ struct ApplyOptions
     qint64 guardSeq = -1;
     /// When not null, written to the Space's last_root_etag in the same transaction (only if nothing was skipped).
     QString lastRootEtag;
+    /** Keep a directory's old children_etag when one of its listed child directories (children_etag
+     * not NULL) came back with an etag other than that children_etag: a scan reaches the child only
+     * through the directory, which must still look changed (ApplyResult::childrenEtagHeld).
+     * For a single listing (enumerateItems); the scanner walks such children in the same pass.
+     */
+    bool holdForChangedListedChildren = true;
 };
 
 /// What applyListings() did.
@@ -82,6 +88,8 @@ struct ApplyResult
      * No children_etag and no last_root_etag were written; another pass is needed.
      */
     bool skipped = false;
+    /// holdForChangedListedChildren kept a directory's children_etag: a scan should walk below it.
+    bool childrenEtagHeld = false;
     /// per applied directory id (withChildren only): the names withheld for a name clash, possibly empty
     QMap<QString, QStringList> withheld;
 };
@@ -107,7 +115,8 @@ QString clashKey(const QString &name);
  *   order; the other is withheld: not stored, logged and reported in ApplyResult::withheld.
  *   A child that takes the name (clashKey()) of a live row the listings no longer contain
  *   replaces it: the old row is tombstoned with its subtree at once, also while
- *   tombstoneMissing is off, so that no two live rows of a directory share a name.
+ *   tombstoneMissing is off, so that no two live rows of a directory share a name. What is
+ *   listed elsewhere in the listings is left out of that subtree: it moved, and its upsert moves it.
  * Rows newer than ApplyOptions::guardSeq are not written (and a child is not stored when the
  * row it would replace is newer).
  *
@@ -115,8 +124,10 @@ QString clashKey(const QString &name);
  * not a delete): any remaining live row whose name clashes with a listed child is tombstoned
  * (the invariant); with tombstoneMissing, every live stored child of an applied directory that
  * was in none of the listings is tombstoned with its subtree, unless a row of that subtree is
- * newer than guardSeq. Withheld items count as not listed. makeUnlisted directories are made
- * unlisted. Finally, when nothing was skipped, each applied directory's children_etag becomes
+ * newer than guardSeq. Withheld items count as not listed. A listing skipped by the guard holds
+ * these deletions back, as a failed listing does (what moved into its directory is in no
+ * applied listing). makeUnlisted directories are made unlisted, unless a row below one is newer
+ * than guardSeq (then it stays listed and the commit counts as skipped). Finally, when nothing was skipped, each applied directory's children_etag becomes
  * its self etag (recordChildrenEtags, except keepChildrenEtag) and lastRootEtag is written.
  */
 ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<DirectoryListing> &listings, const ApplyOptions &options);

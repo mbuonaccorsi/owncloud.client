@@ -2172,10 +2172,9 @@ private Q_SLOTS:
         QVERIFY(run.completePasses() > 0);
     }
 
-    /** Known defect: a directory replaced by a new one of the same name (another id) is tombstoned with its subtree at once, while
-     * the pass applies the listings, before the listing of the directory that something moved into is applied. What moved out of
-     * the old directory is tombstoned, then revived: a moved directory loses its listed state and its children are deleted
-     * (they come back when it is enumerated), a moved file loses its materialized flag.
+    /** A directory replaced by a new one of the same name (another id) is tombstoned with its subtree at once, while the pass
+     * applies the listings, before the listing of the directory that something moved into is applied. What moved out of the old
+     * directory (it is in another listing of the pass) is left out of that tombstone: it keeps its listed state and its children.
      */
     void testReplacedDirectoryKeepsWhatMovedOut()
     {
@@ -2202,14 +2201,12 @@ private Q_SLOTS:
         QVERIFY(!space.store().item(oldBId));
         QCOMPARE(space.store().item(dId)->parentId, idOf(space.remote(), QStringLiteral("C")));
         const auto batch = space.store().changesSince(anchor, 100);
-        QEXPECT_FAIL("", "a moved-out subtree of a replaced directory is tombstoned before it is moved", Continue);
         QVERIFY(!batch.deletedIds.contains(d1Id));
-        QEXPECT_FAIL("", "a moved-out subtree of a replaced directory is tombstoned before it is moved", Continue);
         QVERIFY(!space.store().item(dId)->childrenEtag.isNull());
     }
 
-    /** Known defect: the commit holds back no deletions when a listing was skipped because it changed meanwhile (as it does for a
-     * failed listing). What moved into the skipped directory is missing from every applied listing: tombstoned, with its subtree.
+    /** A listing skipped because its directory changed meanwhile holds back the deletions of the pass, as a failed listing does:
+     * what moved into the skipped directory is missing from every applied listing, and must not be tombstoned.
      */
     void testSkippedListingDoesNotDeleteWhatMovedIntoIt()
     {
@@ -2240,7 +2237,6 @@ private Q_SLOTS:
         QVERIFY(space.scan());
         QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
         QVERIFY(space.scanner().followUpNeeded());
-        QEXPECT_FAIL("", "D is in no applied listing, so it is tombstoned although it only moved", Continue);
         QVERIFY(space.store().item(d1Id));
 
         QVERIFY(space.scan());
@@ -2248,9 +2244,9 @@ private Q_SLOTS:
         QCOMPARE(space.store().item(dId)->parentId, idOf(space.remote(), QStringLiteral("C")));
     }
 
-    /** Known defect: enumerateItems() of a directory records its current etag as children_etag. When a listed directory below it
-     * changed before, the scan finds nothing different at the directory, and does not walk to the changed one: its change is lost
-     * until something changes below the directory again.
+    /** enumerateItems() of a directory would record its current etag as children_etag. When a listed directory below it changed
+     * before, the scan would find nothing different at the directory and never walk to the changed one: the directory keeps its old
+     * children_etag instead (ApplyResult::childrenEtagHeld), so the scan walks through it.
      */
     void testEnumeratingAnAncestorHidesAChangedListedDescendant()
     {
@@ -2268,12 +2264,11 @@ private Q_SLOTS:
         QVERIFY(result.ok && !result.skipped);
         QVERIFY(space.scan());
         QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
-        QEXPECT_FAIL("", "A looks unchanged to the scan, so S is not walked", Continue);
         QCOMPARE(space.row(QStringLiteral("A/S/s1"))->size, 9);
     }
 
-    /** Known defect: when a directory that answers 403 has a row that was written meanwhile, it becomes unlisted but its children
-     * stay (that commit is skipped); no later pass visits an unlisted directory, so they stay for good.
+    /** A directory that answers 403 while a row below it was written meanwhile is not made unlisted in that pass: unlisted with a
+     * live child, no later pass would visit it. It stays listed with its children, and the follow-up pass unlists it.
      */
     void testUnlistedDirectoryLosesItsChildrenDespiteAWriter()
     {
@@ -2297,14 +2292,23 @@ private Q_SLOTS:
         };
         QVERIFY(space.scan());
         QVERIFY(space.scanner().followUpNeeded());
-        QVERIFY(space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
+        // not unlisted in this pass: it stays listed, with its children
+        QVERIFY(!space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
+        QVERIFY(space.store().item(u1Id));
 
-        fakeAm(space.account())->errorPaths().clear();
+        // the follow-up pass (still 403) unlists it
         QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(!space.scanner().followUpNeeded());
+        QVERIFY(space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
+        QVERIFY(!space.store().item(u1Id));
+
+        // unlisted: later passes don't walk it
+        fakeAm(space.account())->errorPaths().clear();
+        space.requests.clear();
         QVERIFY(space.scan());
         QVERIFY(space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
-        QEXPECT_FAIL("", "nothing revisits an unlisted directory whose children survived the unlisting", Continue);
-        QVERIFY(!space.store().item(u1Id));
+        QVERIFY(!propfindPaths(space.requests).contains(QStringLiteral("A/U")));
     }
 };
 

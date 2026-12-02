@@ -717,6 +717,34 @@ private Q_SLOTS:
         QCOMPARE(space.store.item(aId)->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
     }
 
+    void testEnumeratingAnAncestorOfAChangedDirectoryRequestsAScan()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/S"));
+        remote.insert(QStringLiteral("A/S/s1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 1);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A/S"))).size(), 1);
+        QVERIFY(space.scan());
+        const QString aId = space.idOf(QStringLiteral("A"));
+        const QString aChildrenEtag = space.store.item(aId)->childrenEtag;
+        const auto scans = space.scans.size();
+
+        // S changes; the user opens A before any scan
+        space.remote().setContents(QStringLiteral("A/S/s1"), 9_B);
+        QCOMPARE(space.enumerateAll(aId).size(), 1);
+        // A still looks changed, and a scan is on its way: it walks A, then S
+        QCOMPARE(space.store.item(aId)->childrenEtag, aChildrenEtag);
+        QTRY_COMPARE(space.scans.size(), scans + 1);
+        QVERIFY2(!space.scans.last(), qPrintable(space.scans.last().message));
+        QCOMPARE(space.store.item(space.idOf(QStringLiteral("A/S/s1")))->size, 9);
+        QCOMPARE(space.store.item(aId)->childrenEtag, QString::fromUtf8(space.remote().find(QStringLiteral("A"))->etag));
+    }
+
     void testFetchDuringAScanIsNotOverwritten()
     {
         Space space(FileInfo::A12_B12_C12_S12());

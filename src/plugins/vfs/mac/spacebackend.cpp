@@ -454,6 +454,10 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
             if (result.changed) {
                 signalWorkingSet();
             }
+            if (result.childrenEtagHeld) {
+                // a listed directory below changed: only a scan walks there
+                requestScan();
+            }
             servePage(containerId, QString(), _store->currentSeq(), completion);
         });
 }

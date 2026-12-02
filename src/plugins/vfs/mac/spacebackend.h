@@ -39,7 +39,8 @@ class TransferManager;
  * - enumerateItems(): the first page lists the directory (depth 1) and applies it in one
  *   transaction (applyListings(), remotechangescanner.h: name clashes withheld, children no
  *   longer listed tombstoned, children_etag recorded; skipped when the directory's children_etag
- *   or live state changed while it was listed); every page is then served from the store
+ *   or live state changed while it was listed; when a listed child directory has changes no scan
+ *   walked yet, the directory's children_etag stays and a scan is requested); every page is then served from the store
  *   in keyset pages of pageSize() (fptypes.h page tokens; later pages use no network). A first
  *   page whose listing changed the store signals the working set; so does the last page when the
  *   store's seq moved since the first page was served.
