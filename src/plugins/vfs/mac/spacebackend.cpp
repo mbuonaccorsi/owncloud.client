@@ -3,18 +3,34 @@
 
 #include "spacebackend.h"
 
+#include "conflictpolicy.h"
 #include "fileproviderhost.h"
 #include "itemconversion.h"
 #include "remotechangescanner.h"
 #include "transfermanager.h"
 
+#include "abstractnetworkjob.h"
 #include "account.h"
+#include "common/checksums.h"
+#include "common/utility.h"
+#include "creds/abstractcredentials.h"
+#include "csync_exclude.h"
+#include "networkjobs.h"
+#include "propagateremotedelete.h"
+#include "propagateremotemove.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFutureWatcher>
 #include <QLoggingCategory>
+#include <QPromise>
+#include <QThreadPool>
 
 #include <algorithm>
 #include <utility>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace OCC;
@@ -46,9 +62,9 @@ Error naming(Error error, const QString &id)
     return error;
 }
 
-Error notPermitted()
+Error storeFailed()
 {
-    return {ErrorCode::NotPermitted, SpaceBackend::tr("Changes are not supported yet: this folder is read-only"), {}};
+    return {ErrorCode::CannotSynchronize, SpaceBackend::tr("Could not store the item's details"), {}};
 }
 
 QString joinPath(const QString &dir, const QString &name)
@@ -56,7 +72,304 @@ QString joinPath(const QString &dir, const QString &name)
     return dir.isEmpty() ? name : dir + QLatin1Char('/') + name;
 }
 
+QString lastSegment(const QString &path)
+{
+    return path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
 }
+
+/// A name the server can store as one path segment.
+bool isStorableName(const QString &name)
+{
+    return !name.isEmpty() && name != QLatin1String(".") && name != QLatin1String("..") && !name.contains(QLatin1Char('/'));
+}
+
+/// The size of the file behind fd; 0 when unknown.
+qint64 sizeOf(int fd)
+{
+    struct stat info = {};
+    return fd >= 0 && ::fstat(fd, &info) == 0 ? static_cast<qint64>(info.st_size) : 0;
+}
+
+/// The modification time (seconds since the epoch) of the file behind fd; 0 when unknown.
+qint64 mtimeOf(int fd)
+{
+    struct stat info = {};
+    return fd >= 0 && ::fstat(fd, &info) == 0 ? static_cast<qint64>(info.st_mtimespec.tv_sec) : 0;
+}
+
+/// A network job that knows its current reply, to tell one parked in the JobQueue for a credential
+/// refresh (its reply finished, no finishedSignal yet) from one that is running or not sent yet.
+class ReplyTracking
+{
+public:
+    bool isParked() const { return _currentReply && _currentReply->isFinished(); }
+
+protected:
+    void track(QNetworkReply *reply) { _currentReply = reply; }
+
+private:
+    QPointer<QNetworkReply> _currentReply;
+};
+
+template <typename Job>
+class Tracked : public Job, public ReplyTracking
+{
+public:
+    using Job::Job;
+
+protected:
+    void newReplyHook(QNetworkReply *reply) override
+    {
+        Job::newReplyHook(reply);
+        track(reply);
+    }
+};
+
+/// A DELETE with an optional If-Match (DeleteJob sends none).
+class ConditionalDeleteJob : public DeleteJob
+{
+public:
+    ConditionalDeleteJob(Account *account, const QUrl &url, const QString &path, const QString &ifMatchEtag)
+        : DeleteJob(account, url, path)
+        , _ifMatchEtag(Utility::normalizeEtag(ifMatchEtag))
+    {
+    }
+
+    void start() override
+    {
+        QNetworkRequest request;
+        if (!_ifMatchEtag.isEmpty()) {
+            // quoted, as the server sends its etags
+            request.setRawHeader("If-Match", QStringLiteral("\"%1\"").arg(_ifMatchEtag).toUtf8());
+        }
+        sendRequest("DELETE", request);
+        AbstractNetworkJob::start();
+    }
+
+private:
+    const QString _ifMatchEtag;
+};
+
+}
+
+/** One MKCOL, MOVE or DELETE, with the lifecycle of RemoteListingJob (remotelisting.h).
+ *
+ * done runs exactly once, on the main thread, never from start(); the request then deletes itself.
+ * done may delete the request or its parent. abort() runs done at once with Cancelled; discard()
+ * and destruction end the request without running done. A 2xx is success (WriteReply carries
+ * OC-FileId and the etag); anything else maps as errorForFailedRequest() (remotelisting.h), with
+ * the status in WriteReply for the caller's own mapping (405, 409, 412).
+ * Credentials and the watchdog as for listings: a job parked for a failed credential refresh ends
+ * with NotAuthenticated (signed out) or ServerUnreachable; no reply within watchdogInterval() ends it too.
+ */
+class SpaceBackend::WriteJob : public QObject
+{
+public:
+    explicit WriteJob(QObject *parent)
+        : QObject(parent)
+    {
+    }
+
+    ~WriteJob() override
+    {
+        // emits nothing
+        _done = nullptr;
+        release();
+    }
+
+    /// Runs job (not parented: it is deleted here, at once or later); isParked tells whether it waits in the JobQueue.
+    void start(Account *account, AbstractNetworkJob *job, std::function<bool()> isParked, WriteDone done)
+    {
+        Q_ASSERT(account && !_job && !_finished);
+        _account = account;
+        _job = job;
+        _isParked = std::move(isParked);
+        _done = std::move(done);
+        connect(job, &AbstractNetworkJob::finishedSignal, this, [this] {
+            const CallbackScope scope(this);
+            onFinished();
+        });
+        // AbstractNetworkJob deletes itself without finishedSignal when the account is gone mid-way
+        // or when aborted before it was ever sent (queued for credentials, then JobQueue::clear())
+        connect(job, &QObject::destroyed, this, [this] {
+            const CallbackScope scope(this);
+            finish(interrupted(SpaceBackend::tr("The request was interrupted")), {});
+        });
+        if (auto credentials = account->credentials()) {
+            // as RemoteListingJob: only a job parked for the failed refresh is dead now
+            _authFailedConnection = connect(credentials, &AbstractCredentials::authenticationFailed, this, [this] {
+                const CallbackScope scope(this);
+                if (!_job || !_isParked()) {
+                    return;
+                }
+                const auto credentials = _account ? _account->credentials() : nullptr;
+                if (credentials && credentials->ready()) {
+                    finish({ErrorCode::ServerUnreachable, SpaceBackend::tr("The credentials could not be refreshed"), {}}, {});
+                } else {
+                    finish({ErrorCode::NotAuthenticated, SpaceBackend::tr("The credentials were rejected"), {}}, {});
+                }
+            });
+        }
+        _watchdog = new QTimer;
+        _watchdog->setSingleShot(true);
+        _watchdog->setInterval(watchdogInterval(AbstractNetworkJob::httpTimeout));
+        connect(_watchdog, &QTimer::timeout, this, [this] {
+            qCWarning(lcFpSpace) << "A request didn't finish within" << _watchdog->interval() << "ms";
+            finish(interrupted(SpaceBackend::tr("Connection timed out")), {});
+        });
+        _watchdog->start();
+        job->start();
+    }
+
+    void abort() { finish({ErrorCode::Cancelled, SpaceBackend::tr("The request was cancelled"), {}}, {}); }
+
+    /// Ends the request without running done.
+    void discard()
+    {
+        _done = nullptr;
+        finish({}, {});
+    }
+
+private:
+    /// Marks code running inside a signal of the network job or of the credentials: the job is then deleted later.
+    class CallbackScope
+    {
+    public:
+        explicit CallbackScope(WriteJob *owner)
+            : _owner(owner)
+        {
+            ++owner->_callbackDepth;
+        }
+        ~CallbackScope()
+        {
+            // done may have destroyed the owner
+            if (_owner) {
+                --_owner->_callbackDepth;
+            }
+        }
+
+    private:
+        QPointer<WriteJob> _owner;
+    };
+
+    Error interrupted(const QString &message) const
+    {
+        if (credentialsPending(_account)) {
+            return {ErrorCode::NotAuthenticated, SpaceBackend::tr("The request is waiting for credentials"), {}};
+        }
+        return {ErrorCode::ServerUnreachable, message, {}};
+    }
+
+    void onFinished()
+    {
+        QNetworkReply *reply = _job->reply();
+        WriteReply out;
+        out.httpStatus = _job->httpStatusCode();
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString message = out.httpStatus >= 400 ? _job->errorStringParsingBody() : _job->errorString();
+            finish(errorForFailedRequest(reply->error(), out.httpStatus, _job->timedOut(), message), out);
+            return;
+        }
+        if (out.httpStatus / 100 != 2) {
+            // the AccessManager doesn't follow redirects
+            finish(errorForFailedRequest(QNetworkReply::NoError, out.httpStatus, false,
+                       SpaceBackend::tr("Unexpected reply %1 from the server (Location: %2)")
+                           .arg(QString::number(out.httpStatus), QString::fromUtf8(reply->rawHeader("Location")))),
+                out);
+            return;
+        }
+        out.fileId = QString::fromUtf8(reply->rawHeader("OC-FileId"));
+        // as getEtagFromReply() (owncloudpropagator_p.h)
+        QByteArray etag = reply->rawHeader("OC-ETag");
+        if (etag.isEmpty()) {
+            etag = reply->rawHeader("ETag");
+        }
+        out.etag = Utility::normalizeEtag(QString::fromUtf8(etag));
+        finish({}, out);
+    }
+
+    /// Drops the credentials connection, the watchdog and the network job.
+    void release()
+    {
+        disconnect(_authFailedConnection);
+        if (_watchdog) {
+            // we may be inside its timeout()
+            _watchdog->disconnect(this);
+            _watchdog->stop();
+            _watchdog->deleteLater();
+            _watchdog.clear();
+        }
+        if (_job) {
+            QPointer<AbstractNetworkJob> job = _job;
+            _job.clear();
+            job->disconnect(this);
+            // a running request ends now; a finished reply (e.g. a 401 parked in the JobQueue) ignores this
+            job->abort();
+            if (job) {
+                if (_callbackDepth > 0) {
+                    // inside the job's signal: deleting it there is a use after free
+                    job->deleteLater();
+                } else {
+                    // at once, so that a parked job is gone from the JobQueue before it can be retried
+                    delete job.data();
+                }
+            }
+        }
+    }
+
+    void finish(const Error &error, const WriteReply &reply)
+    {
+        if (_finished) {
+            return;
+        }
+        _finished = true;
+        release();
+        // done may delete us or our parent
+        QPointer<WriteJob> self(this);
+        if (auto done = std::exchange(_done, {})) {
+            done(error, reply);
+        }
+        if (self) {
+            deleteLater();
+        }
+    }
+
+    QPointer<Account> _account;
+    QPointer<AbstractNetworkJob> _job;
+    std::function<bool()> _isParked;
+    WriteDone _done;
+    QPointer<QTimer> _watchdog;
+    QMetaObject::Connection _authFailedConnection;
+    int _callbackDepth = 0;
+    bool _finished = false;
+};
+
+/// The state of one createItem or modifyItem: its descriptor and completion.
+struct SpaceBackend::Write
+{
+    quint64 requestId = 0;
+    QString transferId;
+    /// the contents, -1 for none; owned, each upload gets a dup()
+    int fd = -1;
+    /// the contents' modification time (X-OC-Mtime, the conflict copy's name), seconds since the epoch
+    qint64 mtime = 0;
+    WriteCompletion completion;
+
+    Write() = default;
+    ~Write() { close(); }
+    Q_DISABLE_COPY_MOVE(Write)
+
+    void close() { closeDescriptor(std::exchange(fd, -1)); }
+
+    /// Closes the descriptor, then completes once.
+    void complete(const Error &error, const Item &item, bool shouldFetchContent)
+    {
+        close();
+        if (auto done = std::exchange(completion, {})) {
+            done(error, item, 0, shouldFetchContent);
+        }
+    }
+};
 
 SpaceBackend::SpaceBackend(Account *account, const SpaceRow &space, ItemStore *store, FileProviderHost *host, QObject *parent)
     : SpaceService(parent)
@@ -128,16 +441,65 @@ Error SpaceBackend::unavailable() const
     Q_UNREACHABLE();
 }
 
+Error SpaceBackend::writeUnavailable() const
+{
+    if (const auto error = unavailable()) {
+        return error;
+    }
+    if (!_started || !_account) {
+        return {ErrorCode::ServerUnreachable, tr("The Space is not connected to the server yet"), {}};
+    }
+    return {};
+}
+
 quint64 SpaceBackend::addPending(std::function<void(const Error &error)> fail, const QString &transferId)
 {
     const quint64 requestId = ++_nextRequestId;
-    _pending.emplace(requestId, Pending{transferId, {}, std::move(fail)});
+    _pending.emplace(requestId, Pending{transferId, {}, {}, std::move(fail)});
     return requestId;
 }
 
 bool SpaceBackend::takePending(quint64 requestId)
 {
     return _pending.erase(requestId) > 0;
+}
+
+void SpaceBackend::endPending(quint64 requestId, const Error &error)
+{
+    const auto it = _pending.find(requestId);
+    if (it == _pending.end()) {
+        return;
+    }
+    Pending request = std::move(it->second);
+    _pending.erase(it);
+    if (request.listing) {
+        request.listing->disconnect(this);
+        request.listing->abort();
+    }
+    if (request.write) {
+        request.write->discard();
+    }
+    request.fail(error);
+}
+
+void SpaceBackend::abortPending(const Error &error)
+{
+    // silence everything first; the completions may do anything, also destroy us
+    auto pending = std::exchange(_pending, {});
+    for (auto &[requestId, request] : pending) {
+        if (request.listing) {
+            request.listing->disconnect(this);
+            request.listing->abort();
+        }
+        if (request.write) {
+            request.write->discard();
+        }
+    }
+    // their callbacks find nothing pending; the descriptors are closed
+    _transfers->abortAll(error);
+    for (auto &[requestId, request] : pending) {
+        request.fail(error);
+    }
 }
 
 void SpaceBackend::list(quint64 requestId, const QString &relPath, PropfindJob::Depth depth, ListingDone done)
@@ -229,21 +591,7 @@ void SpaceBackend::stop()
     _scanQueued = false;
     _retryTimer->stop();
     _scanner->abort();
-
-    // silence everything first; the completions may do anything, also destroy us
-    auto pending = std::exchange(_pending, {});
-    for (auto &[requestId, request] : pending) {
-        if (request.listing) {
-            request.listing->disconnect(this);
-            request.listing->abort();
-        }
-    }
-    const Error error{ErrorCode::ServerUnreachable, tr("The Space was shut down"), {}};
-    // their callbacks find nothing pending; the descriptors are closed
-    _transfers->abortAll(error);
-    for (auto &[requestId, request] : pending) {
-        request.fail(error);
-    }
+    abortPending({ErrorCode::ServerUnreachable, tr("The Space was shut down"), {}});
 }
 
 void SpaceBackend::setHostState(Vfs::HostState state)
@@ -253,9 +601,18 @@ void SpaceBackend::setHostState(Vfs::HostState state)
     }
     qCInfo(lcFpSpace) << "Space" << _space.spaceId << "host state" << state;
     _hostState = state;
-    if (state == Vfs::HostState::SignedOut) {
-        // transfers parked for credentials would otherwise wait for their watchdog
-        _transfers->abortAll({ErrorCode::NotAuthenticated, tr("Signed out of the account"), {}});
+    if (state != Vfs::HostState::Online && !_stopped) {
+        // what is in flight ends now (requests parked for credentials would otherwise wait for
+        // their watchdog); a running pass runs again once Online
+        if (_scanner->isRunning()) {
+            _scanner->abort();
+            _scanQueued = true;
+        }
+        QPointer<SpaceBackend> guard(this);
+        abortPending(unavailable());
+        if (!guard) {
+            return;
+        }
     }
     if (_scanQueued) {
         requestScan();
@@ -427,10 +784,13 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
     listing.guarded = true;
     listing.listedLive = true;
     listing.listedChildrenEtag = container->childrenEtag;
+    // rows written meanwhile (a write, a fetch) are newer than this listing: they are left alone
+    ApplyOptions options;
+    options.guardSeq = _store->currentSeq();
 
     const quint64 requestId = addPending([completion](const Error &error) { completion(error, {}, {}); });
     list(requestId, *relPath, PropfindJob::Depth::One,
-        [this, requestId, containerId, listing, completion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) mutable {
+        [this, requestId, containerId, listing, options, completion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) mutable {
             takePending(requestId);
             if (error) {
                 if (error.code == ErrorCode::NoSuchItem) {
@@ -449,14 +809,18 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
             }
             listing.self = self;
             listing.children = children;
-            const auto result = applyListings(_store, _space, {listing}, ApplyOptions{});
+            const auto result = applyListings(_store, _space, {listing}, options);
             if (!result.ok) {
                 completion({ErrorCode::CannotSynchronize, tr("Could not store the folder listing"), {}}, {}, {});
                 return;
             }
             if (result.skipped) {
-                // the store has a newer view of the directory than this listing: serve that
+                // the store has a newer view of the directory, or of rows in it, than this listing: serve that
                 qCInfo(lcFpSpace) << "The listing of" << containerId << "is older than the store's; serving the store";
+                if (result.changed) {
+                    // what the listing could apply
+                    signalWorkingSet();
+                }
                 servePage(containerId, QString(), _store->currentSeq(), completion);
                 return;
             }
@@ -619,47 +983,910 @@ void SpaceBackend::onDownloaded(
         });
 }
 
-void SpaceBackend::createItem(const Item &, quint64, int fd, quint64, const QString &, WriteCompletion completion)
+// Writes (plan §4.5, §4.7)
+
+const ExcludedFiles &SpaceBackend::excludes()
 {
-    closeDescriptor(fd);
-    completion(notPermitted(), {}, 0, false);
+    if (!_excludes) {
+        _excludes = ConflictPolicy::createDefaultExcludes();
+    }
+    return *_excludes;
 }
 
-void SpaceBackend::modifyItem(const Item &, const ItemVersion &, quint64, int fd, quint64, const QString &, WriteCompletion completion)
+StoredItem SpaceBackend::rowFrom(const RemoteItem &remote, const QString &parentId, const QString &name) const
 {
-    closeDescriptor(fd);
-    completion(notPermitted(), {}, 0, false);
+    StoredItem row;
+    row.id = remote.id;
+    row.spaceId = _space.spaceId;
+    row.parentId = parentId;
+    row.name = remote.name.isEmpty() ? name : remote.name;
+    row.isDir = remote.isDir;
+    row.size = remote.size;
+    row.mtime = remote.mtime;
+    row.etag = remote.etag;
+    row.checksum = remote.checksumHeader;
+    row.perms = remote.perms.toString();
+    row.shared = remote.shared;
+    return row;
 }
 
-void SpaceBackend::deleteItem(const QString &, const ItemVersion &, quint64, ErrorCompletion completion)
+std::optional<StoredItem> SpaceBackend::storeRow(const StoredItem &row, bool *othersChanged)
 {
-    completion(notPermitted());
+    Q_ASSERT(!row.id.isEmpty() && row.parentId != rootContainerId());
+    StoredItem stored = row;
+    stored.spaceId = _space.spaceId;
+    int tombstoned = 0;
+    ItemStore::Transaction transaction(*_store);
+    bool ok = true;
+    // the server has this row under its name now: whatever the store has there is gone
+    if (const auto other = _store->childByName(stored.parentId, stored.name); other && other->id != stored.id) {
+        qCInfo(lcFpSpace) << "Replaced on the server:" << other->id << other->name << "by" << stored.id;
+        tombstoned = _store->tombstoneSubtree(other->id);
+        ok = tombstoned >= 0;
+    }
+    ok = ok && _store->upsert(stored) >= 0;
+    ok = ok && transaction.commit();
+    if (!ok) {
+        qCWarning(lcFpSpace) << "Could not store" << stored.id << stored.name;
+        return std::nullopt;
+    }
+    if (othersChanged) {
+        *othersChanged = tombstoned > 0;
+    }
+    return _store->item(stored.id);
+}
+
+void SpaceBackend::addWrite(const WriteRef &write)
+{
+    write->requestId = addPending([write](const Error &error) { write->complete(error, {}, false); }, write->transferId);
+}
+
+void SpaceBackend::finishWrite(const WriteRef &write, const Error &error, const Item &item, bool shouldFetchContent)
+{
+    if (!takePending(write->requestId)) {
+        // answered by stop(), leaving Online or cancelTransfer()
+        return;
+    }
+    if (error) {
+        qCInfo(lcFpSpace) << "Write" << write->transferId << "failed:" << static_cast<int>(error.code) << error.message;
+    }
+    write->complete(error, item, shouldFetchContent);
+}
+
+void SpaceBackend::parentGone(const WriteRef &write, const QString &parentId)
+{
+    // deleted, or moved: a scan tells which; nothing is tombstoned here
+    qCInfo(lcFpSpace) << "The parent" << parentId << "is gone from its place on the server";
+    requestScan();
+    finishWrite(write, noSuchItem(parentId));
+}
+
+void SpaceBackend::runWrite(quint64 requestId, WriteVerb verb, const QString &relPath, const QString &argument, WriteDone done)
+{
+    if (!_account) {
+        endPending(requestId, {ErrorCode::ServerUnreachable, tr("The account was deleted"), {}});
+        return;
+    }
+    AbstractNetworkJob *job = nullptr;
+    std::function<bool()> isParked;
+    switch (verb) {
+    case WriteVerb::MkCol: {
+        auto mkcol = new Tracked<MkColJob>(_account, _space.davUrl, relPath, HeaderMap{}, nullptr);
+        job = mkcol;
+        isParked = [mkcol] { return mkcol->isParked(); };
+        break;
+    }
+    case WriteVerb::Move: {
+        // never over an existing item: the server answers 412 instead
+        auto move =
+            new Tracked<MoveJob>(_account, _space.davUrl, relPath, argument, HeaderMap{{QByteArrayLiteral("Overwrite"), QByteArrayLiteral("F")}}, nullptr);
+        job = move;
+        isParked = [move] { return move->isParked(); };
+        break;
+    }
+    case WriteVerb::Delete: {
+        auto remove = new Tracked<ConditionalDeleteJob>(_account, _space.davUrl, relPath, argument);
+        job = remove;
+        isParked = [remove] { return remove->isParked(); };
+        break;
+    }
+    }
+
+    auto request = new WriteJob(this);
+    const auto it = _pending.find(requestId);
+    Q_ASSERT(it != _pending.end());
+    it->second.write = request;
+    request->start(_account, job, std::move(isParked), [this, requestId, done = std::move(done)](const Error &error, const WriteReply &reply) {
+        const auto it = _pending.find(requestId);
+        if (it == _pending.end()) {
+            // answered by stop()
+            return;
+        }
+        it->second.write.clear();
+        done(error, reply);
+    });
+}
+
+void SpaceBackend::upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, UploadDone done)
+{
+    // the write keeps its own descriptor: a conflict copy or a re-creation sends the content again
+    const int fd = write->fd >= 0 ? ::dup(write->fd) : -1;
+    if (fd < 0) {
+        finishWrite(write, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}});
+        return;
+    }
+    const quint64 requestId = write->requestId;
+    _transfers->upload(_account, _space.davUrl, relPath, fd, write->mtime, ifMatchEtag, write->transferId,
+        [this, requestId, done = std::move(done)](const Error &error, const QString &etag, const QString &fileId, int) {
+            if (!_pending.count(requestId)) {
+                // answered by stop()
+                return;
+            }
+            done(error, etag, fileId);
+        });
+}
+
+void SpaceBackend::replyWithServerRow(
+    const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId, const QString &putEtag, const StoredItem &fallback)
+{
+    list(write->requestId, relPath, PropfindJob::Depth::Zero,
+        [this, write, parentId, relPath, expectedId, putEtag, fallback](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+            if (error.code == ErrorCode::Cancelled) {
+                finishWrite(write, error);
+                return;
+            }
+            if (!error && (expectedId.isEmpty() || self.id == expectedId)) {
+                bool othersChanged = false;
+                const auto stored = storeRow(rowFrom(self, parentId, fallback.name), &othersChanged);
+                if (!stored) {
+                    finishWrite(write, storeFailed());
+                    return;
+                }
+                if (othersChanged) {
+                    signalWorkingSet();
+                }
+                // changed again between the PUT and the listing: the system fetches what the server has (ruling 13)
+                const bool changedSince = !putEtag.isEmpty() && self.etag != putEtag;
+                finishWrite(write, {}, toItem(*stored, writable()), changedSince);
+                return;
+            }
+            if (error) {
+                qCInfo(lcFpSpace) << "Could not list" << relPath << "after writing it:" << error.message << "; replying from the reply headers";
+            } else {
+                qCWarning(lcFpSpace) << "Found" << self.id << "at" << relPath << "instead of" << expectedId;
+                requestScan();
+            }
+            if (fallback.id.isEmpty()) {
+                // on the server, but unknown here: a retry finds it (create: the collision check adopts it)
+                finishWrite(write, {ErrorCode::CannotSynchronize, tr("The server did not report the item's id"), {}});
+                return;
+            }
+            bool othersChanged = false;
+            const auto stored = storeRow(fallback, &othersChanged);
+            if (!stored) {
+                finishWrite(write, storeFailed());
+                return;
+            }
+            if (othersChanged) {
+                signalWorkingSet();
+            }
+            finishWrite(write, {}, toItem(*stored, writable()));
+        });
+}
+
+void SpaceBackend::checksumOfContents(const WriteRef &write, const QByteArray &serverChecksumHeader, std::function<void(const QByteArray &checksumHeader)> done)
+{
+    const auto type = ConflictPolicy::checksumTypeToCompare(serverChecksumHeader);
+    // a duplicate for the thread, which closes it itself
+    const int threadFd = (type != CheckSums::Algorithm::NONE && write->fd >= 0) ? ::dup(write->fd) : -1;
+    if (threadFd < 0) {
+        done({});
+        return;
+    }
+    const quint64 requestId = write->requestId;
+    auto promise = std::make_shared<QPromise<QByteArray>>();
+    promise->start();
+    auto watcher = new QFutureWatcher<QByteArray>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, requestId, done = std::move(done)] {
+        watcher->deleteLater();
+        if (!_pending.count(requestId)) {
+            // answered meanwhile
+            return;
+        }
+        const auto future = watcher->future();
+        done(future.resultCount() > 0 ? future.result() : QByteArray());
+    });
+    // finished() is posted, never emitted from here
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, threadFd, type] {
+        QByteArray header;
+        QFile file;
+        if (file.open(threadFd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+            if (file.seek(0)) {
+                const QByteArray checksum = ComputeChecksum::computeNow(&file, type);
+                if (!checksum.isEmpty()) {
+                    header = ChecksumHeader(type, checksum).makeChecksumHeader();
+                }
+            }
+            file.close();
+        } else {
+            ::close(threadFd);
+        }
+        promise->addResult(header);
+        promise->finish();
+    });
+}
+
+void SpaceBackend::createItem(const Item &itemTemplate, quint64 fields, int fd, quint64 options, const QString &transferId, WriteCompletion completion)
+{
+    auto write = std::make_shared<Write>();
+    write->transferId = transferId;
+    write->fd = fd;
+    write->completion = std::move(completion);
+    addWrite(write);
+    if (!(fields & ItemField::Contents) || itemTemplate.isDir) {
+        // only a file's contents are sent
+        write->close();
+    }
+    write->mtime = itemTemplate.mtime > 0 ? itemTemplate.mtime : mtimeOf(write->fd);
+
+    if (const auto error = writeUnavailable()) {
+        finishWrite(write, error);
+        return;
+    }
+    const auto parent = _store->item(itemTemplate.parentId);
+    const auto parentPath = parent ? _store->relativePath(parent->id) : std::nullopt;
+    if (!parent || !parentPath) {
+        finishWrite(write, noSuchItem(itemTemplate.parentId));
+        return;
+    }
+    if (!parent->isDir) {
+        finishWrite(write, {ErrorCode::CannotSynchronize, tr("%1 is not a folder").arg(parent->name), {}});
+        return;
+    }
+    const QString relPath = joinPath(*parentPath, itemTemplate.name);
+    if (!isStorableName(itemTemplate.name) || ConflictPolicy::isExcludedName(excludes(), relPath, itemTemplate.isDir)) {
+        // stays local (plan §4.5)
+        qCInfo(lcFpSpace) << "Not synchronizing" << relPath << ": excluded";
+        finishWrite(write, {ErrorCode::ExcludedFromSync, tr("%1 is not synchronized").arg(itemTemplate.name), {}});
+        return;
+    }
+    qCInfo(lcFpSpace) << "Creating" << (itemTemplate.isDir ? "folder" : "file") << relPath << "in Space" << _space.spaceId;
+    if (itemTemplate.isDir) {
+        createDirectory(write, parent->id, relPath);
+    } else {
+        createFile(write, parent->id, relPath, itemTemplate.size, options);
+    }
+}
+
+void SpaceBackend::createDirectory(const WriteRef &write, const QString &parentId, const QString &relPath)
+{
+    runWrite(write->requestId, WriteVerb::MkCol, relPath, QString(), [this, write, parentId, relPath](const Error &error, const WriteReply &reply) {
+        if (!error) {
+            StoredItem fallback;
+            fallback.id = reply.fileId;
+            fallback.parentId = parentId;
+            fallback.name = lastSegment(relPath);
+            fallback.isDir = true;
+            fallback.etag = reply.etag;
+            replyWithServerRow(write, parentId, relPath, reply.fileId, QString(), fallback);
+            return;
+        }
+        if (reply.httpStatus == 405) {
+            // the name exists: what has it decides (two folders merge)
+            list(write->requestId, relPath, PropfindJob::Depth::Zero,
+                [this, write, parentId](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                    if (error) {
+                        finishWrite(write,
+                            error.code == ErrorCode::NoSuchItem
+                                ? Error{ErrorCode::CannotSynchronize, tr("The folder changed on the server, please try again"), {}}
+                                : error);
+                        return;
+                    }
+                    resolveCreateCollision(write, parentId, self, /*localIsDir=*/true, 0, 0);
+                });
+            return;
+        }
+        if (reply.httpStatus == 409 || error.code == ErrorCode::NoSuchItem) {
+            parentGone(write, parentId);
+            return;
+        }
+        finishWrite(write, error);
+    });
+}
+
+void SpaceBackend::createFile(const WriteRef &write, const QString &parentId, const QString &relPath, qint64 templateSize, quint64 options)
+{
+    // a PUT would overwrite whatever has the name: look first
+    list(write->requestId, relPath, PropfindJob::Depth::Zero,
+        [this, write, parentId, relPath, templateSize, options](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+            if (!error) {
+                resolveCreateCollision(write, parentId, self, /*localIsDir=*/false, write->fd >= 0 ? sizeOf(write->fd) : templateSize, options);
+                return;
+            }
+            if (error.code != ErrorCode::NoSuchItem) {
+                finishWrite(write, error);
+                return;
+            }
+            if (write->fd < 0) {
+                if (options & CreateOption::MayAlreadyExist) {
+                    // found by the system without contents, and the server has nothing of that name: not matched
+                    qCInfo(lcFpSpace) << "No server item matches" << relPath;
+                    finishWrite(write, {}, Item{});
+                } else {
+                    finishWrite(write, {ErrorCode::CannotSynchronize, tr("No contents were given for %1").arg(lastSegment(relPath)), {}});
+                }
+                return;
+            }
+            upload(write, relPath, std::nullopt, [this, write, parentId, relPath](const Error &error, const QString &etag, const QString &fileId) {
+                if (error.code == ErrorCode::NoSuchItem) {
+                    parentGone(write, parentId);
+                    return;
+                }
+                if (error) {
+                    finishWrite(write, error);
+                    return;
+                }
+                StoredItem fallback;
+                fallback.id = fileId;
+                fallback.parentId = parentId;
+                fallback.name = lastSegment(relPath);
+                fallback.size = sizeOf(write->fd);
+                fallback.mtime = write->mtime;
+                fallback.etag = etag;
+                replyWithServerRow(write, parentId, relPath, fileId, etag, fallback);
+            });
+        });
+}
+
+void SpaceBackend::resolveCreateCollision(
+    const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options)
+{
+    const auto decide = [this, write, parentId, server, localIsDir, localSize, options](const QByteArray &localChecksum) {
+        const auto action =
+            ConflictPolicy::onCreateCollision(options, {localIsDir, localSize, localChecksum}, {server.isDir, server.size, server.checksumHeader});
+        // the server's item, known from now on: adopted, or named by the collision
+        bool othersChanged = false;
+        const auto stored = storeRow(rowFrom(server, parentId, server.name), &othersChanged);
+        if (!stored) {
+            finishWrite(write, storeFailed());
+            return;
+        }
+        if (othersChanged) {
+            signalWorkingSet();
+        }
+        if (action == ConflictPolicy::CreateCollisionAction::AdoptServerItem) {
+            qCInfo(lcFpSpace) << "Adopting the server's" << stored->id << stored->name;
+            finishWrite(write, {}, toItem(*stored, writable()));
+            return;
+        }
+        qCInfo(lcFpSpace) << "Name collision with the server's" << stored->id << stored->name;
+        finishWrite(write, {ErrorCode::FilenameCollision, tr("%1 already exists on the server").arg(stored->name), toItem(*stored, writable())});
+    };
+    const bool compareContent = !localIsDir && !server.isDir && !(options & CreateOption::MayAlreadyExist) && write->fd >= 0 && localSize == server.size;
+    if (!compareContent) {
+        decide({});
+        return;
+    }
+    checksumOfContents(write, server.checksumHeader, decide);
+}
+
+void SpaceBackend::modifyItem(
+    const Item &item, const ItemVersion &baseVersion, quint64 changedFields, int fd, quint64 options, const QString &transferId, WriteCompletion completion)
+{
+    auto write = std::make_shared<Write>();
+    write->transferId = transferId;
+    write->fd = fd;
+    write->completion = std::move(completion);
+    addWrite(write);
+    if (!(changedFields & ItemField::Contents)) {
+        write->close();
+    }
+    write->mtime = item.mtime > 0 ? item.mtime : mtimeOf(write->fd);
+
+    if (const auto error = writeUnavailable()) {
+        finishWrite(write, error);
+        return;
+    }
+    const auto row = _store->item(item.id);
+    if (!row || !_store->relativePath(item.id)) {
+        finishWrite(write, noSuchItem(item.id));
+        return;
+    }
+    const QString newParentId = (changedFields & ItemField::ParentItemIdentifier) ? item.parentId : row->parentId;
+    const QString newName = (changedFields & ItemField::Filename) ? item.name : row->name;
+    const bool moves = newParentId != row->parentId || newName != row->name;
+    const bool uploads = write->fd >= 0;
+    if (moves && row->parentId == rootContainerId()) {
+        finishWrite(write, {ErrorCode::NotPermitted, tr("The folder of a Space can't be renamed or moved"), {}});
+        return;
+    }
+    if (uploads && row->isDir) {
+        finishWrite(write, {ErrorCode::CannotSynchronize, tr("%1 is a folder").arg(row->name), {}});
+        return;
+    }
+    // the content the local edit started from is not the stored one: a conflict, whatever If-Match would say
+    const QByteArray storedContent = versionOf(*row).contentVersion;
+    const bool knownConflict = uploads && !baseVersion.contentVersion.isEmpty() && baseVersion.contentVersion != storedContent;
+    // accepted locally, sent with the next upload (X-OC-Mtime): the client has no PROPPATCH
+    const bool storesMtime = (changedFields & ItemField::ContentModificationDate) && !uploads && !row->isDir && item.mtime > 0;
+    qCInfo(lcFpSpace) << "Modifying" << row->id << row->name << "fields" << changedFields << (moves ? "moving" : "") << (uploads ? "uploading" : "");
+
+    const auto afterMove = [this, write, knownConflict, storedContent, storesMtime, options, uploads, mtime = item.mtime](const StoredItem &current) {
+        if (uploads) {
+            // a move that brought another content along: the server changed it meanwhile
+            uploadEdit(write, current, knownConflict || versionOf(current).contentVersion != storedContent, options);
+            return;
+        }
+        std::optional<StoredItem> result = current;
+        if (storesMtime && current.mtime != mtime) {
+            StoredItem changed = current;
+            changed.mtime = mtime;
+            result = _store->upsert(changed) >= 0 ? _store->item(current.id) : std::nullopt;
+        }
+        if (!result) {
+            finishWrite(write, storeFailed());
+            return;
+        }
+        // the other fields are accepted and discarded (remainingFields is always 0)
+        finishWrite(write, {}, toItem(*result, writable()));
+    };
+    if (!moves) {
+        afterMove(*row);
+        return;
+    }
+    if (newParentId != row->parentId) {
+        const auto parent = _store->item(newParentId);
+        if (!parent || !parent->isDir || parent->spaceId != _space.spaceId) {
+            finishWrite(write, noSuchItem(newParentId));
+            return;
+        }
+    }
+    if (!isStorableName(newName)) {
+        finishWrite(write, {ErrorCode::CannotSynchronize, tr("The server can't store the name %1").arg(newName), {}});
+        return;
+    }
+    moveItem(write, *row, newParentId, newName, afterMove);
+}
+
+void SpaceBackend::moveItem(
+    const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, std::function<void(const StoredItem &moved)> next)
+{
+    const auto sourcePath = _store->relativePath(row.id);
+    const auto parentPath = _store->relativePath(newParentId);
+    if (!sourcePath || !parentPath) {
+        finishWrite(write, noSuchItem(sourcePath ? newParentId : row.id));
+        return;
+    }
+    const QString targetPath = joinPath(*parentPath, newName);
+    // MoveJob wants the destination as a full URL path (propagateremotemove.cpp)
+    const QString destination = QDir::cleanPath(_space.davUrl.path() + QLatin1Char('/') + targetPath);
+    runWrite(write->requestId, WriteVerb::Move, *sourcePath, destination,
+        [this, write, row, newParentId, newName, targetPath, next = std::move(next)](const Error &error, const WriteReply &reply) {
+            if (error) {
+                if (reply.httpStatus == 412) {
+                    // Overwrite: F, and something has the name
+                    list(write->requestId, targetPath, PropfindJob::Depth::Zero,
+                        [this, write, newParentId, newName](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                            const Error collision{ErrorCode::FilenameCollision, tr("%1 already exists on the server").arg(newName), {}};
+                            if (error.code == ErrorCode::Cancelled) {
+                                finishWrite(write, error);
+                                return;
+                            }
+                            if (error) {
+                                finishWrite(write, collision);
+                                return;
+                            }
+                            bool othersChanged = false;
+                            const auto stored = storeRow(rowFrom(self, newParentId, newName), &othersChanged);
+                            if (othersChanged) {
+                                signalWorkingSet();
+                            }
+                            finishWrite(write, stored ? Error{collision.code, collision.message, toItem(*stored, writable())} : collision);
+                        });
+                    return;
+                }
+                if (reply.httpStatus == 409) {
+                    // the new parent is not there
+                    parentGone(write, newParentId);
+                    return;
+                }
+                if (error.code == ErrorCode::NoSuchItem) {
+                    // deleted or moved on the server: a scan tells which
+                    requestScan();
+                    finishWrite(write, noSuchItem(row.id));
+                    return;
+                }
+                finishWrite(write, error);
+                return;
+            }
+            // the item at its new place, as the server has it
+            list(write->requestId, targetPath, PropfindJob::Depth::Zero,
+                [this, write, row, newParentId, newName, next](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                    if (error.code == ErrorCode::Cancelled) {
+                        finishWrite(write, error);
+                        return;
+                    }
+                    StoredItem moved;
+                    if (!error && self.id == row.id) {
+                        moved = rowFrom(self, newParentId, newName);
+                    } else {
+                        if (!error) {
+                            qCWarning(lcFpSpace) << "Found" << self.id << "where" << row.id << "was moved to";
+                            requestScan();
+                        }
+                        moved = row;
+                        moved.parentId = newParentId;
+                        moved.name = newName;
+                    }
+                    bool othersChanged = false;
+                    const auto stored = storeRow(moved, &othersChanged);
+                    if (!stored) {
+                        finishWrite(write, storeFailed());
+                        return;
+                    }
+                    if (othersChanged) {
+                        signalWorkingSet();
+                    }
+                    next(*stored);
+                });
+        });
+}
+
+void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool knownConflict, quint64 options)
+{
+    if (knownConflict) {
+        qCInfo(lcFpSpace) << "The edit of" << row.id << row.name << "is based on another version than the server's";
+        onEditConflict(write, row, options);
+        return;
+    }
+    const auto relPath = _store->relativePath(row.id);
+    if (!relPath) {
+        finishWrite(write, noSuchItem(row.id));
+        return;
+    }
+    upload(write, *relPath, row.etag, [this, write, row, options, path = *relPath](const Error &error, const QString &etag, const QString &) {
+        if (error.code == ErrorCode::VersionConflict) {
+            onEditConflict(write, row, options);
+            return;
+        }
+        if (error.code == ErrorCode::NoSuchItem) {
+            onEditOfDeleted(write, row);
+            return;
+        }
+        if (error) {
+            finishWrite(write, error);
+            return;
+        }
+        StoredItem fallback = row;
+        fallback.etag = etag;
+        fallback.size = sizeOf(write->fd);
+        fallback.mtime = write->mtime;
+        fallback.checksum.clear();
+        replyWithServerRow(write, row.parentId, path, row.id, etag, fallback);
+    });
+}
+
+void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options)
+{
+    const auto relPath = _store->relativePath(row.id);
+    if (!relPath) {
+        finishWrite(write, noSuchItem(row.id));
+        return;
+    }
+    // what the server has at the item's path now: the original, or what replaced it
+    list(write->requestId, *relPath, PropfindJob::Depth::Zero,
+        [this, write, row, options](const Error &error, const RemoteItem &server, const QList<RemoteItem> &) {
+            if (error.code == ErrorCode::NoSuchItem) {
+                // If-Match fails on a missing item too (plan §4.7 row 5)
+                onEditOfDeleted(write, row);
+                return;
+            }
+            if (error) {
+                finishWrite(write, error);
+                return;
+            }
+            const qint64 localSize = sizeOf(write->fd);
+            const auto resolve = [this, write, row, options, server, localSize](const QByteArray &localChecksum) {
+                if (!server.isDir && ConflictPolicy::sameContent(localSize, localChecksum, server.size, server.checksumHeader)) {
+                    // the server has this content already (e.g. a retried upload): nothing conflicts
+                    qCInfo(lcFpSpace) << "The server already has the edit of" << row.id << row.name;
+                    bool othersChanged = false;
+                    const auto stored = storeRow(rowFrom(server, row.parentId, row.name), &othersChanged);
+                    if (!stored) {
+                        finishWrite(write, storeFailed());
+                        return;
+                    }
+                    if (othersChanged) {
+                        signalWorkingSet();
+                    }
+                    finishWrite(write, {}, toItem(*stored, writable()));
+                    return;
+                }
+                if (ConflictPolicy::onEditVersionConflict(options) == ConflictPolicy::EditConflictAction::FailWithVersionConflict) {
+                    qCInfo(lcFpSpace) << "Version conflict on" << row.id << row.name << ": the system resolves it";
+                    finishWrite(write, {ErrorCode::VersionConflict, tr("%1 was changed on the server").arg(row.name), {}});
+                    return;
+                }
+                uploadConflictCopy(write, row, server);
+            };
+            if (server.isDir || localSize != server.size) {
+                resolve({});
+                return;
+            }
+            checksumOfContents(write, server.checksumHeader, resolve);
+        });
+}
+
+void SpaceBackend::uploadConflictCopy(const WriteRef &write, const StoredItem &row, const RemoteItem &server)
+{
+    const auto parentPath = _store->relativePath(row.parentId);
+    if (!parentPath) {
+        finishWrite(write, noSuchItem(row.parentId));
+        return;
+    }
+    // the classic client's pattern, from the local content's mtime (plan §4.7 row 1)
+    const QString copyName = ConflictPolicy::conflictFileName(row.name, write->mtime > 0 ? write->mtime : QDateTime::currentSecsSinceEpoch());
+    const QString copyPath = joinPath(*parentPath, copyName);
+    qCInfo(lcFpSpace) << "Conflict on" << row.id << row.name << ": the local version goes to the server as" << copyName;
+    upload(write, copyPath, std::nullopt, [this, write, row, server, copyPath, copyName](const Error &error, const QString &etag, const QString &fileId) {
+        if (error.code == ErrorCode::NoSuchItem) {
+            parentGone(write, row.parentId);
+            return;
+        }
+        if (error) {
+            finishWrite(write, error);
+            return;
+        }
+        // the copy, as the server has it: the system learns it through the working set
+        list(write->requestId, copyPath, PropfindJob::Depth::Zero,
+            [this, write, row, server, copyName, etag, fileId](const Error &error, const RemoteItem &copy, const QList<RemoteItem> &) {
+                if (error.code == ErrorCode::Cancelled) {
+                    finishWrite(write, error);
+                    return;
+                }
+                StoredItem copyRow;
+                if (!error) {
+                    copyRow = rowFrom(copy, row.parentId, copyName);
+                } else {
+                    // from the PUT's headers; empty id: the next scan brings it
+                    copyRow.id = fileId;
+                    copyRow.parentId = row.parentId;
+                    copyRow.name = copyName;
+                    copyRow.size = sizeOf(write->fd);
+                    copyRow.mtime = write->mtime;
+                    copyRow.etag = etag;
+                    copyRow.perms = row.perms;
+                }
+                if (!copyRow.id.isEmpty() && !storeRow(copyRow, nullptr)) {
+                    finishWrite(write, storeFailed());
+                    return;
+                }
+                // the reply: the server's item at the original's path, whose content the system fetches
+                const auto stored = storeRow(rowFrom(server, row.parentId, row.name), nullptr);
+                if (!stored) {
+                    finishWrite(write, storeFailed());
+                    return;
+                }
+                signalWorkingSet();
+                if (stored->isDir) {
+                    // a folder took the file's place: the file is gone, its content is in the copy
+                    finishWrite(write, noSuchItem(row.id));
+                    return;
+                }
+                // another id there: the system merges the item into it
+                finishWrite(write, {}, toItem(*stored, writable()), /*shouldFetchContent=*/true);
+            });
+    });
+}
+
+void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
+{
+    const auto parentPath = _store->relativePath(row.parentId);
+    if (!parentPath) {
+        finishWrite(write, noSuchItem(row.parentId));
+        return;
+    }
+    // is the parent still where the store has it?
+    list(write->requestId, *parentPath, PropfindJob::Depth::Zero,
+        [this, write, row, parentPath = *parentPath](const Error &error, const RemoteItem &parent, const QList<RemoteItem> &) {
+            if (error && error.code != ErrorCode::NoSuchItem) {
+                finishWrite(write, error);
+                return;
+            }
+            const bool parentExists = !error && parent.id == row.parentId;
+            if (ConflictPolicy::onEditOfRemotelyDeleted(parentExists) == ConflictPolicy::EditOfDeletedAction::FailWithNoSuchItem) {
+                parentGone(write, row.parentId);
+                return;
+            }
+            // deleted on the server while edited here: the edit comes back as a new file (plan §4.7 row 5)
+            qCInfo(lcFpSpace) << row.id << row.name << "was deleted on the server: uploading the edit as a new file";
+            const QString relPath = joinPath(parentPath, row.name);
+            upload(write, relPath, std::nullopt, [this, write, row, relPath](const Error &error, const QString &etag, const QString &fileId) {
+                if (error.code == ErrorCode::NoSuchItem) {
+                    parentGone(write, row.parentId);
+                    return;
+                }
+                if (error) {
+                    finishWrite(write, error);
+                    return;
+                }
+                // the old id is gone for good; the reply carries the new one, into which the system merges the item
+                if (_store->tombstoneSubtree(row.id) > 0) {
+                    signalWorkingSet();
+                }
+                StoredItem fallback;
+                fallback.id = fileId;
+                fallback.parentId = row.parentId;
+                fallback.name = row.name;
+                fallback.size = sizeOf(write->fd);
+                fallback.mtime = write->mtime;
+                fallback.etag = etag;
+                fallback.perms = row.perms;
+                replyWithServerRow(write, row.parentId, relPath, fileId, etag, fallback);
+            });
+        });
+}
+
+void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion, quint64 options, ErrorCompletion completion)
+{
+    const quint64 requestId = addPending([completion](const Error &error) { completion(error); });
+    if (const auto error = writeUnavailable()) {
+        endPending(requestId, error);
+        return;
+    }
+    const auto row = _store->item(id);
+    const auto relPath = row ? _store->relativePath(id) : std::nullopt;
+    if (!row || !relPath) {
+        endPending(requestId, noSuchItem(id));
+        return;
+    }
+    if (row->parentId == rootContainerId()) {
+        endPending(requestId, {ErrorCode::NotPermitted, tr("The folder of a Space can't be deleted"), {}});
+        return;
+    }
+    qCInfo(lcFpSpace) << "Deleting" << row->id << row->name << "options" << options;
+    if (!row->isDir) {
+        if (ConflictPolicy::onDelete(false, baseVersion.contentVersion, versionOf(*row).contentVersion) == ConflictPolicy::DeleteAction::RejectDeletion) {
+            // changed on the server since the system's version: it comes back (plan §4.7 row 4)
+            qCInfo(lcFpSpace) << "Not deleting" << row->id << row->name << ": changed on the server";
+            endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(row->name), toItem(*row, writable())});
+            return;
+        }
+        sendDelete(requestId, *row, row->etag, baseVersion, false);
+        return;
+    }
+    if (options & DeleteOption::Recursive) {
+        // folders are deleted whatever changed in them, as the classic client does
+        sendDelete(requestId, *row, QString(), baseVersion, false);
+        return;
+    }
+    if (!_store->children(id, {}, 1).isEmpty()) {
+        endPending(requestId, {ErrorCode::DirectoryNotEmpty, tr("%1 is not empty").arg(row->name), {}});
+        return;
+    }
+    // the system may not know what the server has in it
+    list(requestId, *relPath, PropfindJob::Depth::One,
+        [this, requestId, row = *row, baseVersion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) {
+            if (error.code == ErrorCode::NoSuchItem) {
+                onDeleted(requestId, row.id);
+                return;
+            }
+            if (error) {
+                endPending(requestId, error);
+                return;
+            }
+            if (self.id != row.id) {
+                // the path names another item now: not the folder to delete
+                requestScan();
+                endPending(requestId, noSuchItem(row.id));
+                return;
+            }
+            if (!children.isEmpty()) {
+                endPending(requestId, {ErrorCode::DirectoryNotEmpty, tr("%1 is not empty").arg(row.name), {}});
+                return;
+            }
+            sendDelete(requestId, row, QString(), baseVersion, false);
+        });
+}
+
+void SpaceBackend::sendDelete(quint64 requestId, const StoredItem &row, const QString &ifMatchEtag, const ItemVersion &baseVersion, bool retried)
+{
+    const auto relPath = _store->relativePath(row.id);
+    if (!relPath) {
+        endPending(requestId, noSuchItem(row.id));
+        return;
+    }
+    runWrite(requestId, WriteVerb::Delete, *relPath, ifMatchEtag,
+        [this, requestId, row, baseVersion, retried, path = *relPath](const Error &error, const WriteReply &reply) {
+            if (!error || error.code == ErrorCode::NoSuchItem) {
+                // 404: gone already, which is what was asked
+                onDeleted(requestId, row.id);
+                return;
+            }
+            if (reply.httpStatus != 412 || row.isDir) {
+                endPending(requestId, error);
+                return;
+            }
+            // changed on the server since the stored version: is it still the content the system deletes?
+            list(requestId, path, PropfindJob::Depth::Zero,
+                [this, requestId, row, baseVersion, retried](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
+                    if (error.code == ErrorCode::NoSuchItem) {
+                        onDeleted(requestId, row.id);
+                        return;
+                    }
+                    if (error) {
+                        endPending(requestId, error);
+                        return;
+                    }
+                    if (self.id != row.id) {
+                        // moved away, something else at its path: a scan tells; the item is not here to delete
+                        requestScan();
+                        endPending(requestId, noSuchItem(row.id));
+                        return;
+                    }
+                    bool othersChanged = false;
+                    const auto stored = storeRow(rowFrom(self, row.parentId, row.name), &othersChanged);
+                    if (!stored) {
+                        endPending(requestId, storeFailed());
+                        return;
+                    }
+                    if (othersChanged) {
+                        signalWorkingSet();
+                    }
+                    const auto action = ConflictPolicy::onDelete(false, baseVersion.contentVersion, versionOf(*stored).contentVersion);
+                    if (action == ConflictPolicy::DeleteAction::Delete && !retried) {
+                        // only its metadata changed: delete what is there now
+                        sendDelete(requestId, *stored, stored->etag, baseVersion, true);
+                        return;
+                    }
+                    qCInfo(lcFpSpace) << "Not deleting" << row.id << row.name << ": changed on the server";
+                    endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(row.name), toItem(*stored, writable())});
+                });
+        });
+}
+
+void SpaceBackend::onDeleted(quint64 requestId, const QString &id)
+{
+    if (!_pending.count(requestId)) {
+        return;
+    }
+    // the system deleted it already: nothing to tell it
+    if (_store->tombstoneSubtree(id) < 0) {
+        endPending(requestId, storeFailed());
+        return;
+    }
+    endPending(requestId, {});
 }
 
 void SpaceBackend::performAction(const QString &, const QStringList &, ErrorCompletion completion)
 {
-    completion(notPermitted());
+    // pinning arrives in Wave 5
+    completion({ErrorCode::Unsupported, tr("This action is not supported yet"), {}});
 }
 
 void SpaceBackend::cancelTransfer(const QString &transferId)
 {
+    if (transferId.isEmpty()) {
+        return;
+    }
     QPointer<SpaceBackend> guard(this);
-    // a download still running: its completion reports Cancelled
+    // a transfer still running: its completion reports Cancelled
     _transfers->cancel(transferId);
     if (!guard) {
         return;
     }
-    // a fetch past its download, waiting for the listing of the new version
-    QList<QPointer<RemoteListingJob>> listings;
+    // a request of that transfer past or before its transfer (a listing, a MKCOL or MOVE, a checksum)
+    std::vector<quint64> requests;
     for (const auto &[requestId, request] : _pending) {
-        if (request.transferId == transferId && request.listing) {
-            listings.append(request.listing);
+        if (request.transferId == transferId) {
+            requests.push_back(requestId);
         }
     }
-    for (const auto &listing : std::as_const(listings)) {
-        if (listing) {
-            // finished(Cancelled), synchronously
-            listing->abort();
+    for (const auto requestId : requests) {
+        if (!guard) {
+            return;
         }
+        endPending(requestId, {ErrorCode::Cancelled, tr("The transfer was cancelled"), {}});
     }
 }

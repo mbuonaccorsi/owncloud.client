@@ -16,6 +16,10 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
+
+class ExcludedFiles;
 
 namespace OCC {
 class Account;
@@ -27,12 +31,13 @@ class FileProviderHost;
 class RemoteChangeScanner;
 class TransferManager;
 
-/** The backend of one Space: the read path (plan §4.2-§4.4) and remote change detection (§4.3).
+/** The backend of one Space: the read path (plan §4.2-§4.4), the write path (§4.5, §4.7) and
+ * remote change detection (§4.3).
  *
  * DomainController's SpaceService unless a SpaceServiceFactory is set; constructed after the
  * SpaceRow was written. Serves only the calls routed to it (spaceservice.h). A NoSuchItem reply
- * names the item of the request as missing (Error::missingId). Reads only: writable() stays false,
- * createItem, modifyItem, deleteItem and performAction reply NotPermitted.
+ * names the item of the request as missing (Error::missingId), unless said otherwise below.
+ * writable() is true: capabilities come from the stored perms (itemconversion.h).
  *
  * - start(): a depth-0 listing of the Space root; the root row gets parentId rootContainerId()
  *   and name SpaceRow::folderName (ruling 12), the Space row its rootItemId.
@@ -41,7 +46,8 @@ class TransferManager;
  *   transaction (applyListings(), remotechangescanner.h: name clashes withheld, children no
  *   longer listed tombstoned, children_etag recorded; skipped when the directory's children_etag
  *   or live state changed while it was listed; when a listed child directory has changes no scan
- *   walked yet, the directory's children_etag stays and a scan is requested); every page is then served from the store
+ *   walked yet, the directory's children_etag stays and a scan is requested; rows written while it
+ *   was listed, e.g. by a write, are left alone and the store is served); every page is then served from the store
  *   in keyset pages of pageSize() (fptypes.h page tokens; later pages use no network). A first
  *   page whose listing changed the store signals the working set; so does the last page when the
  *   store's seq moved since the first page was served.
@@ -62,7 +68,47 @@ class TransferManager;
  *   stop() cancels it. stateChanged(): Busy when a pass walks, then Idle,
  *   Offline (ServerUnreachable) or Error, emitted on transitions only.
  * - setHostState(): while not Online every new request fails with ServerUnreachable
- *   (NotAuthenticated when SignedOut) and scans wait; SignedOut also ends running transfers.
+ *   (NotAuthenticated when SignedOut) and scans wait. Leaving Online ends every request in flight
+ *   (listings, transfers, writes) with that error, and a running scan pass, which runs again once Online.
+ *
+ * Writes (plan §4.5, §4.7; conflictpolicy.h decides, this class gathers the facts). A write needs
+ * start() to have succeeded (else ServerUnreachable). The descriptor is closed on every path before
+ * the completion runs; each upload gets a dup() of it, so that a conflict copy or a re-creation can
+ * send the content again. remainingFields is always 0. After every successful MKCOL, PUT or MOVE a
+ * depth-0 listing of the item gives the row that is stored and replied (ruling 13): a PUT whose
+ * listing has another etag replies shouldFetchContent; a failed listing replies a row built from
+ * the reply headers (empty checksum), which is stored too. Storing a row tombstones any other live
+ * row of its directory with the same name (the server has this one there now), so no two live rows
+ * share a (parent, name).
+ * The working set is signalled only when rows other than the replied item changed.
+ * - createItem(): names that are empty, "." or "..", contain "/", or that isExcludedName()
+ *   matches → ExcludedFromSync, no server call. A directory: MKCOL; 405 (the name exists) → the
+ *   server's item decides (two directories merge: adopt it; a file → FilenameCollision with it).
+ *   A file: a depth-0 listing of the name first (a PUT would overwrite): none → PUT without
+ *   If-Match; one → onCreateCollision() (adopt it, or FilenameCollision carrying it; the local
+ *   checksum is computed off the main thread when the sizes match). A file without contents and
+ *   with MayAlreadyExist that the server doesn't have → no error and an Item with an empty id
+ *   ("not matched"); without MayAlreadyExist → CannotSynchronize. A missing parent (409/404) →
+ *   NoSuchItem naming the parent, and a scan.
+ * - modifyItem(): a rename or reparent is a MOVE with Overwrite: F (an existing destination →
+ *   FilenameCollision carrying it; 404 → NoSuchItem, 409 → NoSuchItem naming the new parent, both
+ *   with a scan), done before a content upload. Contents: when the base contentVersion differs
+ *   from the stored one, or the PUT with If-Match: <stored etag> gets 412, the server's current
+ *   item is listed: content equal to the local one → adopt it; else FailOnConflict →
+ *   VersionConflict; else the local content goes up as conflictFileName() and the reply is the
+ *   server's item at that path with shouldFetchContent (another id there: the system merges into
+ *   it). PUT 404/409, or a 412 whose listing finds nothing: the parent still there → uploaded as a
+ *   new file, replied with its new id (the system merges), the old row tombstoned; else NoSuchItem
+ *   naming the parent. contentModificationDate without contents is stored in mtime, no server call;
+ *   the other fields are accepted and discarded.
+ * - deleteItem(): the Space root → NotPermitted. A file whose stored contentVersion differs from
+ *   the base → DeletionRejected with the stored item; else DELETE with If-Match: <stored etag>, a
+ *   412 lists it: content still the base's → DELETE again with the new etag (once), else
+ *   DeletionRejected with the server's item. A directory without Recursive: live stored children,
+ *   or children in a depth-1 listing → DirectoryNotEmpty; else DELETE without If-Match. 404 is
+ *   success; success tombstones the subtree.
+ * - performAction(): Unsupported (pinning is Wave 5).
+ * - Status mapping beyond TransferManager's: 507 → InsufficientQuota, 403 → NotPermitted.
  */
 class SpaceBackend : public SpaceService
 {
@@ -81,6 +127,8 @@ public:
     void requestScan() override;
     void setHostState(Vfs::HostState state) override;
     QString spaceId() const override;
+    /// true: writes are served
+    bool writable() const override { return true; }
 
     // BackendService (the routed calls)
     void itemForIdentifier(const QString &id, ItemCompletion completion) override;
@@ -114,23 +162,90 @@ public:
     TransferManager *transferManager() const { return _transfers; }
 
 private:
-    /// A request waiting for the network: answered exactly once, by its own path or by stop().
+    /// A MKCOL, MOVE or DELETE in flight (spacebackend.cpp).
+    class WriteJob;
+    /// The state of one createItem or modifyItem (spacebackend.cpp).
+    struct Write;
+    using WriteRef = std::shared_ptr<Write>;
+
+    /// A request waiting for the network: answered exactly once, by its own path, by stop(), by
+    /// leaving Online or by cancelTransfer().
     struct Pending
     {
-        /// fetchContents only
+        /// fetchContents, createItem and modifyItem
         QString transferId;
         /// the listing it waits for, if any
         QPointer<RemoteListingJob> listing;
+        /// the MKCOL, MOVE or DELETE it waits for, if any
+        QPointer<WriteJob> write;
         std::function<void(const Error &error)> fail;
     };
     using ListingDone = std::function<void(const Error &error, const RemoteItem &self, const QList<RemoteItem> &children)>;
 
+    /// What a MKCOL, MOVE or DELETE replied: its status (also on error), OC-FileId and etag (on success).
+    struct WriteReply
+    {
+        int httpStatus = 0;
+        QString fileId;
+        QString etag;
+    };
+    using WriteDone = std::function<void(const Error &error, const WriteReply &reply)>;
+    enum class WriteVerb { MkCol, Move, Delete };
+    using UploadDone = std::function<void(const Error &error, const QString &etag, const QString &fileId)>;
+
     /// The error a new request gets in the current state; None when it may proceed.
     Error unavailable() const;
+    /// unavailable(), and ServerUnreachable while start() has not succeeded.
+    Error writeUnavailable() const;
     quint64 addPending(std::function<void(const Error &error)> fail, const QString &transferId = {});
     /// Removes a pending request; false when it was answered already (stop()).
     bool takePending(quint64 requestId);
+    /// Ends a pending request with error: its listing or write is dropped without a callback. No-op when answered already.
+    void endPending(quint64 requestId, const Error &error);
+    /// Ends every pending request with error (stop(), leaving Online).
+    void abortPending(const Error &error);
     void list(quint64 requestId, const QString &relPath, PropfindJob::Depth depth, ListingDone done);
+    /** Sends a MKCOL, a MOVE (argument: the destination's full URL path) or a DELETE (argument: the
+     * If-Match etag, empty for none) for a pending request; done runs only while it is pending.
+     */
+    void runWrite(quint64 requestId, WriteVerb verb, const QString &relPath, const QString &argument, WriteDone done);
+
+    // writes (see the class comment)
+    void addWrite(const WriteRef &write);
+    /// Completes a write once: closes its descriptor first. No-op when it was answered already.
+    void finishWrite(const WriteRef &write, const Error &error, const Item &item = {}, bool shouldFetchContent = false);
+    /// The parent of a write is gone on the server (404/409): NoSuchItem naming it, and a scan to learn where it went.
+    void parentGone(const WriteRef &write, const QString &parentId);
+    void createDirectory(const WriteRef &write, const QString &parentId, const QString &relPath);
+    void createFile(const WriteRef &write, const QString &parentId, const QString &relPath, qint64 templateSize, quint64 options);
+    void resolveCreateCollision(const WriteRef &write, const QString &parentId, const RemoteItem &server, bool localIsDir, qint64 localSize, quint64 options);
+    void moveItem(
+        const WriteRef &write, const StoredItem &row, const QString &newParentId, const QString &newName, std::function<void(const StoredItem &moved)> next);
+    void uploadEdit(const WriteRef &write, const StoredItem &row, bool knownConflict, quint64 options);
+    void onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options);
+    void uploadConflictCopy(const WriteRef &write, const StoredItem &row, const RemoteItem &server);
+    void onEditOfDeleted(const WriteRef &write, const StoredItem &row);
+    /// PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
+    void upload(const WriteRef &write, const QString &relPath, const std::optional<QString> &ifMatchEtag, UploadDone done);
+    /** Lists relPath (depth 0) after a successful write, stores the server's row under parentId and
+     * completes the write with it (ruling 13). The listing failing, or finding another id than
+     * expectedId (when set): fallback is stored and replied instead.
+     */
+    void replyWithServerRow(
+        const WriteRef &write, const QString &parentId, const QString &relPath, const QString &expectedId, const QString &putEtag, const StoredItem &fallback);
+    /// The checksum header of the write's contents, of the type serverChecksumHeader has (computed on a pool thread); empty when not comparable.
+    void checksumOfContents(const WriteRef &write, const QByteArray &serverChecksumHeader, std::function<void(const QByteArray &checksumHeader)> done);
+    void sendDelete(quint64 requestId, const StoredItem &row, const QString &ifMatchEtag, const ItemVersion &baseVersion, bool retried);
+    /// The item is gone from the server: tombstones it with its subtree, completes the delete.
+    void onDeleted(quint64 requestId, const QString &id);
+
+    /// A row of this Space from a listing entry; name when the entry has none.
+    StoredItem rowFrom(const RemoteItem &remote, const QString &parentId, const QString &name) const;
+    /** Stores a row the server confirmed, in one transaction. Another live row of its directory with
+     * its name is tombstoned with its subtree first (*othersChanged is then true). nullopt on a database error.
+     */
+    std::optional<StoredItem> storeRow(const StoredItem &row, bool *othersChanged);
+    const ExcludedFiles &excludes();
 
     void servePage(const QString &containerId, const QString &afterId, qint64 startSeq, const EnumerateItemsCompletion &completion);
     void onDownloaded(
@@ -168,6 +283,8 @@ private:
     quint64 _nextRequestId = 0;
     /// per directory id: the names withheld in its last listing
     QMap<QString, QStringList> _withheld;
+    /// the client's ignore lists, loaded on the first create
+    std::unique_ptr<ExcludedFiles> _excludes;
 };
 
 } // namespace OCC::FileProvider

@@ -372,6 +372,58 @@ std::shared_ptr<Changes> changesSince(BackendService *backend, const QByteArray 
     return result;
 }
 
+struct Written
+{
+    bool done = false;
+    Error error;
+    Item item;
+    bool shouldFetchContent = false;
+};
+
+std::shared_ptr<Written> create(BackendService *backend, const Item &itemTemplate, int fd, const QString &transferId)
+{
+    auto result = std::make_shared<Written>();
+    const quint64 fields = ItemField::Filename | ItemField::ParentItemIdentifier | (fd >= 0 ? ItemField::Contents : 0);
+    backend->createItem(itemTemplate, fields, fd, 0, transferId,
+        [result](const Error &error, const Item &item, quint64, bool shouldFetchContent) { *result = {true, error, item, shouldFetchContent}; });
+    return result;
+}
+
+std::shared_ptr<Written> modify(BackendService *backend, const Item &item, quint64 changedFields, int fd, const QString &transferId)
+{
+    auto result = std::make_shared<Written>();
+    backend->modifyItem(item, {item.contentVersion, item.metadataVersion}, changedFields, fd, 0, transferId,
+        [result](const Error &error, const Item &item, quint64, bool shouldFetchContent) { *result = {true, error, item, shouldFetchContent}; });
+    return result;
+}
+
+struct Removal
+{
+    bool done = false;
+    Error error;
+};
+
+std::shared_ptr<Removal> remove(BackendService *backend, const QString &id, const ItemVersion &baseVersion, quint64 options = 0)
+{
+    auto result = std::make_shared<Removal>();
+    backend->deleteItem(id, baseVersion, options, [result](const Error &error) { *result = {true, error}; });
+    return result;
+}
+
+/// The extension's read handle on a file with these bytes; -1 on failure. The file stays until the test ends.
+int sourceFile(const QByteArray &content)
+{
+    static QTemporaryDir dir;
+    static int counter = 0;
+    const QString path = dir.filePath(QStringLiteral("source%1").arg(++counter));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size()) {
+        return -1;
+    }
+    file.close();
+    return ::open(QFile::encodeName(path).constData(), O_RDONLY);
+}
+
 template <typename Result>
 bool waitFor(const std::shared_ptr<Result> &result)
 {
@@ -520,9 +572,10 @@ private Q_SLOTS:
         QVERIFY(docs.isDir);
         QCOMPARE(docs.parentId, spaceRoot.id);
         QCOMPARE(readme.size, 32);
-        // read only until writes land
+        // writable, as its perms allow
         QVERIFY(readme.caps.testFlag(Capability::AllowsReading));
-        QVERIFY(!readme.caps.testFlag(Capability::AllowsWriting));
+        QVERIFY(readme.caps.testFlag(Capability::AllowsWriting));
+        QVERIFY(readme.caps.testFlag(Capability::AllowsDeleting));
         // a listed item is known by its id
         const auto readmeLookup = itemFor(backend, readme.id);
         QVERIFY(waitFor(readmeLookup));
@@ -880,7 +933,7 @@ private Q_SLOTS:
         QVERIFY(currentAnchor(backend)->anchor.size() > 0);
         QCOMPARE(server().requests, requests);
 
-        // the server answers: the Space is started, and the same requests reach it (reading works, writing is not allowed yet)
+        // the server answers: the Space is started, and the same requests reach it
         server().releaseAll();
         QTRY_VERIFY(itemFor(backend, readme.id)->error.code != ErrorCode::ServerUnreachable);
         const auto served = itemFor(backend, readme.id);
@@ -900,15 +953,131 @@ private Q_SLOTS:
         QVERIFY(target.seek(0));
         QCOMPARE(target.readAll(), QByteArray(32, 'R'));
 
-        fd = descriptor();
-        result = {};
-        backend->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("transfer-5"),
-            [&](const Error &error, const Item &, quint64, bool) { result = error; });
-        QCOMPARE(result.code, ErrorCode::NotPermitted);
+        fd = sourceFile(QByteArray(7, 'N'));
+        QVERIFY(fd >= 0);
+        const auto created = create(backend, itemTemplate, fd, QStringLiteral("transfer-5"));
+        QVERIFY(waitFor(created));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
         QVERIFY(!isOpen(fd));
+        QCOMPARE(created->item.name, QStringLiteral("new.txt"));
+        QCOMPARE(created->item.parentId, docs.id);
+        const auto deleted = remove(backend, readme.id, {readme.contentVersion, readme.metadataVersion});
+        QVERIFY(waitFor(deleted));
+        QVERIFY2(!deleted->error, qPrintable(deleted->error.message));
+        QVERIFY(!fakeAm(account)->currentRemoteState().find(QStringLiteral("A/readme.txt")));
+        // pinning is not there yet
         result = {};
-        backend->deleteItem(readme.id, {}, 0, [&](const Error &error) { result = error; });
-        QCOMPARE(result.code, ErrorCode::NotPermitted);
+        backend->performAction(QStringLiteral("action"), {readme.id}, [&](const Error &error) { result = error; });
+        QCOMPARE(result.code, ErrorCode::NoSuchItem);
+        backend->performAction(QStringLiteral("action"), {docs.id}, [&](const Error &error) { result = error; });
+        QCOMPARE(result.code, ErrorCode::Unsupported);
+    }
+
+    /// The write path through the domain: create, edit, rename, move and delete reach the server; a later scan tells nothing new.
+    void testWritePathEndToEnd()
+    {
+        auto accountState = createDummyAccountWithFileSupport(remoteTree());
+        Account *account = accountState->account();
+        const QUrl urlB = spaceUrl(account, QStringLiteral("B"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"1\"")}}));
+        fakeAm(account)->setHonourIfMatch(true);
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-b")));
+        Folder *folder = addFolder(accountState.get(), urlB, QStringLiteral("space-b"), QStringLiteral("Project"));
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->isReady());
+        const Domain domain = domainOf(folder);
+        QVERIFY(domain.controller);
+        BackendService *backend = domain.backend();
+        LoopbackFileProviderHost *host = domain.host();
+        QTRY_COMPARE(rootListing(backend).size(), 1);
+        const Item spaceRoot = rootListing(backend).first();
+        // the Space's folder takes new items, but is not renamed, moved or deleted
+        QVERIFY(spaceRoot.caps.testFlag(Capability::AllowsAddingSubItems));
+        QVERIFY(!spaceRoot.caps.testFlag(Capability::AllowsRenaming));
+        QVERIFY(!spaceRoot.caps.testFlag(Capability::AllowsDeleting));
+        const auto top = enumerate(backend, spaceRoot.id);
+        QVERIFY(waitFor(top));
+        QCOMPARE(names(top->items), QStringList({QStringLiteral("project.txt")}));
+        settle();
+        FileInfo &remote = fakeAm(account)->currentRemoteState();
+
+        // a new file in the Space's folder, with its upload's progress reported to the extension
+        Item fileTemplate;
+        fileTemplate.id = QStringLiteral("template-1");
+        fileTemplate.parentId = spaceRoot.id;
+        fileTemplate.name = QStringLiteral("notes.txt");
+        const auto created = create(backend, fileTemplate, sourceFile(QByteArray(12, 'n')), QStringLiteral("upload-1"));
+        QVERIFY(waitFor(created));
+        QVERIFY2(!created->error, qPrintable(created->error.message));
+        QVERIFY(remote.find(QStringLiteral("B/notes.txt")));
+        QCOMPARE(created->item.id, QString::fromUtf8(remote.find(QStringLiteral("B/notes.txt"))->fileId));
+        QCOMPARE(created->item.parentId, spaceRoot.id);
+        QCOMPARE(created->item.size, 12);
+        QVERIFY(created->item.caps.testFlag(Capability::AllowsWriting));
+        QVERIFY(!host->calls().filter(QStringLiteral("reportTransferProgress(upload-1,")).isEmpty());
+        QCOMPARE(itemFor(backend, created->item.id)->item, created->item);
+
+        // a new folder
+        Item folderTemplate = fileTemplate;
+        folderTemplate.id = QStringLiteral("template-2");
+        folderTemplate.name = QStringLiteral("archive");
+        folderTemplate.isDir = true;
+        const auto newFolder = create(backend, folderTemplate, -1, QStringLiteral("mkcol-1"));
+        QVERIFY(waitFor(newFolder));
+        QVERIFY2(!newFolder->error, qPrintable(newFolder->error.message));
+        QVERIFY(newFolder->item.isDir);
+        QVERIFY(remote.find(QStringLiteral("B/archive")));
+
+        // edit, then rename and move into the folder in one call
+        const auto edited = modify(backend, created->item, ItemField::Contents, sourceFile(QByteArray(20, 'e')), QStringLiteral("upload-2"));
+        QVERIFY(waitFor(edited));
+        QVERIFY2(!edited->error, qPrintable(edited->error.message));
+        QCOMPARE(edited->item.size, 20);
+        QCOMPARE(remote.find(QStringLiteral("B/notes.txt"))->contentChar, 'e');
+        Item moved = edited->item;
+        moved.name = QStringLiteral("old notes.txt");
+        moved.parentId = newFolder->item.id;
+        const auto move = modify(backend, moved, ItemField::Filename | ItemField::ParentItemIdentifier, -1, QStringLiteral("move-1"));
+        QVERIFY(waitFor(move));
+        QVERIFY2(!move->error, qPrintable(move->error.message));
+        QCOMPARE(move->item.id, created->item.id);
+        QCOMPARE(move->item.parentId, newFolder->item.id);
+        QVERIFY(remote.find(QStringLiteral("B/archive/old notes.txt")));
+        QVERIFY(!remote.find(QStringLiteral("B/notes.txt")));
+
+        // a move into another Space never reaches a Space
+        const Item project = *byName(top->items, QStringLiteral("project.txt"));
+        Item elsewhere = project;
+        elsewhere.parentId = QStringLiteral("unknown-parent");
+        const auto refused = modify(backend, elsewhere, ItemField::ParentItemIdentifier, -1, QStringLiteral("move-2"));
+        QVERIFY(waitFor(refused));
+        QCOMPARE(refused->error.code, ErrorCode::NoSuchItem);
+
+        // delete the original file
+        const auto deleted = remove(backend, project.id, {project.contentVersion, project.metadataVersion});
+        QVERIFY(waitFor(deleted));
+        QVERIFY2(!deleted->error, qPrintable(deleted->error.message));
+        QVERIFY(!remote.find(QStringLiteral("B/project.txt")));
+        QCOMPARE(itemFor(backend, project.id)->error.code, ErrorCode::NoSuchItem);
+
+        // the server announces its new etag: the scan finds only what the extension did, and tells nothing
+        const auto anchor = currentAnchor(backend);
+        QVERIFY(anchor->done);
+        const int signalsBefore = host->calls().count(workingSetSignal());
+        const int propfindsBefore = server().attempts(QStringLiteral("B"));
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-b"), QStringLiteral("Project"), urlB, QStringLiteral("\"2\"")}}));
+        QSignalSpy spaceChanged(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(spaceChanged.size(), 1);
+        QTRY_VERIFY(server().attempts(QStringLiteral("B")) > propfindsBefore);
+        settle();
+        const auto changes = changesSince(backend, anchor->anchor);
+        QVERIFY(changes->done);
+        QVERIFY(!changes->error);
+        QVERIFY2(changes->updated.isEmpty(), qPrintable(names(changes->updated).join(QLatin1Char(','))));
+        QVERIFY(changes->deleted.isEmpty());
+        QCOMPARE(host->calls().count(workingSetSignal()), signalsBefore);
     }
 
     /// The folder goes while its Space is still starting: the domain and the store go with it, and the start's end changes nothing.
