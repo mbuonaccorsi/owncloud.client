@@ -39,6 +39,7 @@ final class Item: NSObject, NSFileProviderItem {
         parentItemIdentifier = NSFileProviderItemIdentifier(parent)
         self.filename = filename
         self.isDirectory = isDirectory
+        // a directory is a folder whatever its name (Talk.key too): the server keeps no packages
         contentType = isDirectory ? .folder : Self.contentType(forFilename: filename)
         // without capabilities: read only
         capabilities = NSFileProviderItemCapabilities(

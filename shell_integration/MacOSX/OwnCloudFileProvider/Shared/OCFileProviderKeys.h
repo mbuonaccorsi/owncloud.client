@@ -44,12 +44,21 @@ NS_INLINE NSString *OCFPBellName(NSString *appGroupIdentifier)
  *
  * userInfo carries NSLocalizedDescriptionKey and, where the extension needs an
  * NSFileProviderItem to build its NSFileProviderError (collision, rejected
- * deletion), OCFPErrorItemKey with an item dictionary.
+ * deletion), OCFPErrorItemKey with an item dictionary. A NoSuchItem error names
+ * the item that does not exist under OCFPErrorMissingIdentifierKey.
  */
 static NSErrorDomain const OCFPErrorDomain = @"OCFPErrorDomain";
 
 /// userInfo key: an item dictionary (see the item keys below).
 static NSString *const OCFPErrorItemKey = @"OCFPErrorItemKey";
+
+/** userInfo key of OCFPErrorCodeNoSuchItem: NSString, the identifier of the item that does not exist.
+ *
+ * The system deletes the item it names, so it matters which one: e.g. the new parent of a
+ * move, not the item moved. Without it the extension names the parent for createItem, the
+ * new parent for a modifyItem changing the parent, and the item of the request otherwise.
+ */
+static NSString *const OCFPErrorMissingIdentifierKey = @"OCFPErrorMissingIdentifierKey";
 
 /// Error codes of OCFPErrorDomain. Mirrored by OCC::FileProvider::ErrorCode (where 0 means no error).
 typedef NS_ENUM(NSInteger, OCFPErrorCode) {

@@ -77,12 +77,17 @@ final class Transfers: @unchecked Sendable {
     typealias WriteCompletion = (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
 
     /// createItem: sends the template, the raw fields and options, and the contents when fields has them.
+    ///
+    /// A package (or any directory-shaped contents of something that is not a plain folder, a
+    /// link, a pipe) cannot be uploaded as what it is: excludedFromSync, so it stays local.
     func create(_ template: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions,
                 completionHandler: @escaping WriteCompletion) -> Progress {
         let dictionary = Item.dictionary(of: template)
         // what may not exist is the parent the item goes into
         let parent = template.parentItemIdentifier
-        return upload(contents: fields.contains(.contents) ? url : nil,
+        return upload(template, contents: fields.contains(.contents) ? url : nil,
+                      excluded: template.contentType?.conforms(to: .package) ?? false,
+                      acceptsNoItem: options.contains(.mayAlreadyExist),
                       mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: parent) },
                       call: { proxy, handle, transferId, reply in
                           proxy.createItem(fromTemplate: dictionary, fields: fields.rawValue, contents: handle, options: options.rawValue,
@@ -92,20 +97,21 @@ final class Transfers: @unchecked Sendable {
     }
 
     /// modifyItem: sends the item, its base version, the raw changed fields and options, and the
-    /// contents when changedFields has them.
+    /// contents when changedFields has them. Contents that are not a regular file: as for create.
     func modify(_ item: NSFileProviderItem, baseVersion: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents url: URL?,
                 options: NSFileProviderModifyItemOptions, completionHandler: @escaping WriteCompletion) -> Progress {
         let dictionary = Item.dictionary(of: item)
         let version = Item.dictionary(of: baseVersion)
-        let identifier = item.itemIdentifier
+        // a move into a parent that is gone: the parent is missing, not the item moved
+        let missing = changedFields.contains(.parentItemIdentifier) ? item.parentItemIdentifier : item.itemIdentifier
         let failsOnConflict: Bool
         if #available(macOS 26.0, *) {
             failsOnConflict = options.contains(.failOnConflict)
         } else {
             failsOnConflict = false
         }
-        return upload(contents: changedFields.contains(.contents) ? url : nil,
-                      mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: identifier, modifyFailsOnConflict: failsOnConflict) },
+        return upload(item, contents: changedFields.contains(.contents) ? url : nil, excluded: false, acceptsNoItem: false,
+                      mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: missing, modifyFailsOnConflict: failsOnConflict) },
                       call: { proxy, handle, transferId, reply in
                           proxy.modifyItem(dictionary, baseVersion: version, changedFields: changedFields.rawValue, contents: handle,
                                            options: options.rawValue, transferId: transferId, reply: reply)
@@ -115,28 +121,51 @@ final class Transfers: @unchecked Sendable {
 
     /// The app's reply to createItem / modifyItem.
     private struct WriteReply {
-        var item: [AnyHashable: Any]
+        var item: [AnyHashable: Any]?
         var remainingFields: UInt
         var shouldFetchContent: Bool
     }
 
-    /// Opens the contents (a handle only for a regular file), makes the call and completes with the app's
-    /// reply: its item, remaining fields and shouldFetchContent as they are. The handle is closed before completing.
-    private func upload(contents url: URL?, mapError: @escaping (Error) -> Error,
+    /// Examines the contents, makes the call and completes with the app's reply: its item, remaining
+    /// fields and shouldFetchContent as they are. The handle is closed before completing.
+    ///
+    /// Only a regular file is sent (a read handle); a plain folder's directory is sent as none.
+    /// excluded, or contents of any other kind, fail locally with excludedFromSync. acceptsNoItem: a
+    /// reply without item and error completes without either (createItem with mayAlreadyExist: not
+    /// matched), else it is cannotSynchronize.
+    private func upload(_ item: NSFileProviderItem, contents url: URL?, excluded: Bool, acceptsNoItem: Bool, mapError: @escaping (Error) -> Error,
                         call: @escaping (OCFPBackendProtocol, FileHandle?, String,
                                          @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void,
                         completionHandler: @escaping WriteCompletion) -> Progress {
-        start { [self] transferId, progress in
+        let filename = item.filename
+        let isFolder = item.contentType?.conforms(to: .folder) ?? false
+        return start { [self] transferId, progress in
+            let exclude = {
+                self.logger.notice("\(filename, privacy: .private) is not a file or folder the server can keep (a package, a link, a pipe): excluded from sync")
+                completionHandler(nil, [], false, ErrorMapping.fileProviderError(code: .excludedFromSync))
+            }
+            if excluded {
+                exclude()
+                return
+            }
             let handle: FileHandle?
             do {
-                handle = try url.flatMap { try Self.openContents($0) }
+                switch try url.map(Self.openContents) {
+                case nil:
+                    handle = nil
+                case .regularFile(let file):
+                    handle = file
+                case .directory where isFolder:
+                    logger.info("transfer \(transferId, privacy: .public): a folder's contents, none sent")
+                    handle = nil
+                case .directory, .other:
+                    exclude()
+                    return
+                }
             } catch {
                 logger.error("cannot read the contents to upload: \(error.localizedDescription, privacy: .public)")
                 completionHandler(nil, [], false, mapError(error))
                 return
-            }
-            if let url, handle == nil {
-                logger.info("transfer \(transferId, privacy: .public): no regular file at \(url.path, privacy: .private), sending no contents")
             }
 
             do {
@@ -150,12 +179,20 @@ final class Transfers: @unchecked Sendable {
                         if let error {
                             finish(.failure(error))
                         } else {
-                            finish(.success(WriteReply(item: item ?? [:], remainingFields: remainingFields, shouldFetchContent: shouldFetchContent)))
+                            finish(.success(WriteReply(item: item, remainingFields: remainingFields, shouldFetchContent: shouldFetchContent)))
                         }
                     }
                 }
                 try? handle?.close()
-                guard let item = Item(dictionary: reply.item) else {
+                guard let dictionary = reply.item else {
+                    guard acceptsNoItem else {
+                        throw ErrorMapping.fileProviderError(code: .cannotSynchronize)
+                    }
+                    logger.info("transfer \(transferId, privacy: .public): the app matched no existing item")
+                    completionHandler(nil, [], false, nil)
+                    return
+                }
+                guard let item = Item(dictionary: dictionary) else {
                     throw ErrorMapping.fileProviderError(code: .cannotSynchronize)
                 }
                 completionHandler(item, NSFileProviderItemFields(rawValue: reply.remainingFields), reply.shouldFetchContent, nil)
@@ -166,18 +203,28 @@ final class Transfers: @unchecked Sendable {
         }
     }
 
-    /// A handle reading the contents at url; nil when there is no regular file there (a directory,
-    /// a package, a symbolic link, a pipe). Throws when url cannot be opened or examined.
-    static func openContents(_ url: URL) throws -> FileHandle? {
+    /// What is at a contents URL.
+    enum Contents {
+        /// A regular file, open for reading.
+        case regularFile(FileHandle)
+        /// A directory: a folder's, or a package's.
+        case directory
+        /// A symbolic link, a pipe, a socket, a device.
+        case other
+    }
+
+    /// Examines the contents at url without following a link or blocking on a pipe; opens a regular file
+    /// for reading. Throws when url cannot be opened or examined.
+    static func openContents(_ url: URL) throws -> Contents {
         func posixError(_ code: Int32) -> Error {
             NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: url.path])
         }
-        // no following a link, no blocking on a pipe
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
+            // O_NOFOLLOW on a link
             if code == ELOOP {
-                return nil
+                return .other
             }
             throw posixError(code)
         }
@@ -187,12 +234,17 @@ final class Transfers: @unchecked Sendable {
             close(fd)
             throw posixError(code)
         }
-        guard info.st_mode & S_IFMT == S_IFREG else {
+        switch info.st_mode & S_IFMT {
+        case S_IFREG:
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
+            return .regularFile(FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+        case S_IFDIR:
             close(fd)
-            return nil
+            return .directory
+        default:
+            close(fd)
+            return .other
         }
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
-        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     /// From the app (OCFPExtensionProtocol); unknown or finished transfers are ignored.

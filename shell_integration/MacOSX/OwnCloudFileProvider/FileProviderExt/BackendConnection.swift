@@ -97,15 +97,24 @@ private final class OnceContinuation<T>: @unchecked Sendable {
 /// withBackend waits for a greeted connection, ringing the bell (a Darwin
 /// notification the app observes) at once and every bellInterval, and fails
 /// with serverUnreachable after waitTimeout, or with userCancelled when its task
-/// is cancelled. A hello the app refuses fails the waiting calls with
-/// serverUnreachable; one it refuses for the protocol version (ok = NO, no error)
-/// also ends the process (terminate), so that the system starts the extension
-/// binary that matches the app. A lost connection fails its calls in flight with
-/// serverUnreachable.
+/// is cancelled. A lost connection fails its calls in flight with serverUnreachable.
+///
+/// A hello the app refuses (ok = NO) drops the new connection and fails the
+/// waiting calls with serverUnreachable. The app's protocol version says what
+/// else happens:
+/// - newer than the extension's: this binary is stale; the process ends
+///   (terminate) so that the system starts the one installed with the app;
+/// - older: the app is stale; the extension stays up, requests fail with
+///   serverUnreachable at once instead of waiting, and ring the bell at most once
+///   per outdatedAppBellInterval (an updated app may dial in; no dial loop with
+///   the old one), until a hello succeeds;
+/// - the same: refused for another reason (another domain): nothing more.
 actor BackendConnection {
     struct Timing {
         var waitTimeout: Duration = .seconds(10)
         var bellInterval: Duration = .seconds(2)
+        /// While the app is older than the extension: the least time between two rings.
+        var outdatedAppBellInterval: Duration = .seconds(60)
     }
 
     private let domainIdentifier: String
@@ -122,9 +131,12 @@ actor BackendConnection {
     private var nextWaiterId: UInt64 = 0
     private var bell: Task<Void, Never>?
     private var invalidated = false
+    /// Set when the app refused a hello for its older protocol version, until a hello succeeds.
+    private var outdatedApp: String?
+    private var lastOutdatedAppRing: ContinuousClock.Instant?
 
-    /// ring posts the bell; see bell(named:). terminate ends the process after a protocol version
-    /// mismatch (exit in production).
+    /// ring posts the bell; see bell(named:). terminate ends the process when the app speaks a newer
+    /// protocol version (exit in production).
     init(domainIdentifier: String, timing: Timing = Timing(), ring: @escaping @Sendable () -> Void,
          terminate: @escaping @Sendable (String) -> Void) {
         self.domainIdentifier = domainIdentifier
@@ -205,6 +217,10 @@ actor BackendConnection {
             }
             drop(link)
         }
+        if let outdatedApp {
+            ringForAnUpdatedApp()
+            throw Self.unreachable(outdatedApp)
+        }
         nextWaiterId += 1
         let waiterId = nextWaiterId
         return try await withTaskCancellationHandler {
@@ -264,6 +280,17 @@ actor BackendConnection {
         }
     }
 
+    /// While the app is outdated: one ring per outdatedAppBellInterval at most.
+    private func ringForAnUpdatedApp() {
+        let now = ContinuousClock.now
+        if let last = lastOutdatedAppRing, now - last < timing.outdatedAppBellInterval {
+            return
+        }
+        lastOutdatedAppRing = now
+        logger.debug("ringing the bell for an updated app")
+        ring()
+    }
+
     private func stopRingingIfIdle() {
         if waiters.isEmpty {
             bell?.cancel()
@@ -287,10 +314,12 @@ actor BackendConnection {
 
     private enum HelloOutcome {
         case accepted(appVersion: String?)
-        /// The app replied, refusing with an error (another domain).
+        /// The app replied ok = NO with the same protocol version (another domain).
         case refused(String)
-        /// The app replied ok = NO: it speaks another protocol version.
-        case versionMismatch(String)
+        /// The app replied ok = NO with a newer protocol version.
+        case appNewer(String)
+        /// The app replied ok = NO with an older protocol version.
+        case appOlder(String)
         /// No reply: the connection failed, or the peer's reply did not pass the check.
         case lost(Error)
     }
@@ -299,13 +328,17 @@ actor BackendConnection {
         let outcome: HelloOutcome
         do {
             outcome = try await perform(on: candidate) { [domainIdentifier] proxy, finish in
-                proxy.hello(withProtocolVersion: Int(OCFP_PROTOCOL_VERSION), domainIdentifier: domainIdentifier) { ok, appVersion, error in
-                    if let error {
-                        finish(.success(.refused(error.localizedDescription)))
-                    } else if !ok {
-                        finish(.success(.versionMismatch("the app (\(appVersion ?? "unknown version")) speaks another protocol version than \(OCFP_PROTOCOL_VERSION)")))
-                    } else {
+                proxy.hello(withProtocolVersion: Int(OCFP_PROTOCOL_VERSION), domainIdentifier: domainIdentifier) { ok, appProtocolVersion, appVersion, error in
+                    let mine = Int(OCFP_PROTOCOL_VERSION)
+                    let versions = "the app (\(appVersion ?? "unknown version")) speaks protocol version \(appProtocolVersion), this extension \(mine)"
+                    if ok && error == nil {
                         finish(.success(.accepted(appVersion: appVersion)))
+                    } else if appProtocolVersion > mine {
+                        finish(.success(.appNewer(versions)))
+                    } else if appProtocolVersion < mine {
+                        finish(.success(.appOlder(versions)))
+                    } else {
+                        finish(.success(.refused(error?.localizedDescription ?? "the app refused the connection")))
                     }
                 }
             }
@@ -325,6 +358,8 @@ actor BackendConnection {
                 drop(link)
             }
             link = candidate
+            outdatedApp = nil
+            lastOutdatedAppRing = nil
             logger.info("connected to the app, version \(appVersion ?? "unknown", privacy: .public); \(self.waiters.count) request(s) were waiting")
             endAllWaits(.success(candidate))
         case .refused(let reason):
@@ -332,13 +367,18 @@ actor BackendConnection {
             drop(candidate)
             // the current connection, if any, keeps serving; nobody waits while there is one
             endAllWaits(.failure(Self.unreachable(reason)))
-        case .versionMismatch(let reason):
+        case .appNewer(let reason):
             logger.error("the app refused the connection: \(reason, privacy: .public)")
             drop(candidate)
             endAllWaits(.failure(Self.unreachable(reason)))
-            // this binary is stale (or the app is): the system starts the extension again on the next request
+            // this binary is stale: the system starts the extension again, from the app's bundle, on the next request
             logger.notice("exiting so that the system starts the extension that matches the app")
             terminate(reason)
+        case .appOlder(let reason):
+            logger.error("the app refused the connection: \(reason, privacy: .public); waiting for an updated app")
+            drop(candidate)
+            outdatedApp = "the app is older than this extension: \(reason)"
+            endAllWaits(.failure(Self.unreachable(reason)))
         case .lost(let error):
             // silently: whoever connected never answered as the app
             logger.info("a new connection was lost before the app greeted it: \(error.localizedDescription, privacy: .public)")

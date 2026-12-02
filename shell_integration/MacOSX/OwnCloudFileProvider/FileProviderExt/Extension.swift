@@ -197,6 +197,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     }
                 }
                 completionHandler(nil)
+            } catch let error as NSError where error.domain == OCFPErrorDomain && error.code == OCFPErrorCode.noSuchItem.rawValue {
+                // already gone: done (an error would make the system retry forever)
+                logger.info("deleted an item the app does not know: \(identifier.rawValue, privacy: .private)")
+                completionHandler(nil)
             } catch {
                 completionHandler(ErrorMapping.fileProviderError(error, itemIdentifier: identifier))
             }

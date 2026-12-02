@@ -23,7 +23,7 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
     /// Called after a call was recorded (any thread).
     var onCall: ((String) -> Void)?
 
-    var hello: (Int, String, @escaping (Bool, String?, Error?) -> Void) -> Void = { _, _, reply in reply(true, "1.0-test", nil) }
+    var hello: (Int, String, @escaping (Bool, Int, String?, Error?) -> Void) -> Void = { _, _, reply in reply(true, myProtocolVersion, "1.0-test", nil) }
     var item: (String, @escaping ([AnyHashable: Any]?, Error?) -> Void) -> Void = { identifier, reply in
         reply(MockBackend.file(identifier), nil)
     }
@@ -81,7 +81,7 @@ final class MockBackend: NSObject, OCFPBackendProtocol, @unchecked Sendable {
 
     // MARK: OCFPBackendProtocol
 
-    func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, String?, Error?) -> Void) {
+    func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, Int, String?, Error?) -> Void) {
         lock.withLock { _helloArguments.append((protocolVersion, domainIdentifier)) }
         record("hello")
         hello(protocolVersion, domainIdentifier, reply)
@@ -189,6 +189,9 @@ final class Bell: @unchecked Sendable {
         }
     }
 }
+
+/// The extension's protocol version, as the app replies it in hello.
+let myProtocolVersion = Int(OCFP_PROTOCOL_VERSION)
 
 /// Records what BackendConnection's terminate was asked (exit in production).
 final class Terminations: @unchecked Sendable {

@@ -246,16 +246,45 @@ final class WritePathTests: XCTestCase {
         XCTAssertNil(call.handle)
     }
 
-    func testCreateAPackageSendsADirectory() async throws {
+    /// A package as the system creates it: the template's type is a package, its contents a directory.
+    private func makePackage() throws -> URL {
+        let package = try makeTemporaryDirectory(self).appendingPathComponent("Talk.key", isDirectory: true)
+        try FileManager.default.createDirectory(at: package.appendingPathComponent("Data"), withIntermediateDirectories: true)
+        try Data("slides".utf8).write(to: package.appendingPathComponent("Index.zip"))
+        return package
+    }
+
+    func testAPackageIsExcludedFromSync() async throws {
         let backend = MockBackend()
-        let call = WriteCall()
-        recordCreate(backend, call)
         let (ext, _) = try await makeExtension(backend)
+        let package = try makePackage()
+        // as Keynote declares it (not installed everywhere); .rtfd is declared by the system
+        let keynote = try XCTUnwrap(UTType(filenameExtension: "key", conformingTo: .package))
+        XCTAssertTrue(UTType.rtfd.conforms(to: .package))
 
-        _ = await create(ext, SystemItem(filename: "Talk.key", contentType: UTType("com.apple.package")!, size: 4096), fields: [.filename], contents: nil)
+        let created = await create(ext, SystemItem(filename: "Talk.key", contentType: keynote, size: 4096),
+                                   fields: [.filename, .contents, .contentModificationDate, .creationDate], contents: package)
+        let modified = await modify(ext, SystemItem(identifier: "doc", filename: "Talk.key", contentType: keynote), fields: [.contents],
+                                    contents: package)
+        // not even an empty folder: without contents a package is nothing the server can keep either
+        let bare = await create(ext, SystemItem(filename: "Notes.rtfd", contentType: .rtfd), fields: [.filename], contents: nil)
+        let rtfd = await create(ext, SystemItem(filename: "Notes.rtfd", contentType: .rtfd), fields: [.filename, .contents], contents: package)
 
-        XCTAssertEqual(call.dictionary?[OCFPItemIsDirKey] as? Bool, true)
-        XCTAssertEqual(call.dictionary?[OCFPItemSizeKey] as? Int64, 0, "directories have no size")
+        for result in [created, modified, bare, rtfd] {
+            XCTAssertNil(result.item)
+            assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.excludedFromSync.rawValue)
+        }
+        XCTAssertEqual(backend.calls, ["hello"], "nothing reaches the app")
+        XCTAssertTrue(ext.transfers.activeTransferIds.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("Index.zip")), Data("slides".utf8), "the package is left alone")
+    }
+
+    func testADirectoryOfTheServerIsAFolderWhateverItsName() throws {
+        var dictionary = MockBackend.file("dir", name: "Talk.key")
+        dictionary[OCFPItemIsDirKey] = true
+        let item = try XCTUnwrap(Item(dictionary: dictionary))
+        XCTAssertEqual(item.contentType, .folder)
+        XCTAssertFalse(item.contentType.conforms(to: .package))
     }
 
     func testContentsAreOnlySentWithTheContentsField() async throws {
@@ -278,13 +307,27 @@ final class WritePathTests: XCTestCase {
         XCTAssertNotNil(created.transferId)
     }
 
-    func testNoHandleForContentsThatAreNotARegularFile() async throws {
+    func testAFolderWithDirectoryContentsIsSentWithout() async throws {
         let backend = MockBackend()
         let call = WriteCall()
         recordCreate(backend, call)
         let (ext, _) = try await makeExtension(backend)
+        let folder = try makeTemporaryDirectory(self)
+
+        let result = await create(ext, SystemItem(filename: "Photos", contentType: .folder, size: nil), fields: [.filename, .contents],
+                                  contents: folder)
+
+        XCTAssertNil(result.error)
+        XCTAssertEqual(call.dictionary?[OCFPItemIsDirKey] as? Bool, true)
+        XCTAssertNil(call.handle)
+    }
+
+    func testContentsThatAreNotARegularFileAreExcludedFromSync() async throws {
+        let backend = MockBackend()
+        let (ext, _) = try await makeExtension(backend)
         let directory = try makeTemporaryDirectory(self)
-        let folder = directory.appendingPathComponent("Bundle.pages", isDirectory: true)
+        // a directory as the contents of a file
+        let folder = directory.appendingPathComponent("Bundle", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let link = directory.appendingPathComponent("link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: try makeContents())
@@ -292,15 +335,17 @@ final class WritePathTests: XCTestCase {
         XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
 
         for url in [folder, link, fifo] {
-            call.handle = nil
             let start = Date()
-            let result = await create(ext, SystemItem(), fields: [.filename, .contents], contents: url)
+            let created = await create(ext, SystemItem(), fields: [.filename, .contents], contents: url)
+            let modified = await modify(ext, SystemItem(identifier: "doc"), fields: [.contents], contents: url)
 
-            XCTAssertNil(result.error, url.lastPathComponent)
-            XCTAssertNil(call.handle, "\(url.lastPathComponent): a handle only for a regular file")
+            for result in [created, modified] {
+                XCTAssertNil(result.item, url.lastPathComponent)
+                assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.excludedFromSync.rawValue)
+            }
             XCTAssertLessThan(Date().timeIntervalSince(start), 1.0, "\(url.lastPathComponent): never blocks")
         }
-        XCTAssertEqual(backend.calls.filter { $0 == "createItem" }.count, 3)
+        XCTAssertEqual(backend.calls, ["hello"], "nothing reaches the app")
     }
 
     func testUnreadableContentsFailLocally() async throws {
@@ -414,14 +459,32 @@ final class WritePathTests: XCTestCase {
         XCTAssertTrue(result.shouldFetchContent, "as the app replied")
     }
 
+    func testNoItemAndNoErrorIsNotMatchedOnlyForMayAlreadyExist() async throws {
+        let backend = MockBackend()
+        let call = WriteCall()
+        recordCreate(backend, call) { _ in (nil, 0, false, nil) }
+        let (ext, _) = try await makeExtension(backend)
+
+        let notMatched = await create(ext, SystemItem(), fields: [.filename, .contents], contents: try makeContents(), options: [.mayAlreadyExist])
+        XCTAssertNil(notMatched.error)
+        XCTAssertNil(notMatched.item)
+        XCTAssertEqual(notMatched.remainingFields, [])
+        XCTAssertFalse(notMatched.shouldFetchContent)
+        XCTAssertThrowsError(try call.handle?.offset(), "closed")
+
+        let plain = await create(ext, SystemItem(), fields: [.filename], contents: nil)
+        XCTAssertNil(plain.item)
+        assertError(plain.error, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
+    }
+
     func testAnUnusableReplyItemCannotSynchronize() async throws {
         let backend = MockBackend()
         backend.createItem = { _, _, _, _, _, send in send([OCFPItemIdKey: "no-parent"], 0, false, nil) }
         backend.modifyItem = { _, _, _, _, _, _, send in send(nil, 0, false, nil) }
         let (ext, _) = try await makeExtension(backend)
 
-        let created = await create(ext, SystemItem(), fields: [.filename], contents: nil)
-        let modified = await modify(ext, SystemItem(identifier: "doc"), fields: [.filename], contents: nil)
+        let created = await create(ext, SystemItem(), fields: [.filename], contents: nil, options: [.mayAlreadyExist])
+        let modified = await modify(ext, SystemItem(identifier: "doc"), fields: [.filename], contents: nil, options: [.mayAlreadyExist])
 
         for result in [created, modified] {
             XCTAssertNil(result.item)
@@ -443,15 +506,45 @@ final class WritePathTests: XCTestCase {
         }
     }
 
-    func testModifyErrorsNameTheItem() async throws {
+    private func missingIdentifier(_ result: WriteResult, file: StaticString = #filePath, line: UInt = #line) -> String? {
+        assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.noSuchItem.rawValue, file: file, line: line)
+        return result.error?.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String
+    }
+
+    func testModifyNoSuchItemNamesTheItemOrTheNewParent() async throws {
         let backend = MockBackend()
-        backend.modifyItem = { _, _, _, _, _, _, send in send(nil, 0, false, MockBackend.error(.noSuchItem, "deleted on the server")) }
+        backend.modifyItem = { _, _, _, _, _, _, send in send(nil, 0, false, MockBackend.error(.noSuchItem, "not on the server")) }
+        let (ext, _) = try await makeExtension(backend)
+        let moved = SystemItem(identifier: "doc", parent: "new-parent")
+
+        let renamed = await modify(ext, moved, fields: [.filename], contents: nil)
+        XCTAssertEqual(missingIdentifier(renamed), "doc", "the item is gone")
+        let edited = await modify(ext, moved, fields: [.contents], contents: try makeContents())
+        XCTAssertEqual(missingIdentifier(edited), "doc")
+        // a move into a folder the app doesn't know: the folder is gone, never the user's file
+        let reparented = await modify(ext, moved, fields: [.parentItemIdentifier], contents: nil)
+        XCTAssertEqual(missingIdentifier(reparented), "new-parent")
+        let movedAndRenamed = await modify(ext, moved, fields: [.parentItemIdentifier, .filename, .contents], contents: try makeContents())
+        XCTAssertEqual(missingIdentifier(movedAndRenamed), "new-parent")
+    }
+
+    func testTheAppsMissingIdentifierWins() async throws {
+        let backend = MockBackend()
+        let error = NSError(domain: OCFPErrorDomain, code: OCFPErrorCode.noSuchItem.rawValue,
+                            userInfo: [NSLocalizedDescriptionKey: "gone", OCFPErrorMissingIdentifierKey: "tombstoned-folder"])
+        backend.createItem = { _, _, _, _, _, send in send(nil, 0, false, error) }
+        backend.modifyItem = { _, _, _, _, _, _, send in send(nil, 0, false, error) }
+        backend.item = { _, send in send(nil, error) }
         let (ext, _) = try await makeExtension(backend)
 
-        let result = await modify(ext, SystemItem(identifier: "doc"), fields: [.filename], contents: nil)
-
-        assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.noSuchItem.rawValue)
-        XCTAssertEqual(result.error?.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "doc")
+        let created = await create(ext, SystemItem(), fields: [.filename], contents: nil)
+        XCTAssertEqual(missingIdentifier(created), "tombstoned-folder")
+        let renamed = await modify(ext, SystemItem(identifier: "doc"), fields: [.filename], contents: nil)
+        XCTAssertEqual(missingIdentifier(renamed), "tombstoned-folder")
+        let looked: Error? = await withCheckedContinuation { continuation in
+            _ = ext.item(for: NSFileProviderItemIdentifier("doc"), request: NSFileProviderRequest()) { continuation.resume(returning: $1) }
+        }
+        XCTAssertEqual(looked?.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "tombstoned-folder")
     }
 
     // MARK: deleteItem
@@ -493,10 +586,19 @@ final class WritePathTests: XCTestCase {
         reply = MockBackend.error(.directoryNotEmpty)
         assertError(await delete(ext, "folder"), NSFileProviderErrorDomain, NSFileProviderError.Code.directoryNotEmpty.rawValue)
 
-        reply = MockBackend.error(.noSuchItem)
-        let gone = await delete(ext, "gone")
-        assertError(gone, NSFileProviderErrorDomain, NSFileProviderError.Code.noSuchItem.rawValue)
-        XCTAssertEqual(gone?.nsError.userInfo[NSFileProviderErrorNonExistentItemIdentifierKey] as? String, "gone")
+        reply = MockBackend.error(.serverUnreachable)
+        assertServerUnreachable(await delete(ext, "doc"))
+    }
+
+    func testDeletingAnItemTheAppDoesNotKnowSucceeds() async throws {
+        let backend = MockBackend()
+        backend.deleteItem = { _, _, _, send in send(MockBackend.error(.noSuchItem, "already gone")) }
+        let (ext, _) = try await makeExtension(backend)
+
+        let error = await delete(ext, "gone")
+
+        XCTAssertNil(error, "else the system retries forever")
+        XCTAssertEqual(backend.calls, ["hello", "deleteItem"])
     }
 
     func testCancellingADeleteWaitingForTheAppEndsIt() async throws {
@@ -643,17 +745,40 @@ final class WritePathTests: XCTestCase {
 
     // MARK: Contents handle
 
+    private func handle(_ contents: Transfers.Contents, file: StaticString = #filePath, line: UInt = #line) throws -> FileHandle {
+        guard case .regularFile(let handle) = contents else {
+            XCTFail("not a regular file: \(contents)", file: file, line: line)
+            throw CocoaError(.fileReadUnknown)
+        }
+        return handle
+    }
+
     func testOpenContents() throws {
         let file = try makeContents("abc")
-        let handle = try XCTUnwrap(try Transfers.openContents(file))
+        let handle = try handle(try Transfers.openContents(file))
         XCTAssertEqual(fcntl(handle.fileDescriptor, F_GETFL) & O_NONBLOCK, 0, "a plain blocking descriptor for the app")
         XCTAssertEqual(fcntl(handle.fileDescriptor, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC)
         XCTAssertEqual(try handle.readToEnd(), Data("abc".utf8))
         try handle.close()
 
         let empty = try makeContents("")
-        XCTAssertEqual(try XCTUnwrap(try Transfers.openContents(empty)).availableData, Data(), "an empty file is a regular file")
-        XCTAssertNil(try Transfers.openContents(try makeTemporaryDirectory(self)))
+        XCTAssertEqual(try self.handle(try Transfers.openContents(empty)).availableData, Data(), "an empty file is a regular file")
+
+        let directory = try makeTemporaryDirectory(self)
+        guard case .directory = try Transfers.openContents(directory) else {
+            return XCTFail("a directory")
+        }
+        let link = directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        guard case .other = try Transfers.openContents(link) else {
+            return XCTFail("a link is not followed")
+        }
+        let fifo = directory.appendingPathComponent("fifo")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        guard case .other = try Transfers.openContents(fifo) else {
+            return XCTFail("a pipe")
+        }
+        XCTAssertThrowsError(try Transfers.openContents(directory.appendingPathComponent("missing")))
     }
 
     // MARK: Item dictionaries

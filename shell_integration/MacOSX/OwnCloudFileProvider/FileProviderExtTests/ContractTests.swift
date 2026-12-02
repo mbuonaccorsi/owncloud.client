@@ -306,7 +306,7 @@ final class ContractTests: XCTestCase {
                                   reply: @escaping ([[AnyHashable: Any]]?, [String]?, Data?, Bool, Error?) -> Void) {
                 reply([[OCFPItemIdKey: "u"]], ["gone-1", "gone-2"], Data("n".utf8), false, nil)
             }
-            func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, String?, Error?) -> Void) {}
+            func hello(withProtocolVersion protocolVersion: Int, domainIdentifier: String, reply: @escaping (Bool, Int, String?, Error?) -> Void) {}
             func item(forIdentifier identifier: String, reply: @escaping ([AnyHashable: Any]?, Error?) -> Void) {}
             func enumerateItems(inContainer containerIdentifier: String, page: Data?, reply: @escaping ([[AnyHashable: Any]]?, Data?, Error?) -> Void) {}
             func currentSyncAnchor(forContainer containerIdentifier: String, reply: @escaping (Data?, Error?) -> Void) {}
