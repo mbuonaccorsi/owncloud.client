@@ -2291,6 +2291,8 @@ public:
         bool finished = false;
         /// the ids the backend created for it (a PUT of a new file, a MKCOL)
         QSet<QString> createdIds;
+        /// the first copy of the content was made at the name asked for
+        bool firstCopyAtRequestedName = false;
         QString lastError;
         ErrorCode lastCode = ErrorCode::Unsupported;
         /// the item at the name asked for when a reply came under another name: the store must learn it
@@ -2762,12 +2764,22 @@ private:
                 return errorReply(op, request, 500);
             }
             if (owner.hasContents() && !owner.createdIds.isEmpty()) {
-                _violations.append(QStringLiteral("PUT %1 made a second copy of the content of op %2 (the first is %3)")
-                                       .arg(path)
-                                       .arg(owner.number)
-                                       .arg(owner.createdIds.values().first()));
+                // Pinned, see testRetriedCreateWithoutAServerChecksumMakesACopy(): the retry of a create whose PUT was applied at the name
+                // asked for, on a server that sends no checksum, finds a file there that onCreateCollision() does not take for the local one
+                // (only a re-import compares size and mtime): the content goes up again as a conflict copy. Once; the next retry adopts one.
+                if (!_checksums && owner.kind == Kind::CreateFile && owner.firstCopyAtRequestedName && owner.createdIds.size() == 1) {
+                    ++_stats["known-copy-of-a-create-retried-without-a-checksum"];
+                } else {
+                    _violations.append(QStringLiteral("PUT %1 made another copy of the content of op %2 (an earlier one is %3)")
+                                           .arg(path)
+                                           .arg(owner.number)
+                                           .arg(owner.createdIds.values().first()));
+                }
             }
             FileInfo *info = putFile(path, token);
+            if (owner.createdIds.isEmpty()) {
+                owner.firstCopyAtRequestedName = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1) == owner.name;
+            }
             info->setLastModifiedFromSecondsUTC(request.rawHeader("X-OC-Mtime").toLongLong());
             const QString id = QString::fromUtf8(info->fileId);
             owner.createdIds.insert(id);
@@ -5800,6 +5812,69 @@ private Q_SLOTS:
             QCOMPARE(again->item.id, copyId);
             QVERIFY(!again->shouldFetchContent);
             QCOMPARE(again->item, space.stored(copyId));
+        }
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** PINNED as it is (a finding of the test engineer, not a decision): a create whose reply was lost, the PUT applied at the
+     * name asked for, and sent again. With a server checksum the file there is the local one and is adopted. Without one it is
+     * not: onCreateCollision() compares sizes and mtimes for a re-import only, so the same content goes up a second time as a
+     * conflict copy (named for the local file, which the system then renames to it). The conflict names do compare sizes and
+     * mtimes (hasContentsOf()), so the next retry adopts the copy: two files, not more.
+     */
+    void testRetriedCreateWithoutAServerChecksumMakesACopy_data()
+    {
+        QTest::addColumn<bool>("checksum");
+        QTest::addRow("server checksum") << true;
+        QTest::addRow("no server checksum") << false;
+    }
+
+    void testRetriedCreateWithoutAServerChecksumMakesACopy()
+    {
+        QFETCH(bool, checksum);
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        constexpr qint64 mtime = 1700000014;
+        const QByteArray content(6, 'L');
+        const QString copyName = ConflictPolicy::conflictFileName(QStringLiteral("x"), mtime);
+        bool lost = false;
+        refuseTakenNames(space, [&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *device) -> QNetworkReply * {
+            if (!lost && op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()) == QLatin1String("A/x")) {
+                // applied, and the reply never arrives
+                lost = true;
+                FileInfo *info = FakePutReply::perform(space.remote(), request, device->readAll());
+                if (checksum) {
+                    info->checksums = QByteArrayLiteral("SHA1:") + checksumOf(content, CheckSums::Algorithm::SHA1);
+                }
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 500);
+            }
+            return nullptr;
+        });
+        const auto send = [&] { return space.create(Space::newItem(a, QStringLiteral("x"), false, mtime), space.newSource(content)); };
+
+        QVERIFY(send()->error);
+        QVERIFY(lost);
+        const QString firstId = space.idOf(QStringLiteral("A/x"));
+        QVERIFY(!firstId.isEmpty());
+        const auto again = send();
+        QVERIFY2(!again->error, qPrintable(again->error.message));
+        QCOMPARE(space.idOf(QStringLiteral("A/x")), firstId);
+        if (checksum) {
+            QCOMPARE(again->item.id, firstId);
+            QCOMPARE(again->item.name, QStringLiteral("x"));
+            QVERIFY(!space.remote().find(QStringLiteral("A/") + copyName));
+        } else {
+            QVERIFY(again->item.id != firstId);
+            QCOMPARE(again->item.name, copyName);
+            QCOMPARE(space.remote().find(QStringLiteral("A/") + copyName)->contentChar, 'L');
+            QCOMPARE(space.remote().find(QStringLiteral("A/x"))->contentChar, 'L');
+            // sent a third time: the copy is adopted, no third file
+            const auto third = send();
+            QVERIFY2(!third->error, qPrintable(third->error.message));
+            QCOMPARE(third->item.id, again->item.id);
+            QVERIFY(!space.remote().find(QStringLiteral("A/") + copyName + QStringLiteral(" (2)")));
         }
         QVERIFY(space.duplicateNames().isEmpty());
     }
