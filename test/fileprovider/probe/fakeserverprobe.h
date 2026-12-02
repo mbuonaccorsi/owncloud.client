@@ -90,6 +90,11 @@ class ProbeSpaceBackend;
  *                                          off ends both: FAIL space=<space> path=<path> status=<n|off> verb=<VERB|*>
  *   hold <create|modify|delete> <ms>       RecordingBackend::setHold(): the extension's calls of that kind wait <ms>
  *                                          (0: no more) before they reach DomainController: HOLD call=<call> ms=<n>
+ *   exists <space>                         QFileInfo::exists() on the Space's folder in the domain (the ATTACHED path), on
+ *                                          the main thread, timed: EXISTS space=<space> exists=<0|1> ms=<n> when=command
+ *                                          path=<path> (path is the last field: it may hold blanks). The app's GUI did that
+ *                                          (F1, F2): a name the system hasn't listed makes it ask the extension, which asks
+ *                                          the app on the thread that waits; the time says whether it stalls on this macOS
  *
  *   The item commands find the item in DomainController's item store by its Space path (the system must have
  *   listed its directory; else ERROR command <verb>: ... is not in the item store):
@@ -104,6 +109,10 @@ class ProbeSpaceBackend;
  *                                          MATERIALIZED_SET space=<space> count=<n> paths=<path>|<path>|... ("/" is the
  *                                          Space root; paths= is the last field)
  *   quit                                   BYE, then quitRequested()
+ *
+ * setExistsOnAttach(<space>) (fpprobe --exists-on-attach <space>): the same check, once, inside the completion of that Space's
+ * attach, right after ATTACHED and before the main thread returns to its event loop, so before the system could list anything
+ * through this probe: EXISTS ... when=attach path=<path>.
  *
  * Other events: ATTACHED space=<space> id=<spaceId> path=<filesystem root>, ERROR attaching space=<space>: <text>,
  * SPACE_STARTED space=<space> root=<id>, SPACE_START_FAILED space=<space> error=<code> message=<text>,
@@ -148,6 +157,8 @@ public:
 
     /// Installs DomainController's host and Space service factories and attaches both Spaces.
     void start();
+    /// Before start(): the exists check of that Space's folder runs when its attach completes (see above); empty: none.
+    void setExistsOnAttach(const QString &spaceKey);
 
     /// One control line, see above.
     void handleCommand(const QString &line);
@@ -197,6 +208,9 @@ private:
     void download(const QStringList &args);
     void pinAction(const QString &verb, const QStringList &args);
     void materialized(const QStringList &args);
+    void exists(const QStringList &args);
+    /// QFileInfo::exists() on the Space's folder, timed, on this (the main) thread: the EXISTS line.
+    void reportExists(const QString &spaceKey, const QString &when);
 
     /// The item store's id of a Space path; empty (after an error reply) when the store has none.
     QString storedId(const QString &verb, const Target &target) const;
@@ -218,6 +232,9 @@ private:
     QPointer<ProbeHost> _host;
     QMap<QString, QPointer<ProbeSpaceBackend>> _backends;
     QSet<QString> _attached;
+    /// key -> the Space's folder (ATTACHED path)
+    QHash<QString, QString> _paths;
+    QString _existsOnAttach;
     QSet<QString> _started;
     bool _ready = false;
 

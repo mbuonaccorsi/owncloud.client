@@ -362,7 +362,7 @@ locally, configure a separate build directory with those two options.
 
 | Variable | Used by | Effect |
 |---|---|---|
-| `OWNCLOUD_FILEPROVIDER_TEST_ROOT=<dir>` | plugin | Selects the loopback host: each domain is a plain directory under `<dir>`, nothing talks to `NSFileProviderManager`. Honoured by every build; the app logs a warning when it is set. Tests set it themselves. |
+| `OWNCLOUD_FILEPROVIDER_TEST_ROOT=<dir>` | plugin | Selects the loopback host: each domain is a plain directory under `<dir>`, nothing talks to `NSFileProviderManager`. Honoured only by builds with `BUILD_TESTING` (the define `OC_FP_LOOPBACK_HOST`); the app logs a warning when it is set. A build without the tests always uses the real File Provider. Tests set it themselves. |
 | `OWNCLOUD_DISABLE_FAVLINKS` | `Utility::setupFavLink` | Set by the test loader so that tests never add Finder sidebar entries. |
 | `FP_MODEL_SEEDS=<n>` | `RemoteChangeScannerTest` (`testModelBasedConvergence`) | Runs seeds 1..n of every mode instead of the chosen default seeds. |
 | `FP_MODEL_TRACE=1` | `RemoteChangeScannerTest`, `SpaceBackendTest` | Prints what each model run did. |
@@ -407,7 +407,7 @@ provider switched on in System Settings (step 1 fails at once with instructions 
 test/fileprovider/live_gate_l0.sh --dry-run /Applications/owncloud-dev.app   # arguments and guard only
 test/fileprovider/live_gate_l0.sh /Applications/owncloud-dev.app
 test/fileprovider/live_gate_l1.sh [--no-prompt] [--out <dir>] /Applications/owncloud-dev.app
-test/fileprovider/live_gate_l2.sh [--no-prompt] [--apps] [--out <dir>] /Applications/owncloud-dev.app
+test/fileprovider/live_gate_l2.sh [--no-prompt] [--apps] [--exists-check] [--out <dir>] /Applications/owncloud-dev.app
 ```
 
 - Run them from a normal Terminal session (not a sandboxed one): they need
@@ -422,6 +422,10 @@ test/fileprovider/live_gate_l2.sh [--no-prompt] [--apps] [--out <dir>] /Applicat
   also on Ctrl-C.
 - `--no-prompt` records the manual observations as OBSERVE instead of asking; `--apps` (L2) also
   saves a document with TextEdit through `osascript`.
+- `--exists-check` (L2) times a `QFileInfo::exists()` on a Space's folder from the probe's main thread,
+  right after the Space is attached and before anything was listed, and reports it as the answer
+  F1 (INFO, never a failure): whether a look at the domain from the app's GUI thread stalls on this
+  macOS (findings F1 and F2 of the final review). Step 1 then waits up to 5 more minutes for it.
 - A passing L0 takes a few minutes, L1 about 10 minutes, L2 about 15 minutes, plus prompts.
 
 The probe can also be run by hand:
@@ -432,6 +436,7 @@ $P --static                 # domain "fpprobe-static"; one event per line on std
 $P --remove                 # remove it
 $P --fake-server            # domain "fpprobe-fake"; commands on stdin (add, edit, scan, offline, ...)
 $P --fake-server --event-times <file>   # also every event line, prefixed with its time (ms since the epoch)
+$P --fake-server --exists-on-attach alpha   # look at Alpha's folder on the main thread once it is attached (EXISTS)
 $P --fake-server --remove
 ```
 
@@ -500,6 +505,9 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
   anything, and where, has not been verified live. Removing one Space while others stay drains
   it for at most `DomainController::drainTimeout()` (2 minutes) and otherwise falls back to
   removing and setting up the whole domain again, which makes the staying Spaces enumerate afresh.
+  The one 2-minute budget covers both the check of the Space's local folder (on a worker thread,
+  never the GUI thread; a folder it can't read counts as holding local-only items) and the wait
+  for the system to hand over the local changes; a check still running at the end falls back too.
 - Preserved-data notices of a removed account are shown on every other account's page; with no
   account left they appear once one is added. Nothing removes the list's entries but "Dismiss"
   (also not removing an account).

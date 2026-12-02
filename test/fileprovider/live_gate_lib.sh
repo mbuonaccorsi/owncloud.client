@@ -33,6 +33,7 @@ answers=()
 RC=0; LINE=""; CMD_MARK=0
 probe_pid=""; probe_out=""; probe_err=""; probe_times=""; probe_run=0; probe_started=0; control_open=0
 probe_event_times=0    # the probe can stamp its events (--event-times), see guard_bundle
+probe_args=""          # more arguments of start_probe's --fake-server probe (words without blanks), set by a gate
 user_disabled=0        # step 1: the probe reported DOMAIN_USER_DISABLED
 stuck=""               # pids that survived SIGKILL (blocked in the kernel)
 domain_removed=0; root=""; alpha=""; beta=""
@@ -264,7 +265,8 @@ start_probe() {
     : > "$probe_out"
     if [ "$probe_event_times" = 1 ]; then probe_times="$out/probe-$probe_run.times"; : > "$probe_times"; fi
     # the real File Provider, never the unit tests' loopback host; stdin is the control FIFO
-    env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --fake-server --state-dir "$state_dir" ${probe_times:+--event-times "$probe_times"} \
+    # shellcheck disable=SC2086 # probe_args: words without blanks
+    env -u OWNCLOUD_FILEPROVIDER_TEST_ROOT "$probe" --fake-server --state-dir "$state_dir" ${probe_times:+--event-times "$probe_times"} $probe_args \
         < "$fifo" > "$probe_out" 2> "$probe_err" &
     probe_pid=$!
     # opens once the probe's side is open; the probe quits at the end of its stdin

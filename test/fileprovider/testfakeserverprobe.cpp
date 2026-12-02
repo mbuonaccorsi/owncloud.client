@@ -695,6 +695,45 @@ private Q_SLOTS:
         QCOMPARE(quit.count(), 1);
     }
 
+    /// exists: QFileInfo::exists() on a Space's folder, on the main thread, timed (F1, F2: whether that stalls on a real domain).
+    void testExists_looksAtTheSpacesFolderOnTheMainThreadTimed()
+    {
+        startProbe();
+        const int attachedAt = waitEvent(QStringLiteral("^ATTACHED space=alpha "));
+        QVERIFY(attachedAt >= 0);
+        const QString path = _events.at(attachedAt).section(QStringLiteral(" path="), 1);
+        QVERIFY(path.endsWith(QStringLiteral("/fpprobe-fake/Alpha/")));
+        const QString reply = command(QStringLiteral("exists alpha"));
+        const auto match = QRegularExpression(QStringLiteral("^EXISTS space=alpha exists=([01]) ms=(\\d+) when=command path=(.*)$")).match(reply);
+        QVERIFY2(match.hasMatch(), qPrintable(reply));
+        QCOMPARE(match.captured(1), QFileInfo::exists(path) ? QStringLiteral("1") : QStringLiteral("0"));
+        // the loopback host answers from a plain directory at once
+        QVERIFY(match.captured(2).toInt() < 1000);
+        QCOMPARE(match.captured(3), path);
+        // the folder's path may hold blanks: it is the last field
+        QVERIFY(command(QStringLiteral("EXISTS beta")).startsWith(QStringLiteral("EXISTS space=beta exists=")));
+        // no Space, more than one, or one that is not the probe's: an error, nothing looked at
+        for (const auto &line : {QStringLiteral("exists"), QStringLiteral("exists gamma"), QStringLiteral("exists alpha beta")}) {
+            QVERIFY2(command(line).startsWith(QStringLiteral("ERROR command exists: ")), qPrintable(line));
+        }
+        QCOMPARE(count(QStringLiteral("^EXISTS ")), 2);
+        QCOMPARE(count(QStringLiteral(" when=attach ")), 0);
+    }
+
+    /// setExistsOnAttach(): the check of that Space's folder runs once, right after its ATTACHED line, before the event loop runs again.
+    void testExists_onAttachRightAfterTheSpaceIsAttached()
+    {
+        _probe->setExistsOnAttach(QStringLiteral("beta"));
+        startProbe();
+        const int attachedAt = waitEvent(QStringLiteral("^ATTACHED space=beta "));
+        QVERIFY(attachedAt >= 0);
+        QVERIFY(attachedAt + 1 < _events.size());
+        QVERIFY2(QRegularExpression(QStringLiteral("^EXISTS space=beta exists=[01] ms=\\d+ when=attach path=.*/fpprobe-fake/Beta/$")).match(_events.at(attachedAt + 1)).hasMatch(),
+            qPrintable(_events.at(attachedAt + 1)));
+        QCOMPARE(count(QStringLiteral("^EXISTS ")), 1);
+        QCOMPARE(count(QStringLiteral("^EXISTS space=alpha ")), 0);
+    }
+
     void testItemCommands_evictDownloadPinAndUnpinTheStoredItem()
     {
         startProbe();
@@ -2355,6 +2394,10 @@ private Q_SLOTS:
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), QStringLiteral("x"), QStringLiteral("--state-dir"), QStringLiteral("y")}), 2);
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--event-times"), QStringLiteral("x"), QStringLiteral("--event-times"), QStringLiteral("y")}), 2);
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--remove"), QStringLiteral("--event-times"), QStringLiteral("x")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--exists-on-attach")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--exists-on-attach"), QStringLiteral("gamma")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--exists-on-attach"), QStringLiteral("alpha"), QStringLiteral("--exists-on-attach"), QStringLiteral("beta")}), 2);
+        QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--remove"), QStringLiteral("--exists-on-attach"), QStringLiteral("alpha")}), 2);
         QString out;
         QCOMPARE(run({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), QStringLiteral("/dev/null/state")}, &out), 1);
         QVERIFY2(out.contains(QStringLiteral("ERROR cannot create the state dir")), qPrintable(out));
@@ -2395,6 +2438,21 @@ private Q_SLOTS:
             last = ms;
         }
         QVERIFY(p.indexOf(QStringLiteral("^LIST space=alpha path=docs ")) >= 0);
+    }
+
+    /// --exists-on-attach: the probe looks at the Space's folder as soon as it is attached (live_gate_l2.sh --exists-check)
+    void testProcess_existsOnAttach()
+    {
+        ProbeProcess p;
+        QVERIFY(p.start({QStringLiteral("--fake-server"), QStringLiteral("--state-dir"), p.stateDir, QStringLiteral("--exists-on-attach"), QStringLiteral("alpha")}));
+        QVERIFY(p.waitLine(QStringLiteral("^READY$")));
+        const int attachedAt = p.indexOf(QStringLiteral("^ATTACHED space=alpha "));
+        QVERIFY(attachedAt >= 0);
+        QCOMPARE(p.indexOf(QStringLiteral("^EXISTS space=alpha exists=[01] ms=\\d+ when=attach path=.*/Alpha/$")), attachedAt + 1);
+        p.process.write("exists beta\nquit\n");
+        QVERIFY(p.waitFinished());
+        QCOMPARE(p.process.exitCode(), 0);
+        QVERIFY(p.indexOf(QStringLiteral("^EXISTS space=beta exists=[01] ms=\\d+ when=command path=.*/Beta/$")) > attachedAt);
     }
 
     void testProcess_removeTakesTheDomainOutAndIsRepeatable()

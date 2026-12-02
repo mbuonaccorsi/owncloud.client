@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -235,6 +236,9 @@ struct SpaceModel
     bool attachFailed = false;
     /// its removal was asked and its rows are not gone yet
     bool removing = false;
+    /// since its last removal was asked: the drain's timeout covers the local check before the barrier
+    QElapsedTimer removalAsked;
+    std::chrono::steady_clock::time_point removalAskedAt;
     Vfs::HostState hostState = Vfs::HostState::Online;
     /// an ExcludedFromSync reply since the controller started
     bool keptLocal = false;
@@ -263,6 +267,7 @@ public:
     {
         DomainController::setHostFactory({});
         DomainController::setSpaceServiceFactory({});
+        DomainController::setLocalCheckDoneHook({});
     }
 
     QString failure() const { return _failure; }
@@ -355,6 +360,24 @@ private:
         for (const auto &space : spaceNames) {
             _spaces.insert(space, {});
         }
+        // when each local check ended (on its worker thread): a removal its check had answered well before the drain's timeout
+        // has no timeout to explain it
+        DomainController::setLocalCheckDoneHook([checks = _checks](const QString &root, const QString &) {
+            QMutexLocker lock(&checks->mutex);
+            checks->doneAt.insert(root, std::chrono::steady_clock::now());
+        });
+    }
+
+    /// The local check of the Space's current removal ended long enough before the drain's timeout for its answer to count.
+    bool checkAnsweredInTime(const QString &space) const
+    {
+        QMutexLocker lock(&_checks->mutex);
+        const auto done = _checks->doneAt.constFind(folderOf(space));
+        if (done == _checks->doneAt.cend()) {
+            return false;
+        }
+        const auto askedAt = _spaces.value(space).removalAskedAt;
+        return *done >= askedAt && *done - askedAt < std::chrono::milliseconds(drainTimeoutMs - 20);
     }
 
     DomainController *controller()
@@ -615,9 +638,15 @@ private:
             explained = !it.value().reasons.isEmpty() || !reasonsFor(it.key(), false).isEmpty();
             if (!explained && _host) {
                 // its barrier failed or timed out
+                bool barrier = false;
                 for (const auto &op : std::as_const(_host->ops)) {
+                    barrier = barrier || (op.kind == ModelHost::Op::Barrier && spaceOfRoot(op.rootId) == it.key());
                     explained = explained || (op.kind == ModelHost::Op::Barrier && spaceOfRoot(op.rootId) == it.key() && op.age.elapsed() >= drainTimeoutMs - 20);
                 }
+                // its local folder was still being checked (a worker thread) when the drain's timeout ran out
+                explained = explained
+                    || (!barrier && it.value().removalAsked.isValid() && it.value().removalAsked.elapsed() >= drainTimeoutMs - 20
+                        && !checkAnsweredInTime(it.key()));
             }
         }
         if (!explained) {
@@ -800,6 +829,8 @@ private:
         // Folder::wipeForRemoval(): stop(), then unregisterFolder()
         sp.live = false;
         sp.removing = true;
+        sp.removalAsked.start();
+        sp.removalAskedAt = std::chrono::steady_clock::now();
         ++sp.doneExpected;
         controller()->detachSpace(space);
         controller()->removeSpace(space, [this, space] {
@@ -1565,6 +1596,13 @@ private:
     FakeAM *_am = nullptr;
     QString _domainId;
     QString _domainRoot;
+    /// When the local check of each folder last ended (written on the checks' worker threads)
+    struct CheckLog
+    {
+        mutable QMutex mutex;
+        QHash<QString, std::chrono::steady_clock::time_point> doneAt;
+    };
+    std::shared_ptr<CheckLog> _checks = std::make_shared<CheckLog>();
     bool _serverDown = false;
     bool _controllerRunning = false;
     /// an attach since the launch opened the controller's store
