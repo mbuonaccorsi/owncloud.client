@@ -10,7 +10,9 @@
 
 #include <QtTest>
 
+#include <algorithm>
 #include <functional>
+#include <iterator>
 #include <memory>
 
 using namespace OCC;
@@ -220,6 +222,1001 @@ private:
     ItemStore _store;
     bool _opened = false;
     std::unique_ptr<RemoteChangeScanner> _scanner;
+};
+
+}
+
+// ---- the model-based tests: a fake server tree mutated at random, and the store that must follow it ----
+
+namespace {
+
+QString joinPath(const QString &dir, const QString &name)
+{
+    return dir.isEmpty() ? name : dir + QLatin1Char('/') + name;
+}
+
+QString parentPathOf(const QString &path)
+{
+    const auto slash = path.lastIndexOf(QLatin1Char('/'));
+    return slash < 0 ? QString() : path.left(slash);
+}
+
+QString idOfInfo(const FileInfo &info)
+{
+    return QString::fromUtf8(info.fileId);
+}
+
+QString etagOfInfo(const FileInfo &info)
+{
+    return QString::fromUtf8(info.etag);
+}
+
+FileInfo *findDir(FileInfo &remote, const QString &path)
+{
+    return path.isEmpty() ? &remote : remote.find(path);
+}
+
+/// What a PROPFIND answers for the item.
+RemoteItem remoteItemOf(const FileInfo &info)
+{
+    RemoteItem item;
+    item.id = idOfInfo(info);
+    item.name = info.name;
+    item.etag = etagOfInfo(info);
+    item.isDir = info.isDir;
+    item.size = static_cast<qint64>(info.contentSize);
+    item.mtime = info.lastModifiedInSecondsUTC();
+    item.perms = RemotePermissions::fromServerString(QStringLiteral("RDNVCKW"));
+    return item;
+}
+
+/// What enumerateItems() writes for a directory, from the server as it is now.
+DirectoryListing enumerationOf(ItemStore &store, const FileInfo &dir)
+{
+    const auto stored = store.item(idOfInfo(dir));
+    DirectoryListing listing;
+    listing.dirId = idOfInfo(dir);
+    listing.guarded = true;
+    listing.listedLive = stored.has_value();
+    listing.listedChildrenEtag = stored ? stored->childrenEtag : QString();
+    listing.self = remoteItemOf(dir);
+    for (const auto &child : dir.children) {
+        listing.children.append(remoteItemOf(child));
+    }
+    return listing;
+}
+
+struct ServerItem
+{
+    QString path;
+    const FileInfo *info;
+};
+
+/// Every item below the root, parents before their children. Valid until the tree is modified.
+QList<ServerItem> serverItems(const FileInfo &remote)
+{
+    QList<ServerItem> items;
+    std::function<void(const FileInfo &, const QString &)> walk = [&](const FileInfo &dir, const QString &path) {
+        for (const auto &child : dir.children) {
+            const QString childPath = joinPath(path, child.name);
+            items.append({childPath, &child});
+            if (child.isDir) {
+                walk(child, childPath);
+            }
+        }
+    };
+    walk(remote, {});
+    return items;
+}
+
+/// A name from a small pool (so that names are reused: replacements, moves back and forth) that clashes with nothing in dirPath, or null.
+QString freeName(FileInfo &remote, QRandomGenerator &rng, const QString &dirPath)
+{
+    static const QStringList pool{QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c"), QStringLiteral("d"), QStringLiteral("e"), QStringLiteral("f"),
+        QStringLiteral("g"), QStringLiteral("h"), QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C"), QStringLiteral("D")};
+    const FileInfo *dir = findDir(remote, dirPath);
+    if (!dir) {
+        return {};
+    }
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const QString name = pool.at(rng.bounded(pool.size()));
+        bool clashes = false;
+        for (const auto &sibling : dir->children) {
+            clashes = clashes || clashKey(sibling.name) == clashKey(name);
+        }
+        if (!clashes) {
+            return name;
+        }
+    }
+    return {};
+}
+
+QString swapCase(const QString &name)
+{
+    QString out;
+    for (const QChar c : name) {
+        out.append(c.isLower() ? c.toUpper() : c.toLower());
+    }
+    return out;
+}
+
+/// What the File Provider extension would know of the Space: the working set, kept up to date from changesSince() alone.
+class Replica
+{
+public:
+    explicit Replica(ItemStore &store)
+        : _store(store)
+    {
+        reset();
+    }
+
+    void reset()
+    {
+        rows.clear();
+        for (const auto &row : _store.workingSet({}, -1)) {
+            rows.insert(row.id, row);
+        }
+        _anchor = _store.currentAnchor();
+    }
+
+    /// Takes the changes since the last call; the ids delivered as deleted are appended to deleted. false: the anchor expired.
+    bool follow(QStringList *deleted = nullptr)
+    {
+        for (;;) {
+            const auto batch = _store.changesSince(_anchor, 7);
+            if (batch.expired) {
+                return false;
+            }
+            for (const auto &row : batch.updated) {
+                rows.insert(row.id, row);
+            }
+            for (const auto &id : batch.deletedIds) {
+                rows.remove(id);
+                if (deleted) {
+                    deleted->append(id);
+                }
+            }
+            _anchor = batch.newAnchor;
+            if (!batch.moreComing) {
+                return true;
+            }
+        }
+    }
+
+    /// What the wire carries of a row; a directory's etag, size and mtime are not part of it.
+    static bool sameOnTheWire(const StoredItem &a, const StoredItem &b)
+    {
+        if (a.parentId != b.parentId || a.name != b.name || a.isDir != b.isDir || a.perms != b.perms || a.shared != b.shared) {
+            return false;
+        }
+        return a.isDir || (a.size == b.size && a.mtime == b.mtime && a.etag == b.etag && a.checksum == b.checksum);
+    }
+
+    /// The number of change events that bring the replica to now: one per row added, removed or changed on the wire.
+    int eventsTo(const QList<StoredItem> &now) const
+    {
+        int events = 0;
+        QSet<QString> nowIds;
+        for (const auto &row : now) {
+            nowIds.insert(row.id);
+            const auto known = rows.constFind(row.id);
+            events += (known == rows.cend() || !sameOnTheWire(*known, row)) ? 1 : 0;
+        }
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            events += nowIds.contains(it.key()) ? 0 : 1;
+        }
+        return events;
+    }
+
+    /// Empty when the replica is the store's working set.
+    QString differenceTo(const QList<StoredItem> &now) const
+    {
+        if (eventsTo(now) == 0) {
+            return {};
+        }
+        QSet<QString> nowIds;
+        for (const auto &row : now) {
+            nowIds.insert(row.id);
+            const auto known = rows.constFind(row.id);
+            if (known == rows.cend()) {
+                return QStringLiteral("the replica lacks %1 %2").arg(row.id, row.name);
+            }
+            if (!sameOnTheWire(*known, row)) {
+                return QStringLiteral("the replica has %1 %2 differently").arg(row.id, row.name);
+            }
+        }
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            if (!nowIds.contains(it.key())) {
+                return QStringLiteral("the replica still has the deleted %1 %2").arg(it.key(), it.value().name);
+            }
+        }
+        return QStringLiteral("?");
+    }
+
+    QHash<QString, StoredItem> rows;
+
+private:
+    ItemStore &_store;
+    QByteArray _anchor;
+};
+
+/** One randomised run: a fake server tree that changes between passes, the scanner and the store following it, and the checks.
+ *
+ * Everything is derived from the seed.
+ */
+class ModelRun
+{
+public:
+    enum class Mode {
+        /// no failures, no other writers: exact expectations (which directories stay listed, the number of change events)
+        Clean,
+        /// outages of a few directories for several passes (5xx, 401), nothing else that deletes: deletions are held back as documented
+        Outages,
+        /// other writers (enumerateItems, fetchContents) commit while a pass walks
+        Writers,
+        /// listings fail at random, and the writers
+        Faulty,
+    };
+
+    ModelRun(Mode mode, quint32 seed)
+        : _mode(mode)
+        , _seed(seed)
+        , _rng(seed)
+        , _space(initialTree())
+        , _replica(_space.store())
+    {
+    }
+
+    Space &space() { return _space; }
+    QString context() const { return QStringLiteral("seed %1, round %2, pass %3: ").arg(_seed).arg(_round).arg(_pass); }
+
+    /// Lists the root and a random part of the directories, like a user who opened some folders.
+    bool prepare()
+    {
+        _space.seed();
+        if (!_space.scan() || _space.lastError) {
+            return false;
+        }
+        _listed.insert(rootId());
+        _everListed.insert(rootId());
+        QStringList frontier{QString()};
+        while (!frontier.isEmpty()) {
+            QStringList next;
+            for (const auto &dirPath : std::as_const(frontier)) {
+                const FileInfo *dir = findDir(_space.remote(), dirPath);
+                for (const auto &child : dir->children) {
+                    if (child.isDir && _rng.bounded(100) < 65) {
+                        if (!_space.store().setChildrenEtag(idOfInfo(child), QStringLiteral("seed"))) {
+                            return false;
+                        }
+                        _listed.insert(idOfInfo(child));
+                        _everListed.insert(idOfInfo(child));
+                        next.append(joinPath(dirPath, child.name));
+                    }
+                }
+            }
+            if (!next.isEmpty()) {
+                // the walk reaches a directory only through ancestors that look changed
+                for (const auto &id : std::as_const(_listed)) {
+                    if (!_space.store().setChildrenEtag(id, QStringLiteral("seed"))) {
+                        return false;
+                    }
+                }
+                _space.resetLastRootEtag();
+                if (!_space.scan() || _space.lastError) {
+                    return false;
+                }
+            }
+            frontier = next;
+        }
+        _replica.reset();
+        return true;
+    }
+
+    /// One round: the server changes, then one or two passes (with failures and other writers, per mode). Empty when all is well.
+    QString round(int number)
+    {
+        _round = number;
+        _pass = 0;
+        if (_rng.bounded(100) < 85) {
+            mutateServer();
+        }
+        const int passes = 1 + (_rng.bounded(100) < 30 ? 1 : 0);
+        for (int i = 0; i < passes; ++i) {
+            ++_pass;
+            if (_mode == Mode::Faulty) {
+                injectFailures();
+            } else if (_mode == Mode::Outages) {
+                injectOutages();
+            }
+            if (writersMayRun() && _rng.bounded(100) < 30) {
+                if (const auto problem = syncReplica(); !problem.isEmpty()) {
+                    return problem;
+                }
+                writeLikeAnotherWriter();
+            }
+            if (const auto problem = runPass(/*convergence=*/false); !problem.isEmpty()) {
+                return problem;
+            }
+        }
+        return {};
+    }
+
+    /// The failures stop and the server stays as it is: the store reaches the server's state, and stays there.
+    QString converge()
+    {
+        _round = 999;
+        _pass = 0;
+        fakeAm(_space.account())->errorPaths().clear();
+        QStringList deleted;
+        bool complete = false;
+        for (int i = 0; i < 8 && !complete; ++i) {
+            ++_pass;
+            if (const auto problem = runPass(/*convergence=*/true, &deleted); !problem.isEmpty()) {
+                return problem;
+            }
+            complete = !_space.lastError && !_space.scanner().followUpNeeded();
+        }
+        if (!complete) {
+            return context() + QStringLiteral("no complete pass in 8 passes without failures");
+        }
+        if (const auto problem = checkTree(&_expectedIds); !problem.isEmpty()) {
+            return context() + problem;
+        }
+        for (const auto &id : std::as_const(deleted)) {
+            // a move is an update: a delete delivered for an item that is still where the store follows the server is a lost subtree
+            if (_expectedIds.contains(id)) {
+                return context() + QStringLiteral("a delete was delivered for %1 (%2), which still exists").arg(id, _space.store().relativePath(id).value_or(QStringLiteral("?")));
+            }
+        }
+        // directories that were listed, never moved, deleted or failed must still be listed
+        for (const auto &id : std::as_const(_everListed)) {
+            const auto row = _space.store().item(id);
+            if (!_atRisk.contains(id) && (!row || row->childrenEtag.isNull())) {
+                return context() + QStringLiteral("the untouched listed directory %1 became unlisted").arg(id);
+            }
+        }
+
+        // converged: another pass is one PROPFIND and no change
+        ++_pass;
+        _space.requests.clear();
+        const qint64 seq = _space.store().currentSeq();
+        if (!_space.scan() || _space.lastError) {
+            return context() + QStringLiteral("the quiet pass failed: ") + _space.lastError.message;
+        }
+        if (_space.requests.size() != 1 || _space.lastChanged || _space.store().currentSeq() != seq) {
+            return context() + QStringLiteral("the quiet pass was not quiet: %1 requests, seq %2 -> %3").arg(_space.requests.size()).arg(seq).arg(_space.store().currentSeq());
+        }
+        return {};
+    }
+
+    const QSet<QString> &expectedIds() const { return _expectedIds; }
+    int completePasses() const { return _completePasses; }
+    int failedPasses() const { return _failedPasses; }
+    int skippedPasses() const { return _skippedPasses; }
+    int writersFired() const { return _writersFired; }
+    int unlistedDirs() const { return _unlistedDirs; }
+
+private:
+    FileInfo initialTree()
+    {
+        FileInfo remote;
+        std::function<void(const QString &, int)> grow = [&](const QString &dirPath, int depth) {
+            const int files = _rng.bounded(4);
+            for (int i = 0; i < files; ++i) {
+                if (const QString name = freeName(remote, _rng, dirPath); !name.isEmpty()) {
+                    remote.insert(joinPath(dirPath, name), static_cast<quint64>(1 + _rng.bounded(40)), char('a' + _rng.bounded(26)));
+                }
+            }
+            if (depth >= 3) {
+                return;
+            }
+            const int dirs = 1 + _rng.bounded(3);
+            for (int i = 0; i < dirs; ++i) {
+                if (const QString name = freeName(remote, _rng, dirPath); !name.isEmpty()) {
+                    remote.mkdir(joinPath(dirPath, name));
+                    grow(joinPath(dirPath, name), depth + 1);
+                }
+            }
+        };
+        grow({}, 0);
+        return remote;
+    }
+
+    QString rootId() { return idOfInfo(_space.remote()); }
+
+    /// Notes that something moved out of the directories above path, which may then not be replaced (a known defect, see testReplacedDirectoryKeepsWhatMovedOut).
+    void noteMovedOut(const QString &path)
+    {
+        for (QString dir = parentPathOf(path); !dir.isEmpty(); dir = parentPathOf(dir)) {
+            if (const FileInfo *info = findDir(_space.remote(), dir)) {
+                _movedOutOf.insert(idOfInfo(*info));
+            }
+        }
+        if (const FileInfo *info = findDir(_space.remote(), parentPathOf(path))) {
+            _movedOutOf.insert(idOfInfo(*info));
+        }
+    }
+
+    bool mayBeReplaced(const QString &path)
+    {
+        const FileInfo *info = _space.remote().find(path);
+        return info && !_movedOutOf.contains(idOfInfo(*info));
+    }
+
+    void markAtRisk(const QString &path)
+    {
+        const FileInfo *info = findDir(_space.remote(), path);
+        if (!info) {
+            return;
+        }
+        _atRisk.insert(idOfInfo(*info));
+        for (const auto &item : serverItems(*info)) {
+            _atRisk.insert(idOfInfo(*item.info));
+        }
+    }
+
+    /// In Outages mode a name is never reused: a new item taking the name of a gone one replaces it at once, in spite of the held back deletions.
+    QString newName(FileInfo &remote, const QString &dirPath)
+    {
+        if (_mode == Mode::Outages) {
+            return QStringLiteral("u%1").arg(++_names);
+        }
+        return freeName(remote, _rng, dirPath);
+    }
+
+    void mutateServer()
+    {
+        const int operations = 1 + _rng.bounded(4);
+        for (int i = 0; i < operations; ++i) {
+            mutateOnce();
+        }
+    }
+
+    void mutateOnce()
+    {
+        FileInfo &remote = _space.remote();
+        const auto items = serverItems(remote);
+        QStringList dirs{QString()};
+        QStringList files;
+        for (const auto &item : items) {
+            (item.info->isDir ? dirs : files).append(item.path);
+        }
+        const auto pickItem = [&]() { return items.isEmpty() ? QString() : items.at(_rng.bounded(items.size())).path; };
+        const auto pickDir = [&]() { return dirs.at(_rng.bounded(dirs.size())); };
+        const auto contentSize = [&]() { return static_cast<quint64>(1 + _rng.bounded(60)); };
+        const auto contentChar = [&]() { return char('a' + _rng.bounded(26)); };
+
+        const int kind = _rng.bounded(100);
+        if (kind < 22) {
+            const QString dir = pickDir();
+            if (const QString name = newName(remote, dir); !name.isEmpty()) {
+                remote.insert(joinPath(dir, name), contentSize(), contentChar());
+            }
+        } else if (kind < 36) {
+            const QString dir = pickDir();
+            if (const QString name = newName(remote, dir); !name.isEmpty()) {
+                remote.mkdir(joinPath(dir, name));
+                if (_rng.bounded(2)) {
+                    remote.insert(joinPath(joinPath(dir, name), QStringLiteral("x")), contentSize(), contentChar());
+                }
+            }
+        } else if (kind < 52) {
+            if (!files.isEmpty()) {
+                remote.setContents(files.at(_rng.bounded(files.size())), contentSize(), contentChar());
+            }
+        } else if (kind < 60) {
+            // rename in place
+            if (const QString path = pickItem(); !path.isEmpty()) {
+                if (const QString name = newName(remote, parentPathOf(path)); !name.isEmpty()) {
+                    markAtRisk(path);
+                    remote.rename(path, joinPath(parentPathOf(path), name));
+                }
+            }
+        } else if (kind < 65) {
+            // a rename that changes the case only
+            if (const QString path = pickItem(); !path.isEmpty()) {
+                const QString swapped = swapCase(path.mid(path.lastIndexOf(QLatin1Char('/')) + 1));
+                markAtRisk(path);
+                remote.rename(path, joinPath(parentPathOf(path), swapped));
+            }
+        } else if (kind < 83) {
+            // a move, also of a whole directory, into another directory
+            if (const QString path = pickItem(); !path.isEmpty()) {
+                const QString target = pickDir();
+                const bool intoItself = target == path || target.startsWith(path + QLatin1Char('/'));
+                if (!intoItself && target != parentPathOf(path)) {
+                    if (const QString name = newName(remote, target); !name.isEmpty()) {
+                        markAtRisk(path);
+                        noteMovedOut(path);
+                        remote.rename(path, joinPath(target, name));
+                    }
+                }
+            }
+        } else if (kind < 90) {
+            if (const QString path = pickItem(); !path.isEmpty()) {
+                markAtRisk(path);
+                remote.remove(path);
+            }
+        } else if (kind < 97) {
+            // the same name taken by something new: another id, maybe another kind
+            if (const QString path = pickItem(); !path.isEmpty() && mayBeReplaced(path) && _mode != Mode::Outages) {
+                markAtRisk(path);
+                _deletesExcused = true;
+                remote.remove(path);
+                if (_rng.bounded(2)) {
+                    remote.insert(path, contentSize(), contentChar());
+                } else {
+                    remote.mkdir(path);
+                }
+            }
+        } else {
+            // a move over an item of the same name: the old one is gone
+            if (const QString path = pickItem(); !path.isEmpty()) {
+                const QString target = pickDir();
+                const FileInfo *targetDir = findDir(remote, target);
+                const QString name = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+                const bool intoItself = target == path || target.startsWith(path + QLatin1Char('/'));
+                // not onto itself, and not onto an ancestor of the item
+                if (!intoItself && target != parentPathOf(path) && targetDir->children.contains(name) && !path.startsWith(joinPath(target, name) + QLatin1Char('/'))
+                    && mayBeReplaced(joinPath(target, name)) && _mode != Mode::Outages) {
+                    markAtRisk(path);
+                    markAtRisk(joinPath(target, name));
+                    _deletesExcused = true;
+                    noteMovedOut(path);
+                    remote.rename(path, joinPath(target, name));
+                }
+            }
+        }
+    }
+
+    /// A few listed directories fail for several passes in a row.
+    void injectOutages()
+    {
+        auto &errors = fakeAm(_space.account())->errorPaths();
+        if (_outageLeft > 0) {
+            --_outageLeft;
+            return;
+        }
+        errors.clear();
+        if (_rng.bounded(100) < 45) {
+            return;
+        }
+        _outageLeft = 1 + _rng.bounded(5);
+        static const QList<int> codes{500, 500, 503, 504, 401};
+        QStringList listedDirs;
+        for (const auto &item : serverItems(_space.remote())) {
+            const auto row = _space.store().item(idOfInfo(*item.info));
+            if (item.info->isDir && row && !row->childrenEtag.isNull()) {
+                listedDirs.append(item.path);
+            }
+        }
+        const int failing = listedDirs.isEmpty() ? 0 : 1 + _rng.bounded(2);
+        for (int i = 0; i < failing; ++i) {
+            errors.insert(listedDirs.at(_rng.bounded(listedDirs.size())), codes.at(_rng.bounded(codes.size())));
+        }
+        if (_rng.bounded(100) < 5) {
+            errors.insert(QString(), 500);
+        }
+    }
+
+    void injectFailures()
+    {
+        auto &errors = fakeAm(_space.account())->errorPaths();
+        if (_rng.bounded(100) < 55 && !_lastFailures.isEmpty()) {
+            // the same outage as in the last pass, so that failed passes come consecutively
+            errors = _lastFailures;
+            return;
+        }
+        errors.clear();
+        if (_rng.bounded(100) < 40) {
+            // a quiet pass
+            _lastFailures = errors;
+            return;
+        }
+        static const QList<int> codes{500, 500, 500, 503, 503, 504, 504, 404, 404, 403, 401};
+        for (const auto &item : serverItems(_space.remote())) {
+            const auto row = _space.store().item(idOfInfo(*item.info));
+            const bool listed = row && !row->childrenEtag.isNull();
+            if (item.info->isDir && _rng.bounded(100) < (listed ? 35 : 8)) {
+                const int code = codes.at(_rng.bounded(codes.size()));
+                errors.insert(item.path, code);
+                if (code == 403 || code == 404) {
+                    markAtRisk(item.path);
+                    _deletesExcused = true;
+                }
+            }
+        }
+        if (_rng.bounded(100) < 4) {
+            errors.insert(QString(), 500);
+        }
+        _lastFailures = errors;
+    }
+
+    /// The stored live directories that have no listed directory below them: enumerating one of them cannot make a stale listed descendant look current.
+    QList<StoredItem> leafDirectories()
+    {
+        auto &store = _space.store();
+        QList<StoredItem> leaves;
+        for (const auto &row : store.workingSet({}, -1)) {
+            if (!row.isDir || row.id == rootId()) {
+                continue;
+            }
+            bool listedBelow = false;
+            QStringList pending{row.id};
+            while (!pending.isEmpty() && !listedBelow) {
+                for (const auto &child : store.children(pending.takeLast(), {}, -1)) {
+                    if (child.isDir) {
+                        listedBelow = listedBelow || !child.childrenEtag.isNull();
+                        pending.append(child.id);
+                    }
+                }
+            }
+            if (!listedBelow) {
+                leaves.append(row);
+            }
+        }
+        // the ids are random: the order must not depend on them, or a seed would not repeat
+        std::sort(leaves.begin(), leaves.end(), [&](const StoredItem &a, const StoredItem &b) { return store.relativePath(a.id) < store.relativePath(b.id); });
+        return leaves;
+    }
+
+    /// What enumerateItems() and fetchContents() write, from the server's state now. Skipped when the store's path no longer names that item.
+    void writeLikeAnotherWriter(bool whileWalking = false)
+    {
+        _deletesExcused = true;
+        auto &store = _space.store();
+        const auto byPath = [&](const StoredItem &a, const StoredItem &b) { return store.relativePath(a.id) < store.relativePath(b.id); };
+        // while a pass walks, the server may change under it: a file is edited, then another writer stores that newer version
+        const auto editWhileWalking = [&](const QString &path) {
+            if (whileWalking && _rng.bounded(100) < 60) {
+                _space.remote().setContents(path, static_cast<quint64>(70 + _rng.bounded(30)), char('a' + _rng.bounded(26)));
+                _serverChangedWhileWalking = true;
+            }
+        };
+        if (_rng.bounded(2)) {
+            auto leaves = leafDirectories();
+            QList<StoredItem> listedLeaves;
+            std::copy_if(leaves.cbegin(), leaves.cend(), std::back_inserter(listedLeaves), [](const StoredItem &row) { return !row.childrenEtag.isNull(); });
+            if (!listedLeaves.isEmpty() && _rng.bounded(100) < 75) {
+                leaves = listedLeaves;
+            }
+            if (leaves.isEmpty()) {
+                return;
+            }
+            const auto &dir = leaves.at(_rng.bounded(leaves.size()));
+            const auto path = store.relativePath(dir.id);
+            FileInfo *info = path ? findDir(_space.remote(), *path) : nullptr;
+            if (!info || !info->isDir || idOfInfo(*info) != dir.id) {
+                return;
+            }
+            for (const auto &child : info->children) {
+                if (!child.isDir) {
+                    editWhileWalking(joinPath(*path, child.name));
+                    break;
+                }
+            }
+            const auto result = applyListings(&store, *store.space(spaceId), {enumerationOf(store, *info)}, ApplyOptions{});
+            if (result.ok && !result.skipped) {
+                _everListed.insert(dir.id);
+                for (const auto &child : info->children) {
+                    if (!child.isDir) {
+                        _written.insert(idOfInfo(child), etagOfInfo(child));
+                    }
+                }
+            }
+        } else {
+            QList<StoredItem> files;
+            QList<StoredItem> outdated;
+            for (const auto &row : store.workingSet({}, -1)) {
+                if (row.isDir) {
+                    continue;
+                }
+                files.append(row);
+                const auto path = store.relativePath(row.id);
+                const FileInfo *info = path ? _space.remote().find(*path) : nullptr;
+                if (info && !info->isDir && idOfInfo(*info) == row.id && etagOfInfo(*info) != row.etag) {
+                    outdated.append(row);
+                }
+            }
+            if (!outdated.isEmpty() && _rng.bounded(100) < 70) {
+                files = outdated;
+            }
+            if (files.isEmpty()) {
+                return;
+            }
+            std::sort(files.begin(), files.end(), byPath);
+            auto row = files.at(_rng.bounded(files.size()));
+            const auto path = store.relativePath(row.id);
+            if (!path || !_space.remote().find(*path)) {
+                return;
+            }
+            editWhileWalking(*path);
+            const FileInfo *info = _space.remote().find(*path);
+            if (info->isDir || idOfInfo(*info) != row.id) {
+                return;
+            }
+            row.size = static_cast<qint64>(info->contentSize);
+            row.etag = etagOfInfo(*info);
+            row.mtime = info->lastModifiedInSecondsUTC();
+            store.upsert(row);
+            _written.insert(row.id, row.etag);
+        }
+    }
+
+    /** Not while a directory answers 403 or 404 (it may become unlisted): when a writer committed in its subtree meanwhile, the
+     * unlisting leaves the children behind and no later pass removes them (see testUnlistedDirectoryLosesItsChildrenDespiteAWriter).
+     */
+    bool writersMayRun()
+    {
+        if (_mode == Mode::Clean || _mode == Mode::Outages) {
+            return false;
+        }
+        const auto errors = fakeAm(_space.account())->errorPaths();
+        return std::none_of(errors.cbegin(), errors.cend(), [](int code) { return code == 403 || code == 404; });
+    }
+
+    QString syncReplica(QStringList *deleted = nullptr)
+    {
+        if (!_replica.follow(deleted)) {
+            return context() + QStringLiteral("the anchor expired");
+        }
+        return {};
+    }
+
+    /// One pass and what must hold after any pass. Empty when all is well.
+    QString runPass(bool convergence, QStringList *deleted = nullptr)
+    {
+        auto &store = _space.store();
+        if (const auto problem = syncReplica(); !problem.isEmpty()) {
+            return problem;
+        }
+        const QString lastRootEtagBefore = _space.lastRootEtag();
+        const qint64 seqBefore = store.currentSeq();
+
+        // another writer commits while the walk is under way
+        bool writerFired = false;
+        _serverChangedWhileWalking = false;
+        _space.onRequest = nullptr;
+        if (writersMayRun() && !convergence && _rng.bounded(100) < 50) {
+            const int fireAt = 2 + _rng.bounded(4);
+            // the hook is copied for each request: the count is shared
+            const auto requests = std::make_shared<int>(0);
+            _space.onRequest = [this, fireAt, requests, &writerFired](const QString &) {
+                if (++*requests == fireAt) {
+                    writerFired = true;
+                    writeLikeAnotherWriter(/*whileWalking=*/true);
+                }
+            };
+        }
+        const bool finished = _space.scan();
+        _space.onRequest = nullptr;
+        if (!finished) {
+            return context() + QStringLiteral("the pass did not finish, or two live rows have the same (parent, name)");
+        }
+        const bool complete = !_space.lastError && !_space.scanner().followUpNeeded() && !_serverChangedWhileWalking;
+        if (qEnvironmentVariableIsSet("FP_MODEL_TRACE")) {
+            qWarning().noquote() << context() << "error" << int(_space.lastError.code) << "followUp" << _space.scanner().followUpNeeded() << "writer" << writerFired
+                                 << "failing" << fakeAm(_space.account())->errorPaths() << "requests" << propfindPaths(_space.requests);
+        }
+        _writersFired += writerFired ? 1 : 0;
+        ++(complete ? _completePasses : _failedPasses);
+        _skippedPasses += (!_space.lastError && _space.scanner().followUpNeeded()) ? 1 : 0;
+
+        // the change feed: the replica built from changesSince() alone is the store
+        QStringList deliveredDeletes;
+        const auto now = store.workingSet({}, -1);
+        const int events = _replica.eventsTo(now);
+        if (const auto problem = syncReplica(&deliveredDeletes); !problem.isEmpty()) {
+            return problem;
+        }
+        if (const auto difference = _replica.differenceTo(now); !difference.isEmpty()) {
+            return context() + QStringLiteral("the change feed lost an update: ") + difference;
+        }
+        if (deleted) {
+            deleted->append(deliveredDeletes);
+        }
+        // deletions are held back while listings fail, the first passes
+        const bool rootFailed = fakeAm(_space.account())->errorPaths().contains(QString()) && _space.lastError;
+        if (_space.lastError && !rootFailed) {
+            ++_consecutiveFailedPasses;
+            if (_mode == Mode::Outages && _consecutiveFailedPasses < RemoteChangeScanner::FailedPassesBeforeTombstones && !_deletesExcused && !deliveredDeletes.isEmpty()) {
+                return context() + QStringLiteral("%1 items were deleted in failed pass %2, which holds deletions back").arg(deliveredDeletes.size()).arg(_consecutiveFailedPasses);
+            }
+        }
+        // exactly one change event per row that changed: a move is one update, not a delete and an add
+        if (!writerFired && store.currentSeq() - seqBefore != events) {
+            return context() + QStringLiteral("%1 change numbers taken for %2 changed rows").arg(store.currentSeq() - seqBefore).arg(events);
+        }
+        if (!writerFired && _space.lastChanged != (store.currentSeq() != seqBefore)) {
+            return context() + QStringLiteral("finished(changed = %1) with seq %2 -> %3").arg(_space.lastChanged).arg(seqBefore).arg(store.currentSeq());
+        }
+        if (const auto problem = checkStructure(); !problem.isEmpty()) {
+            return context() + problem;
+        }
+        for (auto it = _written.cbegin(); it != _written.cend(); ++it) {
+            const auto row = store.item(it.key());
+            if (row && row->etag != it.value()) {
+                return context() + QStringLiteral("the pass took back what another writer stored: %1 has etag %2, not %3").arg(row->name, row->etag, it.value());
+            }
+        }
+        _written.clear();
+        if (!complete && !writerFired) {
+            // an incomplete pass is not recorded: the next one starts from the same last_root_etag
+            if (_space.lastRootEtag() != lastRootEtagBefore) {
+                return context() + QStringLiteral("an incomplete pass wrote last_root_etag");
+            }
+        }
+        if (complete) {
+            _consecutiveFailedPasses = 0;
+            _deletesExcused = false;
+            if (_space.lastRootEtag() != etagOfInfo(_space.remote())) {
+                return context() + QStringLiteral("a complete pass left last_root_etag %1, the server has %2").arg(_space.lastRootEtag(), etagOfInfo(_space.remote()));
+            }
+            if (_mode == Mode::Clean) {
+                updateListedModel();
+            }
+            QSet<QString> ids;
+            if (const auto problem = checkTree(&ids); !problem.isEmpty()) {
+                return context() + problem;
+            }
+            if (_mode == Mode::Clean) {
+                for (const auto &id : std::as_const(deliveredDeletes)) {
+                    if (ids.contains(id)) {
+                        return context() + QStringLiteral("a delete was delivered for %1, which still exists").arg(id);
+                    }
+                }
+            }
+        }
+        return {};
+    }
+
+    /// A directory stays listed if its parent does and it is still below it; anything else is unlisted when it comes back.
+    void updateListedModel()
+    {
+        QSet<QString> reachable{rootId()};
+        std::function<void(const FileInfo &)> walk = [&](const FileInfo &dir) {
+            for (const auto &child : dir.children) {
+                if (child.isDir && _listed.contains(idOfInfo(child)) && _listed.contains(idOfInfo(dir))) {
+                    reachable.insert(idOfInfo(child));
+                    walk(child);
+                }
+            }
+        };
+        walk(_space.remote());
+        _listed = reachable;
+    }
+
+    /// Structure that holds after every pass, whatever failed.
+    QString checkStructure()
+    {
+        auto &store = _space.store();
+        const auto root = store.item(rootId());
+        if (!root || root->parentId != rootContainerId() || root->name != folderName) {
+            return QStringLiteral("the root row is not as SpaceBackend::start() left it");
+        }
+        QSet<QString> keys;
+        for (const auto &row : store.workingSet({}, -1)) {
+            if (row.id == rootId()) {
+                continue;
+            }
+            const auto parent = store.item(row.parentId);
+            if (!parent || !parent->isDir) {
+                return QStringLiteral("%1 %2 lives under %3, which is gone or no directory").arg(row.id, row.name, row.parentId);
+            }
+            const QString key = row.parentId + QChar::Null + clashKey(row.name);
+            if (keys.contains(key)) {
+                return QStringLiteral("two live rows named like %1 under %2").arg(row.name, row.parentId);
+            }
+            keys.insert(key);
+        }
+        return {};
+    }
+
+    /** The live rows are the server's tree, restricted to the listed directories (an unlisted directory is there, but empty).
+     *
+     * ids receives the ids of that tree.
+     */
+    QString checkTree(QSet<QString> *ids)
+    {
+        auto &store = _space.store();
+        ids->clear();
+        ids->insert(rootId());
+        QString problem;
+        const auto isListed = [&](const FileInfo &dir) {
+            const auto row = store.item(idOfInfo(dir));
+            if (_mode == Mode::Clean && row && row->isDir && _listed.contains(idOfInfo(dir)) == row->childrenEtag.isNull()) {
+                problem = QStringLiteral("%1 is %2listed in the store").arg(dir.name, row->childrenEtag.isNull() ? QStringLiteral("un") : QString());
+            }
+            return row && !row->childrenEtag.isNull();
+        };
+        const auto rootRow = store.item(rootId());
+        if (!rootRow || rootRow->etag != etagOfInfo(_space.remote())) {
+            return QStringLiteral("the root row has the etag %1").arg(rootRow ? rootRow->etag : QStringLiteral("(none)"));
+        }
+        _unlistedDirs = 0;
+        std::function<void(const FileInfo &, const QString &)> check = [&](const FileInfo &dir, const QString &path) {
+            if (!problem.isEmpty()) {
+                return;
+            }
+            const bool listed = isListed(dir);
+            _unlistedDirs += listed ? 0 : 1;
+            const auto stored = store.children(idOfInfo(dir), {}, -1);
+            if (!listed) {
+                if (!stored.isEmpty()) {
+                    problem = QStringLiteral("the unlisted directory '%1' has %2 live children, first '%3'").arg(path).arg(stored.size()).arg(stored.first().name);
+                }
+                return;
+            }
+            if (store.item(idOfInfo(dir))->childrenEtag != etagOfInfo(dir)) {
+                problem = QStringLiteral("the listed directory '%1' has children_etag %2, the server's etag is %3")
+                              .arg(path, store.item(idOfInfo(dir))->childrenEtag, etagOfInfo(dir));
+                return;
+            }
+            QSet<QString> serverIds;
+            for (const auto &child : dir.children) {
+                const QString childPath = joinPath(path, child.name);
+                serverIds.insert(idOfInfo(child));
+                ids->insert(idOfInfo(child));
+                const auto row = store.item(idOfInfo(child));
+                if (!row) {
+                    problem = QStringLiteral("'%1' is missing in the store").arg(childPath);
+                    return;
+                }
+                if (row->parentId != idOfInfo(dir) || row->name != child.name || row->isDir != child.isDir || row->etag != etagOfInfo(child)
+                    || (!child.isDir && row->size != static_cast<qint64>(child.contentSize))) {
+                    problem = QStringLiteral("'%1' differs: stored %2 under %3, etag %4, size %5").arg(childPath, row->name, row->parentId, row->etag).arg(row->size);
+                    return;
+                }
+                if (child.isDir) {
+                    check(child, childPath);
+                }
+            }
+            for (const auto &row : stored) {
+                if (!serverIds.contains(row.id)) {
+                    problem = QStringLiteral("'%1' is stored but not on the server under '%2'").arg(row.name, path);
+                    return;
+                }
+            }
+        };
+        check(_space.remote(), QString());
+        if (problem.isEmpty() && store.workingSet({}, -1).size() != ids->size()) {
+            problem = QStringLiteral("the store has %1 live rows, the tree %2").arg(store.workingSet({}, -1).size()).arg(ids->size());
+        }
+        return problem;
+    }
+
+    Mode _mode;
+    quint32 _seed;
+    QRandomGenerator _rng;
+    Space _space;
+    Replica _replica;
+    int _round = 0;
+    int _pass = 0;
+    int _completePasses = 0;
+    int _failedPasses = 0;
+    int _skippedPasses = 0;
+    int _writersFired = 0;
+    int _unlistedDirs = 0;
+    /// Clean mode: the directories that must be listed
+    QSet<QString> _listed;
+    /// the directories that were listed at some time
+    QSet<QString> _everListed;
+    /// items (and what was below them) that moved, were deleted or replaced, or failed with 403 or 404
+    QSet<QString> _atRisk;
+    /// file id -> the etag another writer stored since the last pass: no pass may take it back
+    QHash<QString, QString> _written;
+    bool _serverChangedWhileWalking = false;
+    /// directories something moved out of
+    QSet<QString> _movedOutOf;
+    QHash<QString, int> _lastFailures;
+    int _outageLeft = 0;
+    int _names = 0;
+    /// consecutive passes with a failed listing, as the scanner counts them
+    int _consecutiveFailedPasses = 0;
+    /// something that deletes in spite of failed listings happened since the last complete pass: same-name replacement, unlisting, another writer
+    bool _deletesExcused = false;
+    QSet<QString> _expectedIds;
 };
 
 }
@@ -1119,6 +2116,195 @@ private Q_SLOTS:
         QVERIFY(!store.item(QStringLiteral("1"), true));
         QCOMPARE(store.currentSeq(), seq);
         QVERIFY(store.space(spaceId)->lastRootEtag.isEmpty());
+    }
+
+    void testModelBasedConvergence_data()
+    {
+        using Mode = ModelRun::Mode;
+        QTest::addColumn<int>("mode");
+        QTest::addColumn<quint32>("seed");
+        // The seeds that run by default were picked because each one fails when a different part of the scanner is broken
+        // (held back deletions, children_etag of failed directories, last_root_etag, the staleness guards, ...).
+        // FP_MODEL_SEEDS=200 runs the seeds 1..200 of every mode instead, to look for new failures.
+        const QList<std::pair<const char *, std::pair<Mode, QList<quint32>>>> modes{
+            {"clean", {Mode::Clean, {1, 2, 3}}},
+            {"outages", {Mode::Outages, {1, 5, 9, 11, 18}}},
+            {"writers", {Mode::Writers, {3, 13, 15}}},
+            {"faulty", {Mode::Faulty, {1, 5, 7, 14}}},
+        };
+        const int wide = qEnvironmentVariableIntValue("FP_MODEL_SEEDS");
+        for (const auto &[name, entry] : modes) {
+            QList<quint32> seeds = entry.second;
+            if (wide > 0) {
+                seeds.clear();
+                for (int seed = 1; seed <= wide; ++seed) {
+                    seeds.append(static_cast<quint32>(seed));
+                }
+            }
+            for (const quint32 seed : std::as_const(seeds)) {
+                QTest::addRow("%s-%u", name, seed) << static_cast<int>(entry.first) << seed;
+            }
+        }
+    }
+
+    /** A fake server tree changes at random between passes (add, edit, rename, case-only rename, move of files and
+     * directories across directories, delete, same-name replacement, move over another item), listings fail at random
+     * (500, 503, 504, 404, 403, 401), and enumerateItems or fetchContents write while a pass walks. Whatever
+     * happened, after every pass: no two live rows share a (parent, name), every live row hangs below a live
+     * directory, and the extension's replica built from changesSince() alone equals the store; after every
+     * complete pass: the store is the server tree restricted to the listed directories. Once the failures stop
+     * the store converges, and another pass is one request.
+     */
+    void testModelBasedConvergence()
+    {
+        QFETCH(int, mode);
+        QFETCH(quint32, seed);
+        ModelRun run(static_cast<ModelRun::Mode>(mode), seed);
+        QVERIFY(run.space().opened());
+        QVERIFY2(run.prepare(), "preparing the Space failed");
+        for (int round = 1; round <= 20; ++round) {
+            const QString problem = run.round(round);
+            QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        }
+        const QString problem = run.converge();
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        // the run did what it is meant for
+        QVERIFY(run.completePasses() > 0);
+    }
+
+    /** Known defect: a directory replaced by a new one of the same name (another id) is tombstoned with its subtree at once, while
+     * the pass applies the listings, before the listing of the directory that something moved into is applied. What moved out of
+     * the old directory is tombstoned, then revived: a moved directory loses its listed state and its children are deleted
+     * (they come back when it is enumerated), a moved file loses its materialized flag.
+     */
+    void testReplacedDirectoryKeepsWhatMovedOut()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/b"));
+        remote.mkdir(QStringLiteral("A/b/D"));
+        remote.insert(QStringLiteral("A/b/D/d1"), 4_B);
+        remote.mkdir(QStringLiteral("C"));
+        remote.insert(QStringLiteral("C/c1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/b"), QStringLiteral("A/b/D"), QStringLiteral("C")}));
+        const QString dId = idOf(space.remote(), QStringLiteral("A/b/D"));
+        const QString d1Id = idOf(space.remote(), QStringLiteral("A/b/D/d1"));
+        const QString oldBId = idOf(space.remote(), QStringLiteral("A/b"));
+        const QByteArray anchor = space.store().currentAnchor();
+
+        space.remote().rename(QStringLiteral("A/b/D"), QStringLiteral("C/D"));
+        space.remote().remove(QStringLiteral("A/b"));
+        space.remote().mkdir(QStringLiteral("A/b"));
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(!space.store().item(oldBId));
+        QCOMPARE(space.store().item(dId)->parentId, idOf(space.remote(), QStringLiteral("C")));
+        const auto batch = space.store().changesSince(anchor, 100);
+        QEXPECT_FAIL("", "a moved-out subtree of a replaced directory is tombstoned before it is moved", Continue);
+        QVERIFY(!batch.deletedIds.contains(d1Id));
+        QEXPECT_FAIL("", "a moved-out subtree of a replaced directory is tombstoned before it is moved", Continue);
+        QVERIFY(!space.store().item(dId)->childrenEtag.isNull());
+    }
+
+    /** Known defect: the commit holds back no deletions when a listing was skipped because it changed meanwhile (as it does for a
+     * failed listing). What moved into the skipped directory is missing from every applied listing: tombstoned, with its subtree.
+     */
+    void testSkippedListingDoesNotDeleteWhatMovedIntoIt()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/D"));
+        remote.insert(QStringLiteral("A/D/d1"), 4_B);
+        remote.mkdir(QStringLiteral("C"));
+        remote.insert(QStringLiteral("C/c1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/D"), QStringLiteral("C")}));
+        const QString dId = idOf(space.remote(), QStringLiteral("A/D"));
+        const QString d1Id = idOf(space.remote(), QStringLiteral("A/D/d1"));
+        // the listing of C that enumerateItems(C) requested before D moved, and after c2 was added
+        space.remote().insert(QStringLiteral("C/c2"), 4_B);
+        const auto enumeratedBeforeTheMove = enumerationOf(space.store(), *space.remote().find(QStringLiteral("C")));
+        space.remote().rename(QStringLiteral("A/D"), QStringLiteral("C/D"));
+        // ... and commits while the scan walks, so the scan's listing of C is skipped
+        space.onRequest = [&](const QString &path) {
+            if (path != QStringLiteral("C")) {
+                return;
+            }
+            space.onRequest = nullptr;
+            const auto result = applyListings(&space.store(), *space.store().space(spaceId), {enumeratedBeforeTheMove}, ApplyOptions{});
+            QVERIFY(result.ok && !result.skipped);
+        };
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QVERIFY(space.scanner().followUpNeeded());
+        QEXPECT_FAIL("", "D is in no applied listing, so it is tombstoned although it only moved", Continue);
+        QVERIFY(space.store().item(d1Id));
+
+        QVERIFY(space.scan());
+        QVERIFY(!space.scanner().followUpNeeded());
+        QCOMPARE(space.store().item(dId)->parentId, idOf(space.remote(), QStringLiteral("C")));
+    }
+
+    /** Known defect: enumerateItems() of a directory records its current etag as children_etag. When a listed directory below it
+     * changed before, the scan finds nothing different at the directory, and does not walk to the changed one: its change is lost
+     * until something changes below the directory again.
+     */
+    void testEnumeratingAnAncestorHidesAChangedListedDescendant()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.mkdir(QStringLiteral("A/S"));
+        remote.insert(QStringLiteral("A/S/s1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/S")}));
+
+        space.remote().setContents(QStringLiteral("A/S/s1"), 9_B);
+        // the user opens A before the scan runs
+        const auto result = applyListings(&space.store(), *space.store().space(spaceId), {enumerationOf(space.store(), *space.remote().find(QStringLiteral("A")))}, ApplyOptions{});
+        QVERIFY(result.ok && !result.skipped);
+        QVERIFY(space.scan());
+        QVERIFY2(!space.lastError, qPrintable(space.lastError.message));
+        QEXPECT_FAIL("", "A looks unchanged to the scan, so S is not walked", Continue);
+        QCOMPARE(space.row(QStringLiteral("A/S/s1"))->size, 9);
+    }
+
+    /** Known defect: when a directory that answers 403 has a row that was written meanwhile, it becomes unlisted but its children
+     * stay (that commit is skipped); no later pass visits an unlisted directory, so they stay for good.
+     */
+    void testUnlistedDirectoryLosesItsChildrenDespiteAWriter()
+    {
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("A"));
+        remote.insert(QStringLiteral("A/a1"), 4_B);
+        remote.mkdir(QStringLiteral("A/U"));
+        remote.insert(QStringLiteral("A/U/u1"), 4_B);
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(space.prepare({QStringLiteral("A"), QStringLiteral("A/U")}));
+        const QString u1Id = idOf(space.remote(), QStringLiteral("A/U/u1"));
+
+        space.remote().setContents(QStringLiteral("A/U/u1"), 9_B);
+        fakeAm(space.account())->errorPaths().insert(QStringLiteral("A/U"), 403);
+        space.onRequest = [&](const QString &path) {
+            if (path == QStringLiteral("A/U")) {
+                space.onRequest = nullptr;
+                QVERIFY(space.store().setPin(u1Id, PinState::AlwaysLocal) > 0);
+            }
+        };
+        QVERIFY(space.scan());
+        QVERIFY(space.scanner().followUpNeeded());
+        QVERIFY(space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
+
+        fakeAm(space.account())->errorPaths().clear();
+        QVERIFY(space.scan());
+        QVERIFY(space.scan());
+        QVERIFY(space.row(QStringLiteral("A/U"))->childrenEtag.isNull());
+        QEXPECT_FAIL("", "nothing revisits an unlisted directory whose children survived the unlisting", Continue);
+        QVERIFY(!space.store().item(u1Id));
     }
 };
 

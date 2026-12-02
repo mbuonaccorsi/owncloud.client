@@ -14,6 +14,7 @@
 #include "testutils/testutils.h"
 
 #include <QBuffer>
+#include <QRandomGenerator>
 #include <QtTest>
 
 #include <cerrno>
@@ -1415,6 +1416,284 @@ private Q_SLOTS:
         QCOMPARE(outcome->calls, 1);
         QCOMPARE(outcome->error.code, ErrorCode::NotAuthenticated);
         QVERIFY(outcome->fdClosedAtCompletion);
+    }
+
+    void testStopWithARetryPendingAnswersEveryRequestOnce()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        space.backend->setRetryBackoff(10s, 10s);
+
+        // a failed pass: the retry is scheduled
+        space.remote().insert(QStringLiteral("new"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        QVERIFY(space.scan());
+        QCOMPARE(space.scans.last().code, ErrorCode::ServerUnreachable);
+        QVERIFY(space.backend->isRetryScheduled());
+
+        // requests waiting for the network meanwhile
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            const QString path = getFilePathFromUrl(request.url());
+            if (path == QStringLiteral("A") || path == QStringLiteral("A/a1")) {
+                return new FakeHangingReply(op, request, fakeAm(space.account()));
+            }
+            return nullptr;
+        });
+        const auto listing = space.requestPage(space.idOf(QStringLiteral("A")));
+        const auto [fd, path] = space.newDestination();
+        const auto download = space.requestFetch(space.idOf(QStringLiteral("A/a1")), fd);
+        QTRY_COMPARE(space.requests.size(), 2);
+        const auto scans = space.scans.size();
+        const auto states = space.states.size();
+        const auto calls = space.host.calls().size();
+
+        space.backend->stop();
+        QCOMPARE(listing->calls, 1);
+        QCOMPARE(listing->error.code, ErrorCode::ServerUnreachable);
+        QCOMPARE(download->calls, 1);
+        QCOMPARE(download->error.code, ErrorCode::ServerUnreachable);
+        QVERIFY(download->fdClosedAtCompletion);
+        QVERIFY(!space.backend->isRetryScheduled());
+
+        // idempotent, and the destructor adds nothing
+        space.backend->stop();
+        space.backend.reset();
+        QTest::qWait(50);
+        QCOMPARE(listing->calls, 1);
+        QCOMPARE(download->calls, 1);
+        QCOMPARE(space.scans.size(), scans);
+        QCOMPARE(space.states.size(), states);
+        QCOMPARE(space.host.calls().size(), calls);
+        QCOMPARE(space.requests.size(), 2);
+    }
+
+    void testStopDuringARetryPassSchedulesNoRetry()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 2);
+        space.backend->setRetryBackoff(30ms, 30ms);
+
+        space.remote().insert(QStringLiteral("new"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        QVERIFY(space.scan());
+        QVERIFY(space.backend->isRetryScheduled());
+        // the retry pass is answered only after stop(); a listing hangs
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (getFilePathFromUrl(request.url()).isEmpty()) {
+                return delayedPropfind(fakeAm(space.account()), op, request, 150ms);
+            }
+            return new FakeHangingReply(op, request, fakeAm(space.account()));
+        });
+        const auto listing = space.requestPage(space.idOf(QStringLiteral("A")));
+        QTRY_COMPARE(space.requests.size(), 2);
+        QVERIFY(!space.backend->isRetryScheduled());
+        const auto scans = space.scans.size();
+        const auto states = space.states.size();
+        const auto calls = space.host.calls().size();
+
+        space.backend->stop();
+        QCOMPARE(listing->calls, 1);
+        QCOMPARE(listing->error.code, ErrorCode::ServerUnreachable);
+        // the aborted pass neither finishes nor fails into another retry, and writes nothing
+        QVERIFY(!space.backend->isRetryScheduled());
+        QVERIFY(!space.store.childByName(space.idOf({}), QStringLiteral("new")));
+        QTest::qWait(300);
+        QVERIFY(!space.store.childByName(space.idOf({}), QStringLiteral("new")));
+        QCOMPARE(listing->calls, 1);
+        QVERIFY(!space.backend->isRetryScheduled());
+        QCOMPARE(space.scans.size(), scans);
+        QCOMPARE(space.states.size(), states);
+        QCOMPARE(space.host.calls().size(), calls);
+        QCOMPARE(space.requests.size(), 2);
+    }
+
+    void testBackoffStartsOverAfterACompletePass()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QCOMPARE(space.enumerateAll(space.idOf({})).size(), 4);
+        space.backend->setRetryBackoff(20ms, 5s);
+
+        QElapsedTimer clock;
+        clock.start();
+        QList<qint64> finishedAt;
+        QObject::connect(space.backend.get(), &SpaceService::scanFinished, [&] { finishedAt.append(clock.elapsed()); });
+        space.remote().insert(QStringLiteral("new"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        space.backend->requestScan();
+        // 20, 40, 80, 160 ms: the next retry would be 320 ms away
+        QTRY_VERIFY_WITH_TIMEOUT(finishedAt.size() >= 6, 10000);
+        QVERIFY(space.backend->isRetryScheduled());
+
+        // a complete pass: the delays start over
+        fakeAm(space.account())->errorPaths().clear();
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+        QVERIFY(!space.backend->isRetryScheduled());
+        space.remote().insert(QStringLiteral("newer"), 1_B);
+        fakeAm(space.account())->errorPaths().insert(QString(), 503);
+        QVERIFY(space.scan());
+        QVERIFY(space.backend->isRetryScheduled());
+        const qint64 failedAt = clock.elapsed();
+        const auto scans = space.scans.size();
+        QTRY_VERIFY_WITH_TIMEOUT(space.scans.size() > scans, 5000);
+        // the first delay (20 ms), not the doubled one after six failures (640 ms)
+        QVERIFY2(clock.elapsed() - failedAt < 300, qPrintable(QString::number(clock.elapsed() - failedAt)));
+        space.backend->stop();
+    }
+
+    /** Edits on the server, each downloaded at once: the scan that follows finds the store current and delivers nothing for them.
+     * Other edits that nobody downloaded are delivered, each once, and after structural changes the store follows the server.
+     */
+    void testModelBasedDownloadThenScan_data()
+    {
+        QTest::addColumn<quint32>("seed");
+        for (quint32 seed = 1; seed <= 4; ++seed) {
+            QTest::addRow("seed-%u", seed) << seed;
+        }
+    }
+
+    void testModelBasedDownloadThenScan()
+    {
+        QFETCH(quint32, seed);
+        QRandomGenerator rng(seed);
+        const auto context = [&](int round) { return QStringLiteral("seed %1, round %2: ").arg(seed).arg(round); };
+
+        FileInfo remote;
+        for (const char *dir : {"A", "B", "C", "A/x", "A/y"}) {
+            remote.mkdir(QString::fromLatin1(dir));
+        }
+        for (const char *file : {"r1", "A/a1", "A/a2", "A/x/x1", "A/y/y1", "B/b1", "B/b2", "C/c1"}) {
+            remote.insert(QString::fromLatin1(file), static_cast<quint64>(1 + rng.bounded(30)));
+        }
+        Space space(remote);
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        // like Finder, open the root and most folders
+        QVERIFY(!space.enumerateAll(space.idOf({})).isEmpty());
+        for (const char *dir : {"A", "B", "C", "A/x", "A/y"}) {
+            if (rng.bounded(100) < 80) {
+                space.enumerateAll(space.idOf(QString::fromLatin1(dir)));
+            }
+        }
+        QVERIFY(space.scan());
+        QVERIFY(!space.scans.last());
+
+        // the live files of the store, by path
+        const auto storedFiles = [&]() {
+            QMap<QString, QString> files;
+            for (const auto &row : space.store.workingSet({}, -1)) {
+                const auto path = space.store.relativePath(row.id);
+                if (!row.isDir && path) {
+                    files.insert(*path, row.id);
+                }
+            }
+            return files;
+        };
+        // a file with the id the store has at its path on the server
+        const auto onServer = [&](const QString &path, const QString &id) {
+            const FileInfo *info = space.remote().find(path);
+            return info && !info->isDir && QString::fromUtf8(info->fileId) == id;
+        };
+
+        for (int round = 1; round <= 6; ++round) {
+            // structural changes first, followed by a scan: the store follows
+            const auto names = QStringList{QStringLiteral("n1"), QStringLiteral("n2"), QStringLiteral("n3")};
+            const auto dirs = QStringList{QString(), QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C"), QStringLiteral("A/x")};
+            for (int i = rng.bounded(3); i > 0; --i) {
+                const auto files = storedFiles();
+                const auto paths = files.keys();
+                switch (rng.bounded(4)) {
+                case 0: {
+                    const QString dir = dirs.at(rng.bounded(dirs.size()));
+                    const QString path = dir.isEmpty() ? names.at(rng.bounded(names.size())) : dir + QLatin1Char('/') + names.at(rng.bounded(names.size()));
+                    if (!space.remote().find(path)) {
+                        space.remote().insert(path, static_cast<quint64>(1 + rng.bounded(30)));
+                    }
+                    break;
+                }
+                case 1: {
+                    const QString path = paths.isEmpty() ? QString() : paths.at(rng.bounded(paths.size()));
+                    if (!path.isEmpty() && onServer(path, files.value(path))) {
+                        space.remote().remove(path);
+                    }
+                    break;
+                }
+                case 2: {
+                    const QString path = paths.isEmpty() ? QString() : paths.at(rng.bounded(paths.size()));
+                    const QString target = QStringLiteral("B/m%1").arg(rng.bounded(1000));
+                    if (!path.isEmpty() && onServer(path, files.value(path)) && !space.remote().find(target)) {
+                        space.remote().rename(path, target);
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+            QVERIFY(space.scan());
+            QVERIFY2(!space.scans.last(), qPrintable(context(round) + space.scans.last().message));
+
+            // edits that are downloaded at once, and edits that are not
+            const auto files = storedFiles();
+            QStringList downloaded;
+            QStringList edited;
+            for (auto it = files.cbegin(); it != files.cend(); ++it) {
+                if (!onServer(it.key(), it.value())) {
+                    continue;
+                }
+                const int roll = rng.bounded(100);
+                if (roll < 30) {
+                    space.remote().setContents(it.key(), static_cast<quint64>(31 + rng.bounded(30)), char('a' + rng.bounded(26)));
+                    const auto [fd, path] = space.newDestination();
+                    const auto outcome = space.fetch(it.value(), fd);
+                    QVERIFY2(!outcome->error, qPrintable(context(round) + outcome->error.message));
+                    QCOMPARE(outcome->item.size, static_cast<qint64>(space.remote().find(it.key())->contentSize));
+                    downloaded.append(it.value());
+                } else if (roll < 45) {
+                    space.remote().setContents(it.key(), static_cast<quint64>(61 + rng.bounded(30)), char('a' + rng.bounded(26)));
+                    edited.append(it.value());
+                }
+            }
+            const QByteArray anchor = space.store.currentAnchor();
+            const int signalled = space.workingSetSignals();
+            QVERIFY(space.scan());
+            QVERIFY2(!space.scans.last(), qPrintable(context(round) + space.scans.last().message));
+            const auto batch = space.store.changesSince(anchor, 1000);
+            QVERIFY(!batch.expired);
+            QVERIFY2(batch.deletedIds.isEmpty(), qPrintable(context(round) + QStringLiteral("deletes after downloads")));
+            QStringList updated;
+            for (const auto &row : batch.updated) {
+                updated.append(row.id);
+            }
+            updated.sort();
+            edited.sort();
+            // exactly the edits nobody downloaded, none of the downloaded files
+            QCOMPARE(updated, edited);
+            for (const auto &id : std::as_const(downloaded)) {
+                QVERIFY2(!updated.contains(id), qPrintable(context(round) + QStringLiteral("downloaded file reported again")));
+            }
+            if (edited.isEmpty()) {
+                QCOMPARE(space.workingSetSignals(), signalled);
+            }
+            // every stored file is the server's
+            for (const auto &row : space.store.workingSet({}, -1)) {
+                const auto path = space.store.relativePath(row.id);
+                const FileInfo *info = (path && !row.isDir) ? space.remote().find(*path) : nullptr;
+                if (!row.isDir) {
+                    QVERIFY2(info, qPrintable(context(round) + QStringLiteral("stored file %1 is not on the server").arg(row.name)));
+                    QCOMPARE(row.etag, QString::fromUtf8(info->etag));
+                    QCOMPARE(row.size, static_cast<qint64>(info->contentSize));
+                }
+            }
+        }
     }
 };
 
