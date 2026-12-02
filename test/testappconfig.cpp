@@ -67,7 +67,10 @@ private Q_SLOTS:
 
     void testConfigPathStock()
     {
-        if (std::string_view(APPLICATION_REV_DOMAIN) != "com.owncloud.desktopclient") {
+        // every name the paths are made of must be the stock one; a branding may change any of them
+        const bool stock = std::string_view(APPLICATION_NAME) == "ownCloud" && std::string_view(APPLICATION_VENDOR) == "ownCloud"
+            && std::string_view(APPLICATION_SHORTNAME) == "ownCloud" && std::string_view(APPLICATION_REV_DOMAIN) == "com.owncloud.desktopclient";
+        if (!stock) {
             QSKIP("A branded build: the stock ownCloud paths don't apply");
         }
         auto t = OCC::ownCloudTheme();

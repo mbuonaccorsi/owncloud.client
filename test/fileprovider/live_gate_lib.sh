@@ -237,6 +237,18 @@ count_since() { since "$1" "$2" | grep -c . | tr -d ' '; }
 
 running() { [ -n "$probe_pid" ] && kill -0 "$probe_pid" 2>/dev/null; }
 
+# spaces_inside_root: status 0 when the domain root (root) is a directory and both Space paths the probe
+# reported (alpha, beta) lie inside it, without a ".." component. The gates write and delete under the
+# Space paths: a probe that misreports them must not make a gate touch anything outside the domain.
+spaces_inside_root() {
+    local p
+    [ -n "$root" ] && [ -d "$root" ] || return 1
+    for p in "$alpha" "$beta"; do
+        [ -n "$p" ] && [ "${p#"$root"/}" != "$p" ] || return 1
+        case "/$p/" in */../*) return 1 ;; esac
+    done
+}
+
 # ---------------------------------------------------------------------------------------------
 # the --fake-server probe
 # ---------------------------------------------------------------------------------------------

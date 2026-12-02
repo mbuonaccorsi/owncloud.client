@@ -98,7 +98,7 @@ build_prelude() {
         cat "$lib"
         rng '^GATE=' '^LOOP_THRESHOLD=' incl
         for f in say attach begin result note answer ask now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control \
-            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running finish \
+            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running spaces_inside_root finish \
             skip_rest answers_report; do
             if [ -z "$(fn "$f")" ]; then echo "neither the gate nor its library has a function $f(): this test needs updating" >&2; exit 100; fi
         done
@@ -374,6 +374,10 @@ EOF
     assert_line "... and not ready" "READY_FLAG=0"
     step1_paths prefix '$root-other/Alpha' '$root/Beta'
     assert_line "a sibling dir that only starts with the root's name: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path"
+    step1_paths dotdot '$root/../elsewhere' '$root/Beta'
+    assert_line "a path that leaves the root through ..: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path is missing or not inside the root"
+    step1_paths beta-outside '$root/Alpha' '$CASE_DIR/elsewhere'
+    assert_line "Beta outside the root: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path is missing or not inside the root"
 
     finish_case() { # <name> <results> <domain_removed>
         runcase "f-$1" <<EOF

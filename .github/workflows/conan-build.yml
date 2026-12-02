@@ -222,6 +222,8 @@ jobs:
   macos:
     name: Build and test macos-armv8${{ matrix.variant }}
     runs-on: macos-26
+    # as the Linux and Windows jobs: a hanging test must not hold the runner for GitHub's default six hours
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -448,6 +450,8 @@ jobs:
     # (-pr:b macos-armv8), so its build tools (cmake, pkgconf, ...) are arm64. The x86_64
     # client, Qt's x86_64 tools (moc, qmlcachegen) and the tests run under Rosetta.
     runs-on: macos-26
+    # as the Linux and Windows jobs: a hanging test must not hold the runner for GitHub's default six hours
+    timeout-minutes: 120
     steps:
       - name: Check that Rosetta runs x86_64 programs
         run: arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not installed on this runner"; exit 1; }

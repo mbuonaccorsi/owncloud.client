@@ -250,7 +250,7 @@ if wait_line "$probe_out" '^(ROOT_PATH=|ERROR )' "$T_ROOT_PATH" && [ "${LINE#ROO
         note "Alpha: $alpha"
         note "Beta:  $beta"
         # the gate writes and deletes under these: both must be inside the domain root
-        if [ -d "$root" ] && [ -n "$alpha" ] && [ -n "$beta" ] && [ "${alpha#"$root"/}" != "$alpha" ] && [ "${beta#"$root"/}" != "$beta" ]; then
+        if spaces_inside_root; then
             ready=1
             result PASS "both Spaces attached and started after about $((SECONDS - probe_started))s"
         else

@@ -97,7 +97,7 @@ build_prelude() {
         cat "$lib"
         rng '^GATE=' '^LOOP_THRESHOLD=' incl
         for f in say attach begin result note answer ask now_ms sha1_of field run_timed wait_line lines_of since count_since start_probe close_control \
-            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running finish \
+            cmd_reply scan_space server_info wait_server wait_ls cat_check quit_probe pending_adds remove_domain removal_report check running spaces_inside_root finish \
             skip_rest answers_report finish_extra; do
             if [ -z "$(fn "$f")" ]; then echo "neither the gate nor its library has a function $f(): this test needs updating" >&2; exit 100; fi
         done
@@ -268,6 +268,25 @@ READY' coop
 DOMAIN_USER_ENABLED
 ERROR attaching space=alpha: no store' coop
     assert_contains "ERROR attaching: FAIL with the line" "$OUT" "-- Step 1: FAIL - not READY within 3s: ERROR attaching space=alpha: no store"
+
+    # step 8 writes and deletes under the Space paths: a probe reporting one outside the domain root must stop the gate
+    local where
+    for where in 'outside:$CASE_DIR/elsewhere/Alpha' 'sibling:$root-other/Alpha' 'dotdot:$root/../elsewhere/Alpha' 'empty:'; do
+        step1 "alpha-${where%%:*}" "ROOT_PATH=\$root/
+DOMAIN_USER_ENABLED
+ATTACHED space=alpha id=fpprobe-alpha path=${where#*:}/
+ATTACHED space=beta id=fpprobe-beta path=\$root/Beta/
+READY" coop 'mkdir -p "$CASE_DIR/elsewhere/Alpha" "$CASE_DIR/root-other/Alpha"'
+        assert_line "Alpha reported ${where%%:*} the domain root: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path is missing or not inside the root"
+        assert_line "... not ready" "READY_FLAG=0 USER_DISABLED=0"
+        assert_contains "... steps 2-13 are skipped, so nothing is written there" "$OUT" "-- Step 8: SKIP - the probe is not ready"
+    done
+    step1 beta-outside "ROOT_PATH=\$root/
+DOMAIN_USER_ENABLED
+ATTACHED space=alpha id=fpprobe-alpha path=\$root/Alpha/
+ATTACHED space=beta id=fpprobe-beta path=\$CASE_DIR/elsewhere/Beta/
+READY" coop 'mkdir -p "$CASE_DIR/elsewhere/Beta"'
+    assert_line "Beta outside the domain root: FAIL" "-- Step 1: FAIL - READY, but the root or a Space path is missing or not inside the root"
 }
 
 # ---------------------------------------------------------------------------------------------
