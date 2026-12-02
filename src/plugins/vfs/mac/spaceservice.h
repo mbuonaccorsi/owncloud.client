@@ -34,13 +34,16 @@ class FileProviderHost;
  * - enumerateItems(workingSetId());
  * - currentSyncAnchor and enumerateChanges, for any container;
  * - materializedItemsChanged;
- * - any id unknown to the store: NoSuchItem;
+ * - any id unknown to the store: NoSuchItem (a tombstoned id too, except for the modifyItem below);
  * - createItem whose parent is the root container: NotPermitted;
  * - modifyItem whose new parent is in a different Space than the item: CannotSynchronize.
  *
  * DomainController routes these to the SpaceService found with ItemStore::spaceIdFor():
  * - itemForIdentifier, enumerateItems (container = an item id), fetchContents,
  *   modifyItem and deleteItem: by the item id;
+ * - modifyItem of a file the store has tombstoned, with Contents and a descriptor, whose parent (the new
+ *   one when ParentItemIdentifier changed) is live in the file's Space: to that Space, which saves the
+ *   edit as one of a deleted file (no unsynced edit is dropped for a server move nobody saw);
  * - createItem: by the template's parentId;
  * - performAction: ids grouped by Space, one call per Space, the first error wins;
  * - cancelTransfer: to every SpaceService (unknown ids are a silent no-op).

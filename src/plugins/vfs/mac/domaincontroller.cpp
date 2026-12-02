@@ -504,6 +504,12 @@ void DomainController::startSpace(const QString &spaceId)
         }
         attached->starting = false;
 
+        if (error && _hostStates.value(spaceId, Vfs::HostState::Online) != Vfs::HostState::Online) {
+            // ended by the host state leaving Online (the service ends what is in flight then): no failure of the Space,
+            // the folder knows its own state; setHostState() starts it again once Online
+            qCInfo(lcFpDomain) << "Starting Space" << spaceId << "ended by its host state:" << error.message;
+            return;
+        }
         if (error) {
             attached->startFailed = true;
             const bool offline = error.code == ErrorCode::ServerUnreachable || error.code == ErrorCode::NotAuthenticated;
@@ -987,8 +993,8 @@ void DomainController::reportUserDisabled(const QString &spaceId)
 
 void DomainController::onBackendConnected()
 {
-    // a new connection sends the materialised set from its start
-    _materialized.clear();
+    // not the place to forget a partial materialised set: this arrives from the ping's reply, possibly after the
+    // connection's hello and first batches (hello() clears it)
     QList<QPointer<SpaceService>> services;
     for (const auto &space : std::as_const(_attached)) {
         services.append(space.service);
@@ -1059,6 +1065,11 @@ DomainController::Route DomainController::route(const QString &id)
     if (spaceId.isEmpty()) {
         return {nullptr, {}, noSuchItem(id)};
     }
+    return routeToSpace(spaceId);
+}
+
+DomainController::Route DomainController::routeToSpace(const QString &spaceId)
+{
     const auto attached = _attached.constFind(spaceId);
     if (attached == _attached.cend()) {
         return {nullptr, spaceId, makeError(ErrorCode::ServerUnreachable, tr("The Space is not available"))};
@@ -1130,6 +1141,8 @@ void DomainController::hello(qint64 version, const QString &domainIdentifier, He
         }
         return;
     }
+    // the extension sends its materialised set again, from the start, right after an accepted hello (and only then)
+    _materialized.clear();
     completion({}, true, appVersion);
 }
 
@@ -1273,7 +1286,19 @@ void DomainController::modifyItem(
         fail(makeError(ErrorCode::NotPermitted, tr("The root of the domain can't be changed")));
         return;
     }
-    const Route target = route(item.id);
+    Route target = route(item.id);
+    if (!target.service && target.error.code == ErrorCode::NoSuchItem && (changedFields & ItemField::Contents) && fd >= 0) {
+        // a file the store tombstoned (e.g. moved on the server into a folder nobody listed, which looks like a deletion)
+        // with a local edit: its Space saves the edit as one of a deleted file, when the item's folder is still there
+        const auto deleted = _store.item(item.id, /*includeDeleted=*/true);
+        if (deleted && !deleted->isDir && deleted->parentId != rootContainerId()) {
+            const QString parentId = (changedFields & ItemField::ParentItemIdentifier) ? item.parentId : deleted->parentId;
+            if (spaceOf(parentId) == deleted->spaceId) {
+                qCInfo(lcFpDomain) << "Edit of" << item.id << "which is deleted here: routed to its Space" << deleted->spaceId;
+                target = routeToSpace(deleted->spaceId);
+            }
+        }
+    }
     if (!target.service) {
         fail(target.error);
         return;

@@ -2020,6 +2020,51 @@ private Q_SLOTS:
         QVERIFY(clashKey(QStringLiteral("a")) != clashKey(QStringLiteral("b")));
     }
 
+    /** A listing has the stored "f" (id 1) renamed to "a" and a new "f" (id 2); id 1 was written by someone else after the
+     * pass started (a write's fallback row), so its upsert is skipped and it keeps the name "f". The new "f" waits for the next
+     * pass instead of joining it: never two live rows of one name. (Found by testModelBasedWrites, seed 187.)
+     */
+    void testApplyListingsDoesNotGiveANameKeptByANewerRow()
+    {
+        QTemporaryDir dir = TestUtils::createTempDir();
+        ItemStore store;
+        QVERIFY(store.open(dir.filePath(QStringLiteral("items.db"))));
+        const SpaceRow space{spaceId, QStringLiteral("root"), QUrl(QStringLiteral("http://localhost/dav")), folderName, {}};
+        QVERIFY(store.upsertSpace(space));
+        StoredItem root;
+        root.id = QStringLiteral("root");
+        root.spaceId = spaceId;
+        root.parentId = rootContainerId();
+        root.name = folderName;
+        root.isDir = true;
+        QVERIFY(store.upsert(root) > 0);
+        const qint64 guard = store.currentSeq();
+        // written after the pass started (the write's own row, named as the write made it)
+        StoredItem written;
+        written.id = QStringLiteral("1");
+        written.spaceId = spaceId;
+        written.parentId = QStringLiteral("root");
+        written.name = QStringLiteral("f");
+        QVERIFY(store.upsert(written) > guard);
+
+        const DirectoryListing listing =
+            listingOf(QStringLiteral("root"), {remoteItem(QStringLiteral("1"), QStringLiteral("a")), remoteItem(QStringLiteral("2"), QStringLiteral("f"))});
+        ApplyOptions options;
+        options.guardSeq = guard;
+        const auto result = applyListings(&store, space, {listing}, options);
+        QVERIFY(result.ok);
+        QVERIFY(result.skipped);
+        QCOMPARE(store.item(QStringLiteral("1"))->name, QStringLiteral("f"));
+        QVERIFY(!store.item(QStringLiteral("2")));
+        QCOMPARE(store.children(QStringLiteral("root"), {}, -1).size(), 1);
+
+        // the next pass, nothing written meanwhile: both as the server has them
+        options.guardSeq = store.currentSeq();
+        QVERIFY(applyListings(&store, space, {listing}, options).ok);
+        QCOMPARE(store.item(QStringLiteral("1"))->name, QStringLiteral("a"));
+        QCOMPARE(store.item(QStringLiteral("2"))->name, QStringLiteral("f"));
+    }
+
     void testApplyListingsWithholdsClashes()
     {
         QTemporaryDir dir = TestUtils::createTempDir();
