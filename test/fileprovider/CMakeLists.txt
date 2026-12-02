@@ -57,10 +57,14 @@ target_link_libraries(FakeServerProbeTest vfs_plugin_mac_static SQLite::SQLite3)
 add_dependencies(FakeServerProbeTest owncloud-fpprobe)
 target_compile_definitions(FakeServerProbeTest PRIVATE FPPROBE_BINARY="$<TARGET_FILE:owncloud-fpprobe>")
 
-# the logic of live_gate_l1.sh (its functions and step blocks, cut out of the script) against a fake probe,
-# a shell script: no app, no probe, no File Provider
-add_test(NAME LiveGateL1LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l1_logic.sh")
-set_tests_properties(LiveGateL1LogicTest PROPERTIES TIMEOUT 300)
-# the same for live_gate_l2.sh, which also checks the action ids and the probe's L2 marker against their sources
-add_test(NAME LiveGateL2LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l2_logic.sh")
-set_tests_properties(LiveGateL2LogicTest PROPERTIES TIMEOUT 300)
+# The gates' shell logic tests use macOS tools (PlistBuddy, codesign, BSD awk and stat, script(1)) and run
+# only there; this directory is added for Apple builds only (test/CMakeLists.txt), the check says so here too.
+if(APPLE)
+    # the logic of live_gate_l1.sh (its functions and step blocks, cut out of the script and live_gate_lib.sh)
+    # against a fake probe, a shell script: no app, no probe, no File Provider
+    add_test(NAME LiveGateL1LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l1_logic.sh")
+    set_tests_properties(LiveGateL1LogicTest PROPERTIES TIMEOUT 300)
+    # the same for live_gate_l2.sh, which also checks the action ids and the probe's L2 marker against their sources
+    add_test(NAME LiveGateL2LogicTest COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_live_gate_l2_logic.sh")
+    set_tests_properties(LiveGateL2LogicTest PROPERTIES TIMEOUT 300)
+endif()
