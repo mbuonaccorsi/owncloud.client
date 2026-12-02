@@ -733,3 +733,120 @@ Then with the user, by hand:
 12. Server facts to record: does oCIS honour `If-None-Match: *` on PUT and `If-Match` on a collection DELETE; is `oc:checksums` always present; does a file's etag change on rename or move.
 13. Two accounts at once; the official client installed alongside keeps working.
 14. Record the Settings entry name, and any occurrence of the stale-version convergence miss.
+
+## Final review and acceptance
+
+Reviewed at tip `f3bed3602` (Merge W5-D).
+
+### Scope of the final architect review
+
+This was a targeted read, not a line-by-line audit of the roughly 17,400 lines of plugin and extension code.
+
+- Read in full or in the relevant part: `domaincontroller.h` (the design documentation), `DomainController::removeSpace` / `drainSpace` / `finishDrain` / `localOnlyContent`, `SpaceBackend::deleteItem` and the delete walk, `Extension.swift` request forwarding, `FolderMan::switchAccountToFileProvider` / `switchAccountToClassic`, the stub-removal sites, the shared libsync diffs (`abstractnetworkjob.*`, `propagateuploadcommon.cpp`, `uploaddevice.h`), `syncscheduler.*`, the upload rules in `transfermanager.h`.
+- Checked by search only: every destructive file operation in `src/gui` and the plugin, every synchronous filesystem access to the domain path, conditional request headers, the CI workflow switches, the documentation of known limits.
+- Not read: `itemstore.cpp`, `transfermanager.cpp`, `remotechangescanner.cpp`, most of `spacebackend.cpp`, `fileproviderhost_mac.mm`, the Swift files other than `Extension.swift`, `tusuploadjob.cpp`, the tests, the gate scripts. These rest on the per-package reviews and the live gates.
+- Nothing was built or run for this review.
+
+### Findings
+
+| # | Status | Severity | Where | Finding |
+|---|---|---|---|---|
+| F1 | PLAUSIBLE | High (GUI hang) | `src/gui/FoldersGui/accountfolderscontroller.cpp:601`, `:674` | `QFileInfo::exists(userVisiblePath)` runs on the GUI thread on a path inside the File Provider domain. Resolving a name in a directory the system has not enumerated makes fileproviderd call the extension, which calls the app over XPC, and the adapter needs the same GUI thread. The stat would then block until the system's timeout. The gates never exercised this: they use the probe, which has no GUI. The first run of the real app with an account is the acceptance run. |
+| F2 | PLAUSIBLE | High (GUI hang on Space removal) | `src/plugins/vfs/mac/domaincontroller.cpp:321-373` (`localOnlyContent`), called from `drainSpace` at `:973` | Same mechanism, larger exposure. `QFileInfo(root).isDir()` at `:324` and `QDir(root).entryList` at `:335` run on the GUI thread on the Space's folder. Subfolders are checked for `SF_DATALESS` before they are entered, but the Space root itself is not, so a never-opened Space is read directly. The walk is also up to 20,000 `lstat` and package lookups on the GUI thread. |
+| F3 | CONFIRMED | Medium (scope gap) | `src/plugins/vfs/mac/spacebackend.h` `withheldNames()`; no consumer outside the plugin | Plan §4.7 last row and Phase 4 track L: names withheld for case or normalisation clashes, and items that are never uploaded (packages, symbolic links, excluded names), were to appear in the client's "not synced" list. They are only logged. The user guide documents the limits, but the app shows nothing. |
+| F4 | PLAUSIBLE | Medium (other platforms) | `src/libsync/abstractnetworkjob.cpp:363-401`, `src/libsync/propagateuploadcommon.cpp:312`, `:423-429`, `src/libsync/propagateuploadtus.*`, `src/libsync/tusuploadjob.*` | Shared sync-engine code changed behaviour: abort of a queued or retry-held job, the retry guard, child-job bookkeeping, and the TUS upload path of the classic client now runs through `TusUploadJob`. This has only been built and tested on this Mac. Linux and Windows builds, and the classic client's upload behaviour there, are unverified. |
+| F5 | PLAUSIBLE | Medium (user experience, by design) | `src/plugins/vfs/mac/domaincontroller.cpp:965-979` | Removing one Space falls back to removing the whole domain when that Space holds a package, a symbolic link, an excluded name, more than 20,000 local entries, or the server is unreachable. Unsynced data is preserved, but every other Space of the account loses its downloads and is enumerated again. Whether pins of the Spaces that stay survive was not checked. This is the safe choice; the cost should be seen once in the acceptance run (step 14). |
+| F6 | CONFIRMED | Low (documented limit) | `src/plugins/vfs/mac/transfermanager.h:170`, `spacebackend.cpp:1892`; `docs/macos-file-provider/developer-guide.md:498` | oCIS ignores `If-None-Match: *`. A create is therefore "look, then PUT": a file another user creates under the same name between the two requests is overwritten (the server keeps it as a previous version). The classic client has the same exposure. |
+| F7 | CONFIRMED | Low | `src/plugins/vfs/mac/fileproviderhost_factory.cpp:13` | A production build honours `OWNCLOUD_FILEPROVIDER_TEST_ROOT` and silently uses a plain directory instead of the File Provider. A warning is logged (`domaincontroller.cpp:68`). |
+
+Nothing found that deletes or overwrites user data against the rulings. The destructive paths that were read are guarded as ruled: stub removal only through `isFileProviderStubPath`; the classic-to-File-Provider switch keeps local files; new classic folders avoid existing directories; deletes are conditional and walked; Space removal never tombstones before the barrier.
+
+### What must be fixed before the acceptance run
+
+**W6-A (before acceptance): F1 and F2.** One package, in two steps.
+
+1. Verify first. In the fake-server probe add a control command that calls `QFileInfo::exists` on a Space folder from the main thread, immediately after the domain is added and before anything was listed, and time it. If it returns at once on this macOS, F1 is downgraded to a clean-up; if it stalls, it is confirmed.
+2. Fix regardless, because the cost is small:
+   - `accountfolderscontroller.cpp`: enable "Show in Finder" when the path is non-empty; no filesystem call on the domain path from the GUI thread.
+   - `DomainController::localOnlyContent`: `lstat` the Space root first and return "nothing local" when it is dataless; run the walk on a worker thread (plain POSIX and CoreFoundation calls, no store access) and continue the drain decision on the main thread; a walk still running at the drain timeout counts as "cannot check", which falls back to removing the domain.
+   - Owns: `src/gui/FoldersGui/accountfolderscontroller.cpp`, `src/plugins/vfs/mac/domaincontroller.{h,cpp}`, `test/fileprovider/**`, the tests of both.
+   - Test-engineer: no synchronous filesystem access to the domain path remains on the main thread (a grep-level test plus a seam that fails when the walk is entered on the main thread); a dataless root is "nothing local"; the walk's result still triggers the fallback for a package, a symbolic link, an excluded name and the entry limit; timeout path.
+   - Exit: full suite with the option ON and OFF; L2 "remove one Space while another stays" step re-run on a Space that was never opened.
+
+**Later (not blocking the private build):**
+- F3: surface withheld and never-uploaded items in the "not synced" list.
+- F4: build and run the suite on Linux and Windows before anything is proposed upstream.
+- F5: keep the Spaces that stay when one Space falls back (needs a system API for per-subtree preservation that does not exist today; revisit).
+- F6: nothing to do short of a server change.
+- F7: compile the loopback host out of non-test builds.
+
+### Wave 5 rulings (as built)
+
+Recorded from the merged headers (`domaincontroller.h`, `spacebackend.h`, `transfermanager.h`) and the orchestrator's tracker.
+
+**Removing a Space (rule A)**
+- A Space's items are never announced deleted while the system may still hold a local change below them.
+- Every Space goes (the last one, account removal, leaving File Provider mode): the domain is removed with `PreserveDirtyUserData`.
+- One Space goes and others stay: the local folder is checked from metadata only. A package, a symbolic link, an excluded name other than `.DS_Store`, more than 20,000 entries, or an `ExcludedFromSync` reply since the app started sends that Space down the "whole domain" path. Otherwise the Space drains: its service runs again, the host sets a barrier on its root (`waitForChangesBelow`), and its rows are tombstoned when the barrier passes.
+- The drain falls back to removing the domain when the barrier fails, takes longer than 2 minutes, the service cannot start, or the server is unreachable. The domain is then set up again for the Spaces that stay.
+- Every removal is persisted until done (`FileProvider/<account uuid>/removingSpaces`) and resumed at the next start, also for an account with no File Provider folder left (`resumeOrphanedRemovals`).
+- A `createItem` with `DeletionConflicted` under a Space that is gone replies `CannotSynchronize`, so the item stays local.
+
+**Preserved data**
+- The location the system reports is recorded in `OCC::FileProviderPreservedData` (settings) and announced through its notifier; `FolderMan` relays it and the folder list shows a notice the user can dismiss.
+
+**Deletes**
+- Deliver before delete: a delete of an item, or of a folder holding an item, whose latest change the system has not been given replies `DeletionRejected` and signals the working set.
+- A never-opened folder is listed inside the delete and deleted with what the server has in it, within the walk limits (200 folders, 5,000 entries).
+
+**Pins**
+- AlwaysLocal pins the item and requests the download; everything below inherits.
+- OnlineOnly is refused when a folder above is AlwaysLocal. Otherwise pins become Inherited and the item, or each materialised file below it, is evicted, after the system has been given the pin change.
+- Failed evictions are counted and reported (`evictionsFailed`).
+
+**Scanner**
+- Every 6 hours one pass per Space is a full one (etags ignored, every listed directory listed). It stays due until one ends without error.
+
+**Uploads**
+- TUS only for resumable uploads: a resume store is set, the server offers creation-with-upload, the file is larger than one chunk, a checksum and a positive mtime are sent, and no `If-Match` is asked. `If-Match` uploads stay on PUT.
+- A resumed upload that the HEAD reports as already complete is not a success: it ends with `CannotSynchronize`, the row is dropped, and the caller looks at what the server has.
+- No-progress guard and row expiry as in `transfermanager.h`.
+
+### Acceptance checklist
+
+**Before the user sits down (automated, by the orchestrator):** W6-A merged; full suite green with the option ON and OFF; branded build signed with team `CXRPKP22Y7` and installed in `/Applications`; L0, L1 and L2 green from that install.
+
+**With the user, about an hour.** Needs: local oCIS with a personal Space and one project Space, a second oCIS user or the web UI in a browser, the official ownCloud client installed. Keep `log stream --predicate 'process == "owncloud-dev" OR process == "FileProviderExt"'` running in a terminal.
+
+| # | Do | Look for |
+|---|---|---|
+| 1 | Start `owncloud-dev` from `/Applications`. Add the oCIS account and choose virtual files. | The wizard asks for no local folder. The app stays responsive. The folder list shows one row per Space, green. |
+| 2 | If the rows say "Switched off in System Settings": press the button. Switch the provider on. | The pane opens. The rows turn green without a restart. Note the name the provider is listed under. |
+| 3 | In System Settings switch the provider off, wait 10 s, switch it on. | Rows show the switched-off state, then recover. Finder location stays. |
+| 4 | Open the Finder sidebar location. Open both Spaces and a subfolder. | Both Spaces are top-level folders. Folders list quickly. Files show the cloud badge; nothing downloads on its own. |
+| 5 | Open a file. Edit and save it in TextEdit. Then the same with one Office or iWork document. | The file downloads and opens. After saving, the web UI shows the new content, no temp files and no conflict copy. |
+| 6 | In Finder: create a folder and a file, rename one, move one into the folder, delete one. | Each change appears in the web UI within a few seconds. |
+| 7 | In the web UI: upload a file, rename one, delete one. | Finder follows within about a minute. |
+| 8 | Conflict: change a file in the web UI, then at once edit and save the same file locally (before Finder shows the change). | A conflict copy appears next to it with both versions intact. No other file is renamed. |
+| 9 | Create collision: in the web UI create `clash.txt`. Before Finder shows it, create a different `clash.txt` locally. | The local file ends up under a conflict name. The server's `clash.txt` keeps its content and name. |
+| 10 | Right-click a folder: "Always Keep Downloaded", then its inverse. Right-click a downloaded file: "Remove Download". | The menu entries exist. The pinned folder downloads and shows its badge. The removed download shows the cloud badge again. |
+| 11 | Put a never-opened folder (created in the web UI, with files in it) in the Trash from Finder. | The folder goes on the server too. No error badge stays. |
+| 12 | Copy a file of several GB into a Space. Mid-upload switch Wi-Fi off for 30 s, then on. Mid-upload quit the app and start it again. | The upload continues rather than starting over (watch the log for a resume), and completes. |
+| 13 | Quit the app. Open a downloaded file, then a not-downloaded one. Start the app. | Finder shows that the app is not running. The downloaded file opens; the other fails cleanly. After the start everything works with no action. |
+| 14 | Sign out of the account, then sign in. Pause one Space, then resume it. | Signed out: Finder shows the reason; nothing hangs. Paused: the other Space keeps working. |
+| 15 | Put a `.pages` (or any package) in the project Space and make an edit elsewhere in it while offline or paused, so that it is pending. Then remove that Space's sync in the app while the personal Space stays. | The app does not hang. A notice names where the unsynced items were kept; the package and the edit are there. The personal Space comes back and works. Note whether its downloads and pins survived. |
+| 16 | Add a second account (a second oCIS user) with virtual files. | A second Finder location. Each lists only its own Spaces. |
+| 17 | Mode switch: on one account choose to stop using virtual files; later switch it back. | Dialogs never say files are deleted. To classic: a normal sync folder downloads; a preserved-data notice appears if anything was unsynced. Back: the old local folder stays as an unsynced copy and is named in the message. |
+| 18 | Start the official ownCloud client beside it. | Both run. The official client's folders, Finder badges and settings are untouched. |
+
+**Server facts to record during the run** (from the log or with `curl` against oCIS):
+- `PUT` with `If-None-Match: *` on an existing file: honoured (412) or ignored (overwrites).
+- `PUT` with a stale `If-Match`: 412 or 409.
+- `DELETE` of a collection with a stale `If-Match`: refused or carried out.
+- `MOVE` with `Overwrite: F` onto an existing name: 412 or overwritten.
+- Is `oc:checksums` present on every file in a PROPFIND, including freshly uploaded ones.
+- Does a file's etag change on rename or move.
+
+**Also note:** the Finder texts for "not running", signed out and quota; any hang of the app window (F1, F2); any file that ends up with a stale version after an edit (the convergence miss seen once before W4-I).
+
+**Pass:** steps 1 to 18 without data loss, without a hang longer than a second or two, and without a stuck pending item. Anything else comes back as a finding with the log excerpt.
