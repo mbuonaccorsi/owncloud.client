@@ -307,19 +307,41 @@ final class WritePathTests: XCTestCase {
         XCTAssertNotNil(created.transferId)
     }
 
-    func testAFolderWithDirectoryContentsIsSentWithout() async throws {
+    func testDirectoryContentsAreExcludedWhateverTheDeclaredType() async throws {
         let backend = MockBackend()
-        let call = WriteCall()
-        recordCreate(backend, call)
         let (ext, _) = try await makeExtension(backend)
-        let folder = try makeTemporaryDirectory(self)
+        let package = try makePackage()
 
-        let result = await create(ext, SystemItem(filename: "Photos", contentType: .folder, size: nil), fields: [.filename, .contents],
-                                  contents: folder)
+        // a plain folder never carries contents: a directory as contents is a package in disguise
+        let created = await create(ext, SystemItem(filename: "Photos", contentType: .folder, size: nil), fields: [.filename, .contents],
+                                   contents: package)
+        // a server folder named Talk.key, saved by Keynote as a package: its edits cannot be uploaded
+        let edited = await modify(ext, SystemItem(identifier: "dir", filename: "Talk.key", contentType: .folder), fields: [.contents, .contentModificationDate],
+                                  contents: package)
 
-        XCTAssertNil(result.error)
-        XCTAssertEqual(call.dictionary?[OCFPItemIsDirKey] as? Bool, true)
-        XCTAssertNil(call.handle)
+        for result in [created, edited] {
+            XCTAssertNil(result.item)
+            assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.excludedFromSync.rawValue)
+        }
+        XCTAssertEqual(backend.calls, ["hello"], "nothing reaches the app")
+    }
+
+    func testASymbolicLinkDescribedByTheItemIsExcludedFromSync() async throws {
+        let backend = MockBackend()
+        let (ext, _) = try await makeExtension(backend)
+        // the system describes a link through the item (type, target path), with no contents URL
+        let link = SystemItem(filename: "shortcut", contentType: .symbolicLink, size: nil)
+
+        let created = await create(ext, link, fields: [.filename, .contentModificationDate], contents: nil)
+        let createdWithContentsField = await create(ext, link, fields: [.filename, .contents], contents: nil)
+        let renamed = await modify(ext, SystemItem(identifier: "doc", filename: "shortcut 2", contentType: .symbolicLink, size: nil),
+                                   fields: [.filename], contents: nil)
+
+        for result in [created, createdWithContentsField, renamed] {
+            XCTAssertNil(result.item)
+            assertError(result.error, NSFileProviderErrorDomain, NSFileProviderError.Code.excludedFromSync.rawValue)
+        }
+        XCTAssertEqual(backend.calls, ["hello"], "never a file without contents at the app")
     }
 
     func testContentsThatAreNotARegularFileAreExcludedFromSync() async throws {
@@ -459,22 +481,34 @@ final class WritePathTests: XCTestCase {
         XCTAssertTrue(result.shouldFetchContent, "as the app replied")
     }
 
-    func testNoItemAndNoErrorIsNotMatchedOnlyForMayAlreadyExist() async throws {
+    func testNoItemAndNoErrorIsNotMatchedOnlyForMayAlreadyExistWithoutContents() async throws {
         let backend = MockBackend()
         let call = WriteCall()
         recordCreate(backend, call) { _ in (nil, 0, false, nil) }
         let (ext, _) = try await makeExtension(backend)
+        let contents = try makeContents()
 
-        let notMatched = await create(ext, SystemItem(), fields: [.filename, .contents], contents: try makeContents(), options: [.mayAlreadyExist])
+        // found without contents: the system keeps what it has
+        let notMatched = await create(ext, SystemItem(), fields: [.filename], contents: nil, options: [.mayAlreadyExist])
         XCTAssertNil(notMatched.error)
         XCTAssertNil(notMatched.item)
         XCTAssertEqual(notMatched.remainingFields, [])
         XCTAssertFalse(notMatched.shouldFetchContent)
+        // a URL without the contents field is not sent: no contents either
+        let unsent = await create(ext, SystemItem(), fields: [.filename], contents: contents, options: [.mayAlreadyExist])
+        XCTAssertNil(unsent.error)
+        XCTAssertNil(call.handle)
+
+        // with contents a nil item would make the system delete the local file (a never uploaded file on reimport)
+        let withContents = await create(ext, SystemItem(), fields: [.filename, .contents], contents: contents, options: [.mayAlreadyExist])
+        XCTAssertNil(withContents.item)
+        assertError(withContents.error, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
         XCTAssertThrowsError(try call.handle?.offset(), "closed")
 
         let plain = await create(ext, SystemItem(), fields: [.filename], contents: nil)
         XCTAssertNil(plain.item)
         assertError(plain.error, NSFileProviderErrorDomain, NSFileProviderError.Code.cannotSynchronize.rawValue)
+        XCTAssertEqual(backend.calls.filter { $0 == "createItem" }.count, 4)
     }
 
     func testAnUnusableReplyItemCannotSynchronize() async throws {

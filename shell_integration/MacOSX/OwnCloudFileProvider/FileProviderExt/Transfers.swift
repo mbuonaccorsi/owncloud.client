@@ -78,16 +78,18 @@ final class Transfers: @unchecked Sendable {
 
     /// createItem: sends the template, the raw fields and options, and the contents when fields has them.
     ///
-    /// A package (or any directory-shaped contents of something that is not a plain folder, a
-    /// link, a pipe) cannot be uploaded as what it is: excludedFromSync, so it stays local.
+    /// A package, a symbolic link, or contents that are not a regular file cannot be uploaded as
+    /// what they are: excludedFromSync, so they stay local.
     func create(_ template: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions,
                 completionHandler: @escaping WriteCompletion) -> Progress {
         let dictionary = Item.dictionary(of: template)
         // what may not exist is the parent the item goes into
         let parent = template.parentItemIdentifier
-        return upload(template, contents: fields.contains(.contents) ? url : nil,
+        let contents = fields.contains(.contents) ? url : nil
+        // "not matched" only for an item found without contents: with contents the system would delete the local file
+        return upload(template, contents: contents,
                       excluded: template.contentType?.conforms(to: .package) ?? false,
-                      acceptsNoItem: options.contains(.mayAlreadyExist),
+                      acceptsNoItem: options.contains(.mayAlreadyExist) && contents == nil,
                       mapError: { ErrorMapping.fileProviderError($0, itemIdentifier: parent) },
                       call: { proxy, handle, transferId, reply in
                           proxy.createItem(fromTemplate: dictionary, fields: fields.rawValue, contents: handle, options: options.rawValue,
@@ -97,7 +99,7 @@ final class Transfers: @unchecked Sendable {
     }
 
     /// modifyItem: sends the item, its base version, the raw changed fields and options, and the
-    /// contents when changedFields has them. Contents that are not a regular file: as for create.
+    /// contents when changedFields has them. A symbolic link, or contents that are not a regular file: as for create.
     func modify(_ item: NSFileProviderItem, baseVersion: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents url: URL?,
                 options: NSFileProviderModifyItemOptions, completionHandler: @escaping WriteCompletion) -> Progress {
         let dictionary = Item.dictionary(of: item)
@@ -129,22 +131,23 @@ final class Transfers: @unchecked Sendable {
     /// Examines the contents, makes the call and completes with the app's reply: its item, remaining
     /// fields and shouldFetchContent as they are. The handle is closed before completing.
     ///
-    /// Only a regular file is sent (a read handle); a plain folder's directory is sent as none.
-    /// excluded, or contents of any other kind, fail locally with excludedFromSync. acceptsNoItem: a
-    /// reply without item and error completes without either (createItem with mayAlreadyExist: not
-    /// matched), else it is cannotSynchronize.
+    /// Only a regular file is sent (a read handle). excluded, a symbolic link (described by the item's
+    /// type, without contents), and contents of any other kind (a directory: a package, or a folder the
+    /// system treats as one; a link, a pipe) fail locally with excludedFromSync: a plain folder never
+    /// carries contents. acceptsNoItem: a reply without item and error completes without either
+    /// (createItem with mayAlreadyExist and no contents: not matched), else it is cannotSynchronize.
     private func upload(_ item: NSFileProviderItem, contents url: URL?, excluded: Bool, acceptsNoItem: Bool, mapError: @escaping (Error) -> Error,
                         call: @escaping (OCFPBackendProtocol, FileHandle?, String,
                                          @escaping ([AnyHashable: Any]?, UInt, Bool, Error?) -> Void) -> Void,
                         completionHandler: @escaping WriteCompletion) -> Progress {
         let filename = item.filename
-        let isFolder = item.contentType?.conforms(to: .folder) ?? false
+        let isLink = item.contentType?.conforms(to: .symbolicLink) ?? false
         return start { [self] transferId, progress in
             let exclude = {
                 self.logger.notice("\(filename, privacy: .private) is not a file or folder the server can keep (a package, a link, a pipe): excluded from sync")
                 completionHandler(nil, [], false, ErrorMapping.fileProviderError(code: .excludedFromSync))
             }
-            if excluded {
+            if excluded || isLink {
                 exclude()
                 return
             }
@@ -155,9 +158,6 @@ final class Transfers: @unchecked Sendable {
                     handle = nil
                 case .regularFile(let file):
                     handle = file
-                case .directory where isFolder:
-                    logger.info("transfer \(transferId, privacy: .public): a folder's contents, none sent")
-                    handle = nil
                 case .directory, .other:
                     exclude()
                     return
