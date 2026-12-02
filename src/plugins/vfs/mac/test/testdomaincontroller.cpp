@@ -2046,11 +2046,10 @@ private Q_SLOTS:
         // paused while signed out: no Space is signed out any more, the domain comes back (testSignOutPauseSignIn)
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
         QCOMPARE(_host->calls.mid(3),
-            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)),
-                QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
-        // resumed: its refused requests are retried
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))}));
+        // resumed: the server is heard from, its refused requests are retried
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
-        QCOMPARE(_host->calls.mid(6), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(_host->calls.mid(5), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
         QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
         QCOMPARE(a->hostStates.size(), 6);
         // started once
@@ -2155,16 +2154,84 @@ private Q_SLOTS:
         QCOMPARE(_host->calls.last(), QStringLiteral("disconnectDomain(Signed out of localhost, temporary)"));
         _host->calls.clear();
 
-        // paused (Folder's precedence): no Space is signed out any more
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        const int scans = a->scans;
+        // paused (Folder's precedence): no Space is signed out any more; nothing is known of the server yet
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
-        QCOMPARE(_host->calls.mid(0, 2),
+        QCOMPARE(_host->calls,
             QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated))}));
-        const int calls = _host->calls.size();
-        // the sign-in happens while paused (nothing reaches this Space), then the folder resumes
+        QCOMPARE(a->scans, scans);
+        // the sign-in happens while paused (nothing reaches this Space), then the folder resumes: resolved and scanned now
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
-        QCOMPARE(_host->calls.mid(calls), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(_host->calls.mid(2), QStringList({QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+        QCOMPARE(a->scans, scans + 1);
         QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 1);
         QCOMPARE(_host->count(QStringLiteral("disconnectDomain(Signed out of localhost, temporary)")), 0);
+    }
+
+    /// Pausing says nothing about the server: Offline, Paused, Offline, Online resolves once, at Online (FolderMan pauses a
+    /// folder before removing it, also while offline).
+    void testPausingAnOfflineSpaceResolvesNothing()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        _host->calls.clear();
+
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QVERIFY(_host->calls.isEmpty());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        QVERIFY(_host->calls.isEmpty());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+
+        // and Offline, Paused, Online: resolved once, at Online
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QVERIFY(_host->calls.isEmpty());
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls,
+            QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
+    }
+
+    /// Resolutions held back while switched off are dropped at the switch when their cause came back meanwhile.
+    void testHeldResolutionsWhoseCauseReturned()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        const QString reconnect = QStringLiteral("reconnectDomain()");
+        const QString resolvedUnreachable = QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable));
+        const QString workingSet = QStringLiteral("signalEnumerator(%1)").arg(workingSetId());
+
+        // back online while switched off, then offline again: not resolved at the switch, but when the server returns
+        _host->switchByUser(false);
+        _host->calls.clear();
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        _host->switchByUser(true);
+        QCOMPARE(_host->calls, QStringList({reconnect, workingSet}));
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(2), QStringList({reconnect, resolvedUnreachable}));
+
+        // signed in while switched off, then signed out again: neither resolution, and no reconnect
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        _host->switchByUser(false);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::SignedOut);
+        _host->calls.clear();
+        _host->switchByUser(true);
+        QCOMPARE(_host->calls, QStringList({workingSet}));
+        // the sign-in afterwards resolves both
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(_host->calls.mid(1),
+            QStringList({reconnect, QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::NotAuthenticated)), resolvedUnreachable}));
     }
 
     /// While switched off in System Settings the host hears no reconnection or resolution; switching on does them, and doesn't

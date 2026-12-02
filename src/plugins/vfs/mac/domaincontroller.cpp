@@ -765,8 +765,10 @@ void DomainController::shutdown(bool disconnectDomain)
 void DomainController::setHostState(const QString &spaceId, Vfs::HostState state)
 {
     const auto previous = _hostStates.value(spaceId, Vfs::HostState::Online);
-    const bool wasReachable = isServerReachable();
     _hostStates.insert(spaceId, state);
+    if (state == Vfs::HostState::Offline || state == Vfs::HostState::SignedOut) {
+        _serverUnreachable = true;
+    }
 
     // the Space first: its requests reply NotAuthenticated before the domain goes
     const auto attached = _attached.constFind(spaceId);
@@ -790,12 +792,13 @@ void DomainController::setHostState(const QString &spaceId, Vfs::HostState state
         _scanWhenReachable = true;
         qCInfo(lcFpDomain) << "No Space is signed out any more: reconnecting domain" << _domainId;
         reconnected = resolveError(ErrorCode::NotAuthenticated, true);
-        // the server still can't be reached (signing in passes Offline): its return doesn't reconnect again
-        _reconnectedWhileUnreachable = reconnected && !isServerReachable();
+        // the server's return (later, when signing in passes Offline) doesn't reconnect again
+        _reconnectedWhileUnreachable = reconnected;
     }
     bool scan = false;
-    if (!wasReachable && isServerReachable()) {
-        // the account is back online
+    if (state == Vfs::HostState::Online && _serverUnreachable && isServerReachable()) {
+        // the account is back online: only a Space going Online says so (a paused one knows nothing of the server)
+        _serverUnreachable = false;
         const bool reconnect = !reconnected && !std::exchange(_reconnectedWhileUnreachable, false);
         resolveError(ErrorCode::ServerUnreachable, reconnect);
         // after a sign-in: what changed meanwhile
@@ -922,11 +925,11 @@ void DomainController::setUserEnabled(bool enabled)
         if (!_signedOutDisconnected) {
             _host->reconnectDomain();
         }
-        // what was resolved while switched off
-        if (std::exchange(_authResolvePending, false)) {
+        // what was resolved while switched off, unless its cause came back meanwhile (its next end resolves it)
+        if (std::exchange(_authResolvePending, false) && !anySpaceSignedOut()) {
             _host->signalErrorResolved(ErrorCode::NotAuthenticated);
         }
-        if (std::exchange(_unreachableResolvePending, false)) {
+        if (std::exchange(_unreachableResolvePending, false) && !_serverUnreachable) {
             _host->signalErrorResolved(ErrorCode::ServerUnreachable);
         }
         _host->signalEnumerator(workingSetId());

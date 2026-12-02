@@ -78,13 +78,13 @@ class FileProviderHost;
  *   domain set up while a Space is signed out is not reconnected at the setup, and disconnected right after it);
  * - when no Space is SignedOut any more, whatever their state now (paused, offline), the domain is reconnected and
  *   NotAuthenticated resolved;
- * - when no Space is Offline or SignedOut any more (the server is reachable again), the domain is reconnected (unless
- *   the sign-in did since the server became unreachable) and ServerUnreachable resolved; after a sign-in every Space
- *   is also asked to scan;
+ * - when, after a Space went Offline or SignedOut, a Space goes Online and none is Offline or SignedOut any more (the
+ *   server is reachable again; pausing a Space says nothing about the server), the domain is reconnected (unless the
+ *   sign-in did since) and ServerUnreachable resolved; after a sign-in every Space is also asked to scan;
  * - a single Space going from Paused to Online resolves ServerUnreachable (the domain stayed connected).
  * Paused and Offline themselves only reach the Space's service. While the user has switched the domain off, the
  * reconnections and resolutions wait for setUserEnabled(true), which reconnects (unless signed out) and resolves
- * what waited.
+ * what waited, unless its cause came back meanwhile.
  *
  * hello() refuses an extension speaking another protocol version; only an extension older than the app
  * is also asked to exit (best effort: it exits by itself when it learns the app is newer), never a newer
@@ -252,7 +252,7 @@ private:
     void disconnectForSignOut();
     /// The host state of an attached or pending Space is SignedOut.
     bool anySpaceSignedOut() const;
-    /// No attached or pending Space is Offline or SignedOut.
+    /// No attached or pending Space is Offline or SignedOut (a paused one counts as reachable).
     bool isServerReachable() const;
     /** Resolves code with the host, reconnecting the domain first if reconnect is set; returns whether it reconnected.
      *
@@ -325,6 +325,8 @@ private:
     bool _unreachableResolvePending = false;
     /// The sign-in reconnected the domain while the server couldn't be reached: its return only resolves
     bool _reconnectedWhileUnreachable = false;
+    /// A Space went Offline or SignedOut, and no Space has gone Online since with none of them Offline or SignedOut
+    bool _serverUnreachable = false;
     /// After a sign-in, every Space scans once the server is reachable
     bool _scanWhenReachable = false;
     /// runs retryStarts() while a start() failed
