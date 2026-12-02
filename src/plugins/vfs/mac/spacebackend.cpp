@@ -1937,8 +1937,9 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                         return;
                     }
                     if (!error) {
-                        // another item has the name now: the local content goes up as a copy next to it
-                        uploadConflictCopy(write, row.parentId, row.name, self, row.id);
+                        // another item has the name now: this edit's own upload by an earlier attempt (its reply lost), else the
+                        // local content goes up as a copy next to it
+                        adoptOrCopyAfterEditOfDeleted(write, row, self);
                         return;
                     }
                     // deleted on the server while edited here: the edit comes back as a new file (plan §4.7 row 5)
@@ -1964,8 +1965,10 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                                 finishWrite(write, error);
                                 return;
                             }
-                            // the old id is gone for good; the reply carries the new one, into which the system merges the item
-                            if (_store->tombstoneSubtree(row.id) > 0) {
+                            // the old id is gone from this place for good; the reply carries the new one, into which the system merges
+                            // the item. Unless a listing meanwhile found the old id elsewhere (moved, not deleted): that row stays.
+                            const auto current = _store->item(row.id);
+                            if (current && current->parentId == row.parentId && current->name == row.name && _store->tombstoneSubtree(row.id) > 0) {
                                 signalWorkingSet();
                             }
                             StoredItem fallback;
@@ -1980,6 +1983,40 @@ void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
                         });
                 });
         });
+}
+
+void SpaceBackend::adoptOrCopyAfterEditOfDeleted(const WriteRef &write, const StoredItem &row, const RemoteItem &server)
+{
+    const qint64 localSize = sizeOf(write->fd);
+    const auto resolve = [this, write, row, server, localSize](const QByteArray &localChecksum) {
+        // as for an edit conflict (a retried upload); without a checksum to compare, as classic discovery: equal size and mtime
+        const bool noChecksum = ConflictPolicy::checksumTypeToCompare(server.checksumHeader) == CheckSums::Algorithm::NONE;
+        const bool same = !server.isDir
+            && (ConflictPolicy::sameContent(localSize, localChecksum, server.size, server.checksumHeader)
+                || (noChecksum && localSize == server.size && write->mtime > 0 && write->mtime == server.mtime));
+        if (!same) {
+            uploadConflictCopy(write, row.parentId, row.name, server, row.id);
+            return;
+        }
+        qCInfo(lcFpSpace) << "The server already has the edit of" << row.id << row.name << "as" << server.id;
+        // storing it tombstones a stale live row of the old id at that name
+        bool othersChanged = false;
+        const auto stored = storeRow(rowFrom(server, row.parentId, row.name), &othersChanged);
+        if (!stored) {
+            finishWrite(write, storeFailed());
+            return;
+        }
+        if (othersChanged) {
+            signalWorkingSet();
+        }
+        // another id: the system merges the item into it
+        finishWrite(write, {}, toItem(*stored, writable()));
+    };
+    if (server.isDir || localSize != server.size) {
+        resolve({});
+        return;
+    }
+    checksumOfContents(write, server.checksumHeader, resolve);
 }
 
 void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion, quint64 options, ErrorCompletion completion)

@@ -98,7 +98,9 @@ class TransferManager;
  *   VersionConflict; else the local content goes up as conflictFileName() and the reply is the
  *   server's item at that path with shouldFetchContent (another id there: the system merges into
  *   it). PUT 404/409, or a 412 whose listing finds nothing: the parent still there → uploaded as a
- *   new file, replied with its new id (the system merges), the old row tombstoned; else NoSuchItem
+ *   new file, replied with its new id (the system merges), the old row tombstoned unless a listing
+ *   found it elsewhere meanwhile; a file of another id already at the name with the same content
+ *   (an earlier attempt's upload whose reply was lost) is adopted instead of copied; else NoSuchItem
  *   naming the parent. A file the store has tombstoned (moved on the server into a folder nobody
  *   listed looks deleted) with contents to save: the same edit of a deleted file, at its place as the
  *   system has it (new parent and name if changed), when that folder is live here; without contents,
@@ -250,6 +252,10 @@ private:
     void uploadConflictCopy(
         const WriteRef &write, const QString &parentId, const QString &name, const RemoteItem &server, const QString &originalId, int attempt = 0);
     void onEditOfDeleted(const WriteRef &write, const StoredItem &row);
+    /** onEditOfDeleted() found server (another id) at row's name: when it has the write's content (sameContent(), or without a
+     * usable server checksum equal size and mtime), an earlier attempt of this edit uploaded it: adopt it, no copy; else a conflict copy.
+     */
+    void adoptOrCopyAfterEditOfDeleted(const WriteRef &write, const StoredItem &row, const RemoteItem &server);
     /** PUTs a dup() of the write's descriptor to relPath; done runs only while the write is pending.
      * createOnly: If-None-Match: *, the PUT never overwrites (412 → VersionConflict: the name is taken).
      */
