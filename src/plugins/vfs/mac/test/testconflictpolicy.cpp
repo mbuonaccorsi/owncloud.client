@@ -442,24 +442,83 @@ private Q_SLOTS:
     // more than 219 bytes can't be created. Pinned as is, see the report.
     void testConflictFileNameLength()
     {
-        const int markerBytes = conflictFileName(QStringLiteral("a"), 1700000000).toUtf8().size() - 1;
-        QCOMPARE(markerBytes, 36);
-
-        const QString atLimit = QString(215, QLatin1Char('n')) + QStringLiteral(".txt"); // 219 bytes
-        QCOMPARE(atLimit.toUtf8().size(), 219);
-        QCOMPARE(conflictFileName(atLimit, 1700000000).toUtf8().size(), 255);
-
-        const QString tooLong = QString(216, QLatin1Char('n')) + QStringLiteral(".txt"); // 220 bytes: a valid file name
-        QCOMPARE(conflictFileName(tooLong, 1700000000).toUtf8().size(), 256);
-        const QString maxName = QString(251, QLatin1Char('n')) + QStringLiteral(".txt"); // 255 bytes
-        const QString copy = conflictFileName(maxName, 1700000000);
-        QCOMPARE(copy.toUtf8().size(), 255 + markerBytes);
-        // still the same name once the marker is gone, nothing was cut or hashed
-        QVERIFY(copy.endsWith(QLatin1String(").txt")));
-        QVERIFY(copy.startsWith(QString(251, QLatin1Char('n'))));
-        // and the client would keep such a copy local
+        const QString marker = conflictFileName(QStringLiteral("a"), 1700000000).mid(1);
+        QCOMPARE(marker.toUtf8().size(), 36);
+        QVERIFY(marker.startsWith(QLatin1String(" (conflicted copy ")));
+        QCOMPARE(MaxNameBytes, 254);
+        const auto bytes = [](const QString &s) { return s.toUtf8().size(); };
         const auto excludes = createDefaultExcludes();
+
+        // up to 218 bytes: the classic client's name, unchanged
+        const QString atLimit = QString(214, QLatin1Char('n')) + QStringLiteral(".txt");
+        QCOMPARE(bytes(atLimit), 218);
+        QCOMPARE(conflictFileName(atLimit, 1700000000), Utility::makeConflictFileName(atLimit, Utility::qDateTimeFromTime_t(1700000000)));
+        QCOMPARE(bytes(conflictFileName(atLimit, 1700000000)), 254);
+
+        // longer: the part before the extension is shortened, marker and extension stay whole
+        const QString tooLong = QString(215, QLatin1Char('n')) + QStringLiteral(".txt");
+        QCOMPARE(conflictFileName(tooLong, 1700000000), QString(214, QLatin1Char('n')) + marker + QStringLiteral(".txt"));
+        const QString maxName = QString(251, QLatin1Char('n')) + QStringLiteral(".txt"); // 255 bytes, the APFS maximum
+        const QString copy = conflictFileName(maxName, 1700000000);
+        QCOMPARE(bytes(copy), 254);
+        QCOMPARE(copy, QString(214, QLatin1Char('n')) + marker + QStringLiteral(".txt"));
+        QVERIFY(Utility::isConflictFile(copy));
+        // the original is too long for the classic client; the copy is not (nor for isExcludedName)
         QVERIFY(isExcludedName(*excludes, maxName, false));
+        QVERIFY(!isExcludedName(*excludes, copy, false));
+        // a copy of a name the client keeps local is local too
+        QVERIFY(isExcludedName(*excludes, conflictFileName(maxName + QLatin1Char('~'), 1700000000), false));
+
+        // only the file name counts, not its directories
+        const QString dir = QString(300, QLatin1Char('d')) + QLatin1Char('/');
+        QCOMPARE(conflictFileName(dir + maxName, 1700000000), dir + copy);
+
+        // no extension: the whole name is shortened, the marker goes last
+        QCOMPARE(conflictFileName(QString(255, QLatin1Char('n')), 1700000000), QString(218, QLatin1Char('n')) + marker);
+        // a hidden file has no extension either
+        QCOMPARE(conflictFileName(QLatin1Char('.') + QString(254, QLatin1Char('n')), 1700000000), QLatin1Char('.') + QString(217, QLatin1Char('n')) + marker);
+
+        // an extension too long to keep with the marker: shortened with the rest, the marker last
+        const QString longExtension = QStringLiteral("a.") + QString(250, QLatin1Char('e'));
+        const QString longExtensionCopy = conflictFileName(longExtension, 1700000000);
+        QCOMPARE(longExtensionCopy, longExtension.left(218) + marker);
+        QCOMPARE(bytes(longExtensionCopy), 254);
+    }
+
+    void testConflictFileNameLengthMultibyte_data()
+    {
+        QTest::addColumn<QString>("unit");
+        QTest::addColumn<QString>("extension");
+        // 2, 3 and 4 bytes per code point; a combining sequence (3 bytes) and a ZWJ emoji family (25 bytes)
+        QTest::newRow("é") << QStringLiteral("\u00e9") << QStringLiteral(".txt");
+        QTest::newRow("日") << QStringLiteral("\u65e5") << QStringLiteral(".docx");
+        QTest::newRow("🍰") << QStringLiteral("\U0001F370") << QStringLiteral(".png");
+        QTest::newRow("e + combining acute") << QStringLiteral("e\u0301") << QStringLiteral(".md");
+        QTest::newRow("family emoji") << QStringLiteral("\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466") << QStringLiteral(".jpg");
+        QTest::newRow("multibyte extension") << QStringLiteral("x") << QStringLiteral(".\u65e5\u672c");
+    }
+
+    void testConflictFileNameLengthMultibyte()
+    {
+        QFETCH(QString, unit);
+        QFETCH(QString, extension);
+        const QString marker = conflictFileName(QStringLiteral("a"), 1700000000).mid(1);
+        QString name;
+        while ((name + unit + extension).toUtf8().size() <= 255) { // the longest APFS name
+            name += unit;
+        }
+        const QString copy = conflictFileName(name + extension, 1700000000);
+        const QByteArray utf8 = copy.toUtf8();
+        QVERIFY2(utf8.size() <= MaxNameBytes, utf8.constData());
+        // valid UTF-8 that round-trips: no code point was split
+        QCOMPARE(QString::fromUtf8(utf8), copy);
+        QVERIFY(copy.endsWith(marker + extension));
+        // whole units only (graphemes), and as many as fit
+        const QString stem = copy.left(copy.size() - marker.size() - extension.size());
+        QCOMPARE(stem.size() % unit.size(), 0);
+        QCOMPARE(stem, QString(unit).repeated(stem.size() / unit.size()));
+        QVERIFY((stem + unit + marker + extension).toUtf8().size() > MaxNameBytes);
+        QVERIFY(Utility::isConflictFile(copy));
     }
 
     // Drift guard: isExcludedName() must agree with the classic client's ExcludedFiles

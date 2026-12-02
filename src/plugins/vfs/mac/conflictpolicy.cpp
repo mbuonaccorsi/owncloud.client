@@ -9,12 +9,52 @@
 #include "csync_exclude.h"
 
 #include <QHash>
+#include <QTextBoundaryFinder>
 
 namespace OCC::FileProvider::ConflictPolicy {
 
 QString conflictFileName(const QString &name, qint64 mtime)
 {
-    return Utility::makeConflictFileName(name, Utility::qDateTimeFromTime_t(mtime));
+    const QString result = Utility::makeConflictFileName(name, Utility::qDateTimeFromTime_t(mtime));
+    const qsizetype slash = result.lastIndexOf(QLatin1Char('/')) + 1;
+    if (QStringView(result).mid(slash).toUtf8().size() <= MaxNameBytes) {
+        return result;
+    }
+
+    // too long for a file name: shorten the part before the extension, keep the marker and the
+    // extension (the same split as Utility::makeConflictFileName)
+    const QString dir = name.left(name.lastIndexOf(QLatin1Char('/')) + 1);
+    const QString baseName = name.mid(dir.size());
+    qsizetype dot = baseName.lastIndexOf(QLatin1Char('.'));
+    if (dot <= 0) {
+        dot = baseName.size();
+    }
+    QString stem = baseName.left(dot);
+    QString extension = baseName.mid(dot);
+    // the marker: what makeConflictFileName inserted
+    const QString marker = Utility::makeConflictFileName(QString(), Utility::qDateTimeFromTime_t(mtime));
+    if (marker.toUtf8().size() + extension.toUtf8().size() >= MaxNameBytes) {
+        // an extension too long to keep: shorten it with the rest, the marker goes last
+        stem = baseName;
+        extension.clear();
+    }
+    const qsizetype budget = MaxNameBytes - marker.toUtf8().size() - extension.toUtf8().size();
+
+    // the longest prefix of whole graphemes (so never a split code point) that fits
+    QTextBoundaryFinder graphemes(QTextBoundaryFinder::Grapheme, stem);
+    qsizetype keep = 0;
+    qsizetype keepBytes = 0;
+    qsizetype previous = 0;
+    for (qsizetype next = graphemes.toNextBoundary(); next != -1; next = graphemes.toNextBoundary()) {
+        const qsizetype bytes = QStringView(stem).mid(previous, next - previous).toUtf8().size();
+        if (keepBytes + bytes > budget) {
+            break;
+        }
+        keepBytes += bytes;
+        keep = next;
+        previous = next;
+    }
+    return dir + stem.left(keep) + marker + extension;
 }
 
 std::unique_ptr<ExcludedFiles> createDefaultExcludes()

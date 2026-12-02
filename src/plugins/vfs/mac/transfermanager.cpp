@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 #include <fcntl.h>
@@ -211,8 +212,23 @@ class ReplyTracker
 public:
     bool isParked() const { return _currentReply && _currentReply->isFinished(); }
 
+    /// Called whenever the job has just sent a request (the first one and every JobQueue retry),
+    /// before any byte of a body went out; it may abort the job.
+    void setNewReplyHook(std::function<void()> hook) { _newReplyHook = std::move(hook); }
+
 protected:
+    void replyCreated(QNetworkReply *reply)
+    {
+        _currentReply = reply;
+        // a copy: the hook may clear itself
+        if (auto hook = _newReplyHook) {
+            hook();
+        }
+    }
+
+private:
     QPointer<QNetworkReply> _currentReply;
+    std::function<void()> _newReplyHook;
 };
 
 template <typename Job>
@@ -224,18 +240,62 @@ public:
     void newReplyHook(QNetworkReply *reply) override
     {
         Job::newReplyHook(reply);
-        _currentReply = reply;
+        replyCreated(reply);
     }
 };
+
+/** The upload's QFile on the extension's descriptor, cut off at the size the checksum covers.
+ *
+ * Opened unbuffered, so that pos() inside readData() is the file offset.
+ */
+class UploadFile : public QFile
+{
+public:
+    void setLimit(qint64 limit) { _limit = limit; }
+    qint64 size() const override { return std::min(QFile::size(), _limit); }
+
+protected:
+    qint64 readData(char *data, qint64 maxlen) override
+    {
+        const qint64 left = _limit - pos();
+        if (left <= 0) {
+            return 0;
+        }
+        return QFile::readData(data, std::min(maxlen, left));
+    }
+
+private:
+    qint64 _limit = std::numeric_limits<qint64>::max();
+};
+
+/// What tells a changed source file: its size and modification time (nanoseconds).
+struct SourceState
+{
+    qint64 size = 0;
+    qint64 mtimeNs = 0;
+
+    friend bool operator==(const SourceState &a, const SourceState &b) { return a.size == b.size && a.mtimeNs == b.mtimeNs; }
+};
+
+std::optional<SourceState> sourceStateOf(int fd)
+{
+    struct stat info = {};
+    if (fd < 0 || ::fstat(fd, &info) != 0) {
+        return std::nullopt;
+    }
+    return SourceState{static_cast<qint64>(info.st_size), static_cast<qint64>(info.st_mtimespec.tv_sec) * 1000000000 + info.st_mtimespec.tv_nsec};
+}
 
 using DownloadJob = TrackedJob<GETFileJob>;
 using UploadJob = TrackedJob<PUTFileJob>;
 
-/** The checksum of the file behind fd, read with pread() (the descriptor's offset is untouched).
+/** The checksum of the first size bytes of the file behind fd, read with pread() (the descriptor's
+ * offset is untouched).
  *
- * Runs on a pool thread. Null when the file can't be read or cancelled was set.
+ * Runs on a pool thread. Null when the file can't be read or cancelled was set. A file that shrank
+ * meanwhile is hashed to its end; the size check before sending catches it.
  */
-QByteArray checksumOfDescriptor(int fd, CheckSums::Algorithm type, const std::atomic<bool> &cancelled)
+QByteArray checksumOfDescriptor(int fd, CheckSums::Algorithm type, qint64 size, const std::atomic<bool> &cancelled)
 {
     StreamingChecksum checksum(type);
     if (type == CheckSums::Algorithm::DUMMY_FOR_TESTS) {
@@ -245,7 +305,11 @@ QByteArray checksumOfDescriptor(int fd, CheckSums::Algorithm type, const std::at
     QByteArray buffer(256 * 1024, Qt::Uninitialized);
     off_t offset = 0;
     while (!cancelled) {
-        const ssize_t n = ::pread(fd, buffer.data(), static_cast<size_t>(buffer.size()), offset);
+        const qint64 wanted = std::min<qint64>(buffer.size(), size - offset);
+        if (wanted <= 0) {
+            return checksum.result();
+        }
+        const ssize_t n = ::pread(fd, buffer.data(), static_cast<size_t>(wanted), offset);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -307,7 +371,9 @@ struct TransferManager::Transfer
     std::optional<QString> ifMatchEtag;
     UploadCompletion uploadCompletion;
     /// owns the descriptor until the PUTFileJob takes it
-    std::unique_ptr<QFile> source;
+    std::unique_ptr<UploadFile> source;
+    /// the source when its checksum was taken: what is sent, checked before every (re)send
+    SourceState sourceState;
     qint64 size = 0;
     CheckSums::Algorithm checksumType = CheckSums::Algorithm::NONE;
     /// the OC-Checksum header; empty: none is sent
@@ -322,7 +388,7 @@ struct TransferManager::Transfer
     /// the running DownloadJob or UploadJob
     QPointer<AbstractNetworkJob> job;
     /// job's ReplyTracker; only valid while job is
-    const ReplyTracker *replyTracker = nullptr;
+    ReplyTracker *replyTracker = nullptr;
     /// no progress for this long (including time parked in the JobQueue) ends the transfer
     QPointer<QTimer> watchdog;
     QMetaObject::Connection authFailedConnection;
@@ -381,7 +447,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
     const QString &transferId, UploadCompletion completion)
 {
     Q_ASSERT(completion);
-    auto file = std::make_unique<QFile>();
+    auto file = std::make_unique<UploadFile>();
     QString problem;
     struct stat info = {};
     if (fd < 0) {
@@ -392,7 +458,7 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
         problem = QStringLiteral("not a regular file");
     } else if (const int flags = ::fcntl(fd, F_GETFL); flags == -1 || (flags & O_ACCMODE) == O_WRONLY) {
         problem = QStringLiteral("not readable");
-    } else if (!file->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+    } else if (!file->open(fd, QIODevice::ReadOnly | QIODevice::Unbuffered, QFileDevice::AutoCloseHandle)) {
         problem = file->errorString();
     }
     if (!problem.isEmpty()) {
@@ -421,7 +487,6 @@ void TransferManager::upload(Account *account, const QUrl &davUrl, const QString
     }
     upload->uploadCompletion = std::move(completion);
     upload->source = std::move(file);
-    upload->size = static_cast<qint64>(info.st_size);
     enqueue(std::move(upload));
 }
 
@@ -564,6 +629,17 @@ void TransferManager::startDownload(Transfer *download)
 
 void TransferManager::startUpload(Transfer *upload)
 {
+    // what is hashed and sent: the file as it is now
+    const auto state = sourceStateOf(upload->source->handle());
+    if (!state) {
+        qCWarning(lcFpTransfers) << "Upload" << upload->transferId << "could not stat its descriptor:" << strerror(errno);
+        complete(upload, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload"), {}});
+        return;
+    }
+    upload->sourceState = *state;
+    upload->size = state->size;
+    upload->source->setLimit(state->size);
+
     upload->checksumType = upload->account->capabilities().uploadChecksumType();
     if (!uploadChecksumEnabled() || !StreamingChecksum::supports(upload->checksumType)) {
         if (uploadChecksumEnabled()) {
@@ -591,8 +667,8 @@ void TransferManager::startUpload(Transfer *upload)
     connect(watcher, &QFutureWatcherBase::finished, this, [this, upload] { onHashed(upload); });
     // finished() is posted, never emitted from here
     watcher->setFuture(promise->future());
-    QThreadPool::globalInstance()->start([promise, threadFd, type = upload->checksumType, cancelled] {
-        promise->addResult(checksumOfDescriptor(threadFd, type, *cancelled));
+    QThreadPool::globalInstance()->start([promise, threadFd, type = upload->checksumType, size = upload->size, cancelled] {
+        promise->addResult(checksumOfDescriptor(threadFd, type, size, *cancelled));
         ::close(threadFd);
         promise->finish();
     });
@@ -624,6 +700,9 @@ void TransferManager::startPut(Transfer *upload)
         complete(upload, {ErrorCode::ServerUnreachable, tr("The account was deleted before the transfer could start"), {}});
         return;
     }
+    if (!sourceUnchanged(upload, upload->source->handle())) {
+        return;
+    }
     // the whole file, whatever the descriptor's offset
     if (!upload->source->seek(0)) {
         complete(upload, {ErrorCode::CannotSynchronize, tr("Could not read the file to upload: %1").arg(upload->source->errorString()), {}});
@@ -644,6 +723,9 @@ void TransferManager::startPut(Transfer *upload)
     if (!upload->checksumHeader.isEmpty()) {
         headers[checkSumHeaderC] = upload->checksumHeader;
     }
+    // the size the checksum covers; UploadFile sends no more
+    headers[QByteArrayLiteral("Content-Length")] = QByteArray::number(upload->size);
+    headers[QByteArrayLiteral("OC-Total-Length")] = QByteArray::number(upload->size);
 
     qCInfo(lcFpTransfers) << "Uploading" << upload->transferId << upload->relPath << upload->size << "bytes" << upload->checksumHeader;
     QPointer<QFile> device = upload->source.get();
@@ -655,6 +737,14 @@ void TransferManager::startPut(Transfer *upload)
     upload->job = job;
     upload->replyTracker = job;
     upload->device = device;
+    // a request parked for a credential refresh is resent later: by then the file may have
+    // changed, and the checksum header would not match the body
+    job->setNewReplyHook([this, upload, job] {
+        const JobCallbackScope scope(this, job);
+        if (upload->device) {
+            sourceUnchanged(upload, upload->device->handle());
+        }
+    });
 
     // upload stays valid while connected: complete() disconnects before destroying it
     connect(job, &PUTFileJob::finishedSignal, this, [this, upload, job] {
@@ -671,6 +761,19 @@ void TransferManager::startPut(Transfer *upload)
     watchJob(upload, timeout);
 
     job->start();
+}
+
+bool TransferManager::sourceUnchanged(Transfer *upload, int fd)
+{
+    const auto state = sourceStateOf(fd);
+    if (state && *state == upload->sourceState) {
+        return true;
+    }
+    qCWarning(lcFpTransfers) << "Upload" << upload->transferId << upload->relPath << "changed since its checksum was taken:" << upload->sourceState.size
+                             << "bytes, now" << (state ? state->size : -1);
+    // retryable: the system issues the write again with the new content
+    complete(upload, {ErrorCode::CannotSynchronize, tr("The file changed while it was being uploaded"), {}});
+    return false;
 }
 
 void TransferManager::watchJob(Transfer *transfer, std::chrono::seconds timeout)
@@ -893,6 +996,9 @@ void TransferManager::complete(Transfer *transfer, const Error &error, const Res
 
     QPointer<AbstractNetworkJob> job = owned->job;
     if (job) {
+        if (owned->replyTracker) {
+            owned->replyTracker->setNewReplyHook({});
+        }
         job->disconnect(this);
         // a running request finishes synchronously (GETFileJob may still write its tail into the
         // file); a reply that already finished, e.g. a 401 parked in the JobQueue, ignores this

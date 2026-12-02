@@ -102,6 +102,10 @@ public:
      * The checksum is computed before the request, on a thread from a duplicate of the descriptor
      * that the thread closes when it ends; it counts against the concurrency limit, not against
      * the watchdog. A file that can't be read → CannotSynchronize.
+     * The file's size and mtime are taken when the checksum is; exactly that many bytes are sent
+     * (Content-Length and OC-Total-Length). Before every send, also a JobQueue retry after a
+     * credential refresh, they are checked again: a file changed meanwhile → CannotSynchronize
+     * (retryable: the system issues the write again with the new content).
      * The request timeout is timeout(), raised by 3 minutes per GB up to 30 minutes as the classic
      * client does for the server's post-upload work.
      * Success needs a 2xx with an etag (a 2xx without one → CannotSynchronize; a 3xx →
@@ -163,6 +167,8 @@ private:
     void startUpload(Transfer *transfer);
     void onHashed(Transfer *transfer);
     void startPut(Transfer *transfer);
+    /// Whether the upload's source still has the size and mtime its checksum was taken at; else completes it with CannotSynchronize.
+    bool sourceUnchanged(Transfer *upload, int fd);
     /// The handlers every running request needs: its destruction, a failed credential refresh, the watchdog.
     void watchJob(Transfer *transfer, std::chrono::seconds timeout);
     void onDownloadFinished(Transfer *transfer);

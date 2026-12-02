@@ -2511,6 +2511,97 @@ private Q_SLOTS:
     // Invariant that must hold on the wire: the OC-Checksum header describes the bytes sent, or
     // the transfer fails. Today the stale header is sent with the longer body, and only the
     // server's own check (400) would catch it: see the QEXPECT_FAIL.
+    void testFileChangedBeforeFirstSend_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::newRow("appended") << QStringLiteral("appended");
+        QTest::newRow("truncated") << QStringLiteral("truncated");
+        QTest::newRow("rewritten, same size, new mtime") << QStringLiteral("mtime");
+    }
+
+    // the size and mtime are taken when the checksum is computed; a change before the PUT goes out fails it, unsent
+    void testFileChangedBeforeFirstSend()
+    {
+        QFETCH(QString, change);
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        int requests = 0;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation, const QNetworkRequest &, QIODevice *) -> QNetworkReply * {
+            ++requests;
+            return nullptr;
+        });
+        const QByteArray content = pseudoRandom(100000);
+        UploadOutcome outcome;
+        TransferManager manager;
+        const auto [fd, path] = newSource(content);
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        // started at once: the state is taken, the checksum is being computed
+        QCOMPARE(manager.runningCount(), 1);
+        const int writer = ::open(QFile::encodeName(path).constData(), O_WRONLY);
+        QVERIFY(writer >= 0);
+        if (change == QLatin1String("appended")) {
+            QCOMPARE(::pwrite(writer, "x", 1, content.size()), ssize_t(1));
+        } else if (change == QLatin1String("truncated")) {
+            QCOMPARE(::ftruncate(writer, 10), 0);
+        } else {
+            QCOMPARE(::pwrite(writer, "x", 1, 0), ssize_t(1));
+            // a different mtime for sure, whatever the clock's resolution
+            const struct timespec times[2] = {{0, UTIME_OMIT}, {1600000000, 0}};
+            QCOMPARE(::futimens(writer, times), 0);
+        }
+        ::close(writer);
+        QTRY_COMPARE(outcome.calls, 1);
+        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(outcome.fdClosedAtCompletion);
+        QTest::qWait(50);
+        QCOMPARE(requests, 0);
+        QCOMPARE(outcome.calls, 1);
+    }
+
+    // a file that changes while its upload waits for a slot is sent as it is when the upload starts
+    void testFileChangedWhileQueuedIsSentAsItIsAtStart()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        auto account = accountState->account();
+        QVERIFY(setChecksumType(account, CheckSums::Algorithm::SHA1));
+        QList<QPointer<GatedReply>> gated;
+        QList<SeenPut> puts;
+        fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
+            if (request.url().path().endsWith(QLatin1String("/blocker"))) {
+                auto reply = new GatedReply(op, request, fakeAm(account));
+                gated.append(reply);
+                return reply;
+            }
+            puts.append(seePut(request, body));
+            return new ScriptedReply(op, request, fakeAm(account), 201, {}, {{"ETag", "\"e\""}});
+        });
+        UploadOutcome blocker;
+        UploadOutcome outcome;
+        TransferManager manager;
+        manager.setMaxConcurrent(1);
+        const auto [blockerFd, blockerPath] = newSource("b");
+        manager.upload(account, account->davUrl(), QStringLiteral("blocker"), blockerFd, 1, std::nullopt, QStringLiteral("b"), uploadRecorder(blocker, blockerFd));
+        const auto [fd, path] = newSource("old");
+        manager.upload(account, account->davUrl(), QStringLiteral("f"), fd, 1, std::nullopt, QStringLiteral("t"), uploadRecorder(outcome, fd));
+        QTRY_COMPARE(gated.size(), 1);
+        QCOMPARE(manager.queuedCount(), 1);
+
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+        QVERIFY(file.write(" and new") == 8);
+        file.close();
+
+        gated.first()->release();
+        QTRY_COMPARE(outcome.calls, 1);
+        QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
+        QCOMPARE(puts.size(), 1);
+        QCOMPARE(puts.first().body, QByteArrayLiteral("old and new"));
+        QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf("old and new", CheckSums::Algorithm::SHA1));
+        QCOMPARE(puts.first().request.rawHeader("Content-Length"), QByteArrayLiteral("11"));
+        QCOMPARE(puts.first().request.rawHeader("OC-Total-Length"), QByteArrayLiteral("11"));
+    }
+
     void testFileAppendedWhileParkedIsNotSentWithStaleChecksum()
     {
         auto accountState = createDummyAccountWithFileSupport({});
@@ -2551,15 +2642,20 @@ private Q_SLOTS:
         guard.unblock();
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY(outcome.fdClosedAtCompletion);
+        // the resend notices the change before a byte goes out and fails, retryable; the system
+        // issues the write again with the new content
+        QCOMPARE(outcome.error.code, ErrorCode::CannotSynchronize);
+        QCOMPARE(outcome.etag, QString());
+        // the fake sees the request when it is created; it is aborted right after, unanswered
         QCOMPARE(puts.size(), 2);
-
-        const QByteArray header = puts.last().request.rawHeader("OC-Checksum");
-        const bool headerMatchesBody = header == "SHA1:" + checksumOf(puts.last().body, CheckSums::Algorithm::SHA1);
-        const bool uploadFailed = bool(outcome.error);
-        // what is sent is whatever the file holds at the resend; pinned so that a change is noticed
-        QCOMPARE(puts.last().body, content + "appended");
-        QEXPECT_FAIL("", "DEFECT: the resend after a credential refresh sends the grown file with the checksum of the old content", Continue);
-        QVERIFY2(headerMatchesBody || uploadFailed, "a mismatching checksum was sent and the upload was reported as successful");
+        // never more than the size the checksum covers, never the grown file's length
+        QCOMPARE(puts.last().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf(content, CheckSums::Algorithm::SHA1));
+        QCOMPARE(puts.last().request.rawHeader("Content-Length"), QByteArray::number(content.size()));
+        QCOMPARE(puts.last().request.rawHeader("OC-Total-Length"), QByteArray::number(content.size()));
+        QCOMPARE(puts.last().body, content);
+        QTest::qWait(50);
+        QCOMPARE(outcome.calls, 1);
+        QCOMPARE(puts.size(), 2);
     }
 
     // Randomised interleavings of uploads and downloads with cancel(), abortAll(), a blocked

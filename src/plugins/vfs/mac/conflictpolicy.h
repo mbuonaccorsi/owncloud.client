@@ -42,9 +42,18 @@ class ExcludedFiles;
 
 namespace OCC::FileProvider::ConflictPolicy {
 
+/// The longest conflict copy name, in UTF-8 bytes: APFS takes 255, the classic client excludes
+/// names longer than 254 (csync_exclude.cpp), so a copy stays syncable everywhere.
+constexpr qsizetype MaxNameBytes = 254;
+
 /** The name of a conflict copy of name, in the classic client's pattern (Utility::makeConflictFileName):
  * "a (conflicted copy 2026-12-01 101500).txt", from the local content's mtime (seconds since the epoch)
  * as the classic client does (OwncloudPropagator::createConflict). name may be a relative path.
+ *
+ * The file name never exceeds MaxNameBytes: when the marker (36 bytes) makes it longer, the part
+ * before the extension is shortened at a grapheme boundary (never inside a code point); the marker
+ * and the extension stay whole. An extension too long to keep is shortened with the rest, and the
+ * marker goes last.
  */
 QString conflictFileName(const QString &name, qint64 mtime);
 
