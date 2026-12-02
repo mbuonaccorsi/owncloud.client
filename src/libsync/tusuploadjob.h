@@ -42,7 +42,7 @@ class SimpleNetworkJob;
  * offset the server reported becomes offset() and offsetConfirmed() is emitted. finished() is
  * emitted once, when the server holds the whole file or a request failed; uploadUrl() and offset()
  * then tell where to resume. A request after the creation that fails with
- * QNetworkReply::TimeoutError is followed by one HEAD for the offset before the upload goes on or fails.
+ * QNetworkReply::TimeoutError is followed by one HEAD of uploadUrl() for the offset before the upload goes on or fails.
  */
 class OWNCLOUDSYNC_EXPORT TusUploadJob : public QObject
 {

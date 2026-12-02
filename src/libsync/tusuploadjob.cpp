@@ -244,7 +244,7 @@ void TusUploadJob::slotRequestFinished()
             qCWarning(lcTusUploadJob) << _relPath << "Encountered a timeout -> get progress for" << _uploadUrl;
             QNetworkRequest req;
             setTusVersionHeader(req);
-            startRequest(new SimpleNetworkJob(_account, _davUrl, _uploadUrl.path(), "HEAD", nullptr, req, this));
+            startRequest(new SimpleNetworkJob(_account, _uploadUrl, {}, "HEAD", nullptr, req, this));
             return;
         }
         _error = err;

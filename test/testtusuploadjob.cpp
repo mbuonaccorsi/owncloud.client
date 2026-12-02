@@ -397,12 +397,15 @@ private Q_SLOTS:
             }
             return nullptr;
         };
-        QVERIFY(!fakeFolder->applyLocalModificationsAndSync());
-        // The offset query after a timeout goes to the dav URL plus the upload URL's path, as it
-        // always did; this server doesn't know that URL, so the upload fails.
+        // The offset query after a timeout asks the upload URL itself, and the upload continues from
+        // the offset it reports. (Before the extraction it went to the dav URL plus the upload URL's
+        // path, which no server knows, and the upload failed.)
+        QVERIFY(fakeFolder->applyLocalModificationsAndSync());
+        QCOMPARE(fakeFolder->currentLocalState(), fakeFolder->currentRemoteState());
         QCOMPARE(server->takeLog(),
-            (QStringList{goldenDiscovery, goldenPost, goldenPatch4,
-                QStringLiteral("HEAD <account>/remote.php/dav/files/admin/owncloud/tus/1 [tus-resumable=1.0.0] body=0")}));
+            (QStringList{
+                goldenDiscovery, goldenPost, goldenPatch4, QStringLiteral("HEAD <account>/tus/1 [tus-resumable=1.0.0] body=0"), goldenPatch4, goldenPatch8}));
+        verifyRecord(*fakeFolder, QStringLiteral("A/tus"));
     }
 
     void testPropagatorGoldenFileChangedDuringUpload()
@@ -551,6 +554,39 @@ private Q_SLOTS:
                                "upload-offset=4; x-oc-mtime=1700000000] body=4"),
                 QStringLiteral("PATCH <account>/tus/1 [content-length=2; content-type=application/offset+octet-stream; tus-resumable=1.0.0; "
                                "upload-offset=8; x-oc-mtime=1700000000] body=2")}));
+    }
+
+    void testTimeoutQueriesTheUploadUrl()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(4, server, false);
+        QVERIFY(fakeFolder);
+        const QByteArray content = QByteArrayLiteral("0123456789");
+        int patches = 0;
+        server->patchOverride = [&patches](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QObject *parent) -> QNetworkReply * {
+            if (++patches == 1) {
+                auto *reply = new FakeErrorReply(op, request, parent, 0);
+                reply->setError(QNetworkReply::TimeoutError, QStringLiteral("timed out"));
+                return reply;
+            }
+            return nullptr;
+        };
+        auto *job = makeJob(*fakeFolder, content, fakeFolder.get());
+        QSignalSpy confirmed(job, &TusUploadJob::offsetConfirmed);
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(job->error(), QNetworkReply::NoError);
+        // POST, the timed-out PATCH, the HEAD's offset, then the remaining chunks
+        QCOMPARE(offsets(confirmed), (QStringList{QStringLiteral("4"), QStringLiteral("4"), QStringLiteral("8"), QStringLiteral("10")}));
+        QCOMPARE(server->uploads().first().data, content);
+        const auto log = server->takeLog();
+        QCOMPARE(log.size(), 5);
+        QCOMPARE(log.at(2), QStringLiteral("HEAD <account>/tus/1 [tus-resumable=1.0.0] body=0"));
+        QCOMPARE(job->uploadUrl().toString(), fakeFolder->account()->url().toString() + QStringLiteral("/tus/1"));
+        QVERIFY(log.at(3).startsWith(QLatin1String("PATCH <account>/tus/1 ")) && log.at(3).contains(QLatin1String("upload-offset=4")));
+        QVERIFY(log.at(4).contains(QLatin1String("upload-offset=8")));
     }
 
     void testResumeOfAnUploadTheServerHoldsNothingOf()
