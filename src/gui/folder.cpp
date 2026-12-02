@@ -656,6 +656,21 @@ void Folder::slotWatchedPathsChanged(const QSet<QString> &paths, ChangeReason re
     }
 }
 
+bool Folder::flushPendingLocalChanges()
+{
+    if (!isReady() || !_folderWatcher) {
+        return false;
+    }
+    // slotWatchedPathsChanged() hands each real change to the engine, which announces it as syncing
+    bool changed = false;
+    const auto connection = connect(_engine, &SyncEngine::fileStatusChanged, this, [&changed](const QString &, SyncFileStatus status) {
+        changed |= status.tag() == SyncFileStatus::StatusSync;
+    });
+    slotWatchedPathsChanged(_folderWatcher->popChangeSet(), ChangeReason::Other);
+    disconnect(connection);
+    return changed;
+}
+
 void Folder::implicitlyHydrateFile(const QString &relativepath)
 {
     qCInfo(lcFolder) << "Implicitly hydrate virtual file:" << relativepath;

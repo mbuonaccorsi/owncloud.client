@@ -265,18 +265,29 @@ public:
         QStringList unsyncedLocalPaths;
         /// display names of the spaces that should have got a folder in the new mode but didn't: they are offered as unsynced spaces
         QStringList failedSpaces;
+        /// classic -> File Provider: the ignored files and conflict copies the final syncs reported, which were never uploaded and
+        /// exist only in the unsynced copies (the first maxListedLocalOnlyFiles of them, native separators) and their number.
+        /// Silently excluded files, such as hidden ones, are not reported by a sync.
+        QStringList localOnlyFiles;
+        qsizetype localOnlyFileCount = 0;
     };
+    static constexpr qsizetype maxListedLocalOnlyFiles = 20;
 
     /**
      * Switches a classic account to the File Provider, without losing local changes.
      *
-     * Refused right away for switchToFileProviderBlocker(). Otherwise every folder of the account gets a final sync first. The
-     * switch is done only when each of those ended with Success and needed no follow-up, and no folder then reported a changed
-     * file or started syncing again for fileProviderSwitchQuietPeriod; else it is stopped and nothing changes. The switch removes
-     * each classic folder, keeping its files on disk, marks the account as a File Provider account and adds a File Provider
-     * folder for each of its spaces through the initial-folder path.
+     * Refused for switchToFileProviderBlocker(). Otherwise every folder of the account gets a final sync with a full local
+     * discovery. A sync of the folder that starts again right after it (eg for changes seen when it started, or a follow-up the
+     * engine asked for) is part of it. Each folder's last sync must end without errors (ignored files and conflict copies are
+     * allowed and reported), need no follow-up and have looked at every local file (else one more is run). Then, when no folder reported a changed file or started syncing again for fileProviderSwitchQuietPeriod, the
+     * changes the folder watchers still batch are flushed: none may be real. Only then is the account switched; otherwise, or when a
+     * folder can't sync any more, syncs more than maxFinalSyncRuns times, or none of its final syncs gets going for
+     * fileProviderSwitchStallTimeout, the switch is stopped and nothing changes.
      *
-     * done is called exactly once, with the result, unless FolderMan shuts down first.
+     * The switch removes each classic folder, keeping its files on disk, marks the account as a File Provider account and adds a
+     * File Provider folder for each of its spaces through the initial-folder path.
+     *
+     * done is called exactly once, from the event loop (never from within a sync signal), unless FolderMan shuts down first.
      */
     void switchAccountToFileProviderAfterFinalSync(AccountState *accountState, std::function<void(const VirtualFilesSwitchResult &)> done);
 
@@ -288,6 +299,10 @@ public:
 
     /// How long the folders must stay quiet after their final syncs before the switch to the File Provider is done
     static std::chrono::milliseconds fileProviderSwitchQuietPeriod;
+    /// How long the switch to the File Provider waits for a final sync to start while none is running
+    static std::chrono::milliseconds fileProviderSwitchStallTimeout;
+    /// How often a folder may sync during the switch to the File Provider before it counts as changing all the time
+    static constexpr int maxFinalSyncRuns = 20;
 
     /**
      * Switches a File Provider account back to classic folders. Refused for switchToClassicBlocker().
@@ -573,6 +588,9 @@ private:
     void finishSwitchToFileProvider(const QUuid &accountId, const QString &abortReason);
 
     bool isAccountReadyForSync(AccountState *accountState) const;
+
+    /// Why the folder can't run a final sync before a switch to the File Provider, empty if it can
+    QString finalSyncBlocker(Folder *folder) const;
 
     /// After a virtual files switch added the account's folders: spaces with a folder are no longer unsynced, those without one
     /// are. Returns the display names of those that should have got one (expectedSpaceIds).

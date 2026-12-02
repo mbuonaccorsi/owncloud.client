@@ -129,8 +129,9 @@ void AccountFoldersController::onVirtualFilesSwitch()
 
         QMessageBox msgBox(QMessageBox::Question, tr("Use virtual files for this account?"),
             tr("<p>The %1 of this account will be shown in Finder under Locations, and their files will be downloaded when you open them.</p>"
-               "<p>First, every folder of the account is synchronized one last time. Then your current local folders stay where they are, "
-               "but they will no longer be synchronized: they become a copy of your files.</p>"
+               "<p>First, every folder of the account is synchronized one last time. Then your current local folders are kept as they "
+               "are, but they will no longer be synchronized. Hidden files, ignored files and conflict copies in them were never "
+               "uploaded: they exist only there.</p>"
                "<p>If a folder can't be synchronized completely, or files change meanwhile, nothing is switched.</p>")
                 .arg(CommonStrings::spaces()),
             QMessageBox::Yes | QMessageBox::No, ocApp()->mainWindow());
@@ -201,9 +202,21 @@ void AccountFoldersController::showVirtualFilesSwitchResult(FolderMan::VirtualFi
             for (const QString &path : std::as_const(result.unsyncedLocalPaths)) {
                 paths += QStringLiteral("<li>%1</li>").arg(path.toHtmlEscaped());
             }
-            message += tr("<p>These folders were synchronized one last time and are no longer synchronized now. They are a copy of your "
-                          "files, which you can delete once you no longer need it:</p><ul>%1</ul>")
+            message += tr("<p>These folders were synchronized one last time and are kept as they are, no longer synchronized. Hidden "
+                          "files, ignored files and conflict copies in them were never uploaded and exist only there:</p><ul>%1</ul>")
                            .arg(paths);
+        }
+        if (result.localOnlyFileCount > 0) {
+            QString files;
+            for (const QString &path : std::as_const(result.localOnlyFiles)) {
+                files += QStringLiteral("<li>%1</li>").arg(path.toHtmlEscaped());
+            }
+            const auto more = result.localOnlyFileCount - result.localOnlyFiles.size();
+            if (more > 0) {
+                files += QStringLiteral("<li>%1</li>").arg(tr("and %n more", nullptr, int(more)));
+            }
+            message += tr("<p>The final synchronization found these ignored files and conflict copies, which exist only there:</p><ul>%1</ul>")
+                           .arg(files);
         }
     } else {
         // the plugin only logs where the system preserved unsynced edits

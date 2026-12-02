@@ -461,6 +461,13 @@ public Q_SLOTS:
     void slotWatchedPathsChanged(const QSet<QString> &paths, ChangeReason reason);
 
     /**
+     * Hands the changes the folder watcher is still batching to slotWatchedPathsChanged() now.
+     *
+     * Returns whether any of them is a real local change, one that the next sync has to upload.
+     */
+    bool flushPendingLocalChanges();
+
+    /**
      * Mark a virtual file as being requested for download, and start a sync.
      *
      * "implicit" here means that this download request comes from the user wanting
