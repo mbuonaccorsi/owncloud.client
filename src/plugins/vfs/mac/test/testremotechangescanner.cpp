@@ -2073,6 +2073,77 @@ private Q_SLOTS:
         QCOMPARE(store.space(spaceId)->lastRootEtag, QStringLiteral("root-etag"));
     }
 
+    /// Names that clash only once the folded form is normalised again (clashKey()): withheld like any other clash, and never two live rows.
+    void testApplyListingsWithholdsNamesClashingAfterFolding()
+    {
+        QTemporaryDir dir = TestUtils::createTempDir();
+        ItemStore store;
+        QVERIFY(store.open(dir.filePath(QStringLiteral("items.db"))));
+        const SpaceRow space{spaceId, QStringLiteral("root"), QUrl(QStringLiteral("http://localhost/dav")), folderName, {}};
+        QVERIFY(store.upsertSpace(space));
+        StoredItem root;
+        root.id = QStringLiteral("root");
+        root.spaceId = spaceId;
+        root.parentId = rootContainerId();
+        root.name = folderName;
+        root.isDir = true;
+        QVERIFY(store.upsert(root) > 0);
+
+        // Greek small iota with dialytika and tonos, composed, and the capital iota with dialytika then tonos
+        const QString composed = QStringLiteral("ΐ.txt");
+        const QString capital = QStringLiteral("Ϊ́.txt");
+        QCOMPARE(clashKey(composed), clashKey(capital));
+        // distinct under the NFC-then-fold key of earlier versions
+        QVERIFY(composed.normalized(QString::NormalizationForm_C).toCaseFolded() != capital.normalized(QString::NormalizationForm_C).toCaseFolded());
+
+        const auto liveNames = [&] {
+            QStringList liveNames;
+            for (const auto &row : store.children(QStringLiteral("root"), {}, -1)) {
+                liveNames.append(row.name);
+            }
+            liveNames.sort();
+            return liveNames;
+        };
+        const auto liveKeysAreUnique = [&] {
+            QSet<QString> keys;
+            for (const auto &row : store.children(QStringLiteral("root"), {}, -1)) {
+                if (keys.contains(clashKey(row.name))) {
+                    return false;
+                }
+                keys.insert(clashKey(row.name));
+            }
+            return true;
+        };
+
+        // both in one listing: the first is kept, the other withheld
+        DirectoryListing listing = listingOf(QStringLiteral("root"),
+            {remoteItem(QStringLiteral("1"), composed), remoteItem(QStringLiteral("2"), capital), remoteItem(QStringLiteral("3"), QStringLiteral("other"))});
+        auto result = applyListings(&store, space, {listing}, ApplyOptions{});
+        QVERIFY(result.ok);
+        QCOMPARE(result.withheld.value(QStringLiteral("root")), QStringList({capital}));
+        QCOMPARE(liveNames(), QStringList({QStringLiteral("other"), composed}));
+        QVERIFY(liveKeysAreUnique());
+
+        // the stored one keeps its place when the server lists the other first
+        listing.children = {remoteItem(QStringLiteral("2"), capital), remoteItem(QStringLiteral("1"), composed), remoteItem(QStringLiteral("3"), QStringLiteral("other"))};
+        result = applyListings(&store, space, {listing}, ApplyOptions{});
+        QVERIFY(result.ok);
+        QCOMPARE(result.withheld.value(QStringLiteral("root")), QStringList({capital}));
+        QVERIFY(store.item(QStringLiteral("1")));
+        QVERIFY(!store.item(QStringLiteral("2"), true));
+        QVERIFY(liveKeysAreUnique());
+
+        // the stored one is replaced on the server by the other name: the old row goes, one live row is left
+        listing.children = {remoteItem(QStringLiteral("2"), capital), remoteItem(QStringLiteral("3"), QStringLiteral("other"))};
+        result = applyListings(&store, space, {listing}, ApplyOptions{});
+        QVERIFY(result.ok);
+        QVERIFY(result.withheld.value(QStringLiteral("root")).isEmpty());
+        QVERIFY(!store.item(QStringLiteral("1")));
+        QVERIFY(store.item(QStringLiteral("2")));
+        QCOMPARE(liveNames(), QStringList({QStringLiteral("other"), capital}));
+        QVERIFY(liveKeysAreUnique());
+    }
+
     void testApplyListingsIsOneTransaction()
     {
         QTemporaryDir dir = TestUtils::createTempDir();

@@ -8,14 +8,22 @@
  * extension's service. No NSFileProviderManager is involved.
  */
 
+#import "OCFileProviderInterfaces.h"
 #import "xpcbackendadapter_mac.h"
 
 #import <FileProvider/FileProvider.h>
 
 #include "backendservice.h"
+#include "domaincontroller.h"
 #include "fileproviderhost_loopback.h"
 #include "fileproviderhost_mac.h"
 #include "fptypes.h"
+
+#include "itemstore.h"
+#include "spaceservice.h"
+
+#include "common/vfs.h"
+#include "libsync/account.h"
 
 #include <QElapsedTimer>
 #include <QProcess>
@@ -202,6 +210,44 @@ private:
     }
 };
 
+/// A started Space of the DomainController test: it answers everything but the routing questions with NotPermitted.
+class StubSpaceService : public SpaceService
+{
+public:
+    using SpaceService::SpaceService;
+
+    void start(std::function<void(const Error &, const Item &)> completion) override { completion({}, {}); }
+    void stop() override { }
+    void requestScan() override { }
+    void setHostState(OCC::Vfs::HostState) override { }
+    QString spaceId() const override { return QStringLiteral("space-a"); }
+    bool writable() const override { return false; }
+
+    void itemForIdentifier(const QString &, ItemCompletion completion) override { completion(notPermitted(), {}); }
+    void enumerateItems(const QString &, const QByteArray &, EnumerateItemsCompletion completion) override { completion(notPermitted(), {}, {}); }
+    void fetchContents(const QString &, const QByteArray &, int fd, const QString &, ItemCompletion completion) override
+    {
+        close(fd);
+        completion(notPermitted(), {});
+    }
+    void createItem(const Item &, quint64, int fd, quint64, const QString &, WriteCompletion completion) override
+    {
+        close(fd);
+        completion(notPermitted(), {}, 0, false);
+    }
+    void modifyItem(const Item &, const ItemVersion &, quint64, int fd, quint64, const QString &, WriteCompletion completion) override
+    {
+        close(fd);
+        completion(notPermitted(), {}, 0, false);
+    }
+    void deleteItem(const QString &, const ItemVersion &, quint64, ErrorCompletion completion) override { completion(notPermitted()); }
+    void cancelTransfer(const QString &) override { }
+    void performAction(const QString &, const QStringList &, ErrorCompletion completion) override { completion(notPermitted()); }
+
+private:
+    static Error notPermitted() { return {ErrorCode::NotPermitted, QStringLiteral("stub"), {}}; }
+};
+
 Item sampleItem()
 {
     Item item;
@@ -258,8 +304,8 @@ Flag makeFlag()
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection
 {
     Q_UNUSED(listener);
-    connection.remoteObjectInterface = OCC::FileProvider::Xpc::backendInterface();
-    connection.exportedInterface = OCC::FileProvider::Xpc::extensionInterface();
+    connection.remoteObjectInterface = OCFPBackendInterface();
+    connection.exportedInterface = OCFPExtensionInterface();
     connection.exportedObject = self;
     [connection resume];
     self.accepted = connection;
@@ -332,6 +378,8 @@ struct HostFixture
     MacFileProviderHostSeam seam()
     {
         MacFileProviderHostSeam seam;
+        // the peer is this test binary: a branded build's requirement (OC_FP_TEAM_ID) would refuse it
+        seam.skipPeerRequirement = true;
         seam.bellName = bellName;
         seam.obtainConnection = [this](MacFileProviderHostSeam::ConnectionDone done) {
             ++*obtains;
@@ -720,9 +768,9 @@ private Q_SLOTS:
 
         // the app's side, set up like MacFileProviderHost does
         _appConnection = [[NSXPCConnection alloc] initWithListenerEndpoint:_listener.endpoint];
-        _appConnection.exportedInterface = Xpc::backendInterface();
+        _appConnection.exportedInterface = OCFPBackendInterface();
         _appConnection.exportedObject = _adapter;
-        _appConnection.remoteObjectInterface = Xpc::extensionInterface();
+        _appConnection.remoteObjectInterface = OCFPExtensionInterface();
         [_appConnection resume];
 
         // the first message from the dialling side establishes the connection
@@ -1078,8 +1126,304 @@ private Q_SLOTS:
         QVERIFY(!Xpc::toNSError({}));
         NSError *error = Xpc::toNSError({ErrorCode::NoSuchItem, {}, {}});
         QVERIFY(!error.userInfo[OCFPErrorItemKey]);
+        QVERIFY(!error.userInfo[OCFPErrorMissingIdentifierKey]);
         // never an empty description
         QVERIFY(error.localizedDescription.length > 0);
+    }
+
+    void testMissingIdentifierCrossesTheWire()
+    {
+        _backend->error = {ErrorCode::NoSuchItem, QStringLiteral("No such item"), {}, QStringLiteral("the-new-parent")};
+
+        auto created = makeFlag();
+        __block NSError *createError = nil;
+        [proxy() createItemFromTemplate:Xpc::toDictionary(sampleItem())
+                                 fields:ItemField::Filename
+                               contents:nil
+                                options:0
+                             transferId:@"t1"
+                                  reply:^(NSDictionary *, NSUInteger, BOOL, NSError *error) {
+                                      createError = error;
+                                      *created = true;
+                                  }];
+        QTRY_VERIFY(created->load());
+        auto modified = makeFlag();
+        __block NSError *modifyError = nil;
+        [proxy() modifyItem:Xpc::toDictionary(sampleItem())
+                baseVersion:@{}
+              changedFields:ItemField::ParentItemIdentifier
+                   contents:nil
+                    options:0
+                 transferId:@"t2"
+                      reply:^(NSDictionary *, NSUInteger, BOOL, NSError *error) {
+                          modifyError = error;
+                          *modified = true;
+                      }];
+        QTRY_VERIFY(modified->load());
+        QVERIFY(createError);
+        QVERIFY(modifyError);
+
+        for (NSError *error in @[ createError, modifyError ]) {
+            QCOMPARE(QString::fromNSString(error.domain), QString::fromNSString(OCFPErrorDomain));
+            QCOMPARE(error.code, static_cast<NSInteger>(ErrorCode::NoSuchItem));
+            NSString *missing = error.userInfo[OCFPErrorMissingIdentifierKey];
+            QVERIFY([missing isKindOfClass:[NSString class]]);
+            QCOMPARE(QString::fromNSString(missing), QStringLiteral("the-new-parent"));
+        }
+
+        // without a missing id the key is absent: the extension picks the item
+        _backend->error = {ErrorCode::NoSuchItem, QStringLiteral("No such item"), {}};
+        auto fetched = makeFlag();
+        __block NSError *itemError = nil;
+        [proxy() itemForIdentifier:@"item-id"
+                             reply:^(NSDictionary *, NSError *error) {
+                                 itemError = error;
+                                 *fetched = true;
+                             }];
+        QTRY_VERIFY(fetched->load());
+        QCOMPARE(itemError.code, static_cast<NSInteger>(ErrorCode::NoSuchItem));
+        QVERIFY(!itemError.userInfo[OCFPErrorMissingIdentifierKey]);
+    }
+
+    /** A real DomainController behind the adapter: every request that fails with NoSuchItem names the item
+     * the system should drop, as OCFPErrorMissingIdentifierKey. The id of the request, but the new parent of a create or a move.
+     */
+    void testMissingIdentifierOfEveryNoSuchItemPath()
+    {
+        QTemporaryDir domainRoot;
+        QVERIFY(domainRoot.isValid());
+        const QString rootDir = domainRoot.path();
+        DomainController::setHostFactory([rootDir](const QString &domainId, QObject *parent) -> FileProviderHost * {
+            return new LoopbackFileProviderHost(domainId, rootDir, parent);
+        });
+        DomainController::setSpaceServiceFactory([](OCC::Account *, const SpaceRow &, ItemStore *, FileProviderHost *, QObject *parent) -> SpaceService * {
+            return new StubSpaceService(parent);
+        });
+        auto resetFactories = qScopeGuard([] {
+            DomainController::setHostFactory({});
+            DomainController::setSpaceServiceFactory({});
+        });
+
+        // (the account is leaked, like the test helpers' accounts: the controller outlives the test body)
+        auto *account = new OCC::Account(QUuid::createUuid(), QStringLiteral("admin"), QUrl(QStringLiteral("http://localhost/owncloud")));
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        OCC::VfsSetupParams params(account, QUrl(QStringLiteral("http://localhost/dav/spaces/space-a")), nullptr);
+        params.spaceId = QStringLiteral("space-a");
+        params.folderDisplayName = QStringLiteral("Personal");
+        QString attachError = QStringLiteral("not attached");
+        controller->attachSpace(params, [&](const QString &error, const QString &) { attachError = error; });
+        QVERIFY2(attachError.isEmpty(), qPrintable(attachError));
+        auto removeAtEnd = qScopeGuard([&] {
+            [_adapter setBackend:nullptr];
+            if (controller) {
+                controller->removeSpace(QStringLiteral("space-a"), {});
+            }
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        });
+        // the Space's items, as the extension knows them
+        StoredItem dir;
+        dir.id = QStringLiteral("a-dir");
+        dir.spaceId = QStringLiteral("space-a");
+        dir.parentId = rootContainerId();
+        dir.name = QStringLiteral("dir");
+        dir.isDir = true;
+        QVERIFY(controller->store()->upsert(dir) > 0);
+        StoredItem file = dir;
+        file.id = QStringLiteral("a-file");
+        file.parentId = QStringLiteral("a-dir");
+        file.name = QStringLiteral("file");
+        file.isDir = false;
+        QVERIFY(controller->store()->upsert(file) > 0);
+
+        [_adapter setBackend:controller.data()];
+        id<OCFPBackendProtocol> backend = proxy();
+
+        // the error of each kind of call
+        const auto expectMissing = [&](const char *what, NSError *failure, const QString &expected) {
+            QVERIFY2(failure, what);
+            QVERIFY2(QString::fromNSString(failure.domain) == QString::fromNSString(OCFPErrorDomain), what);
+            QVERIFY2(failure.code == static_cast<NSInteger>(OCFPErrorCodeNoSuchItem), what);
+            NSString *missing = failure.userInfo[OCFPErrorMissingIdentifierKey];
+            QVERIFY2([missing isKindOfClass:[NSString class]], what);
+            QVERIFY2(QString::fromNSString(missing) == expected, what);
+        };
+        const auto item = [&](const QString &id) {
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend itemForIdentifier:id.toNSString()
+                                 reply:^(NSDictionary *, NSError *replyError) {
+                                     failure = replyError;
+                                     *done = true;
+                                 }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto list = [&](const QString &container) {
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend enumerateItemsInContainer:container.toNSString()
+                                          page:nil
+                                         reply:^(NSArray<NSDictionary *> *, NSData *, NSError *replyError) {
+                                             failure = replyError;
+                                             *done = true;
+                                         }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto fetch = [&](const QString &id) {
+            QTemporaryDir dir;
+            const QString path = dir.filePath(QStringLiteral("download"));
+            static_cast<void>(QFile(path).open(QIODevice::WriteOnly));
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend fetchContentsForIdentifier:id.toNSString()
+                               requestedVersion:nil
+                                    destination:[NSFileHandle fileHandleForWritingAtPath:path.toNSString()]
+                                     transferId:@"t"
+                                          reply:^(NSDictionary *, NSError *replyError) {
+                                              failure = replyError;
+                                              *done = true;
+                                          }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto create = [&](const QString &parentId) {
+            Item itemTemplate;
+            itemTemplate.id = QStringLiteral("new-id");
+            itemTemplate.parentId = parentId;
+            itemTemplate.name = QStringLiteral("new.txt");
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend createItemFromTemplate:Xpc::toDictionary(itemTemplate)
+                                     fields:ItemField::Filename | ItemField::ParentItemIdentifier
+                                   contents:nil
+                                    options:0
+                                 transferId:@"t"
+                                      reply:^(NSDictionary *, NSUInteger, BOOL, NSError *replyError) {
+                                          failure = replyError;
+                                          *done = true;
+                                      }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto modify = [&](const QString &id, const QString &parentId, quint64 fields) {
+            Item changed;
+            changed.id = id;
+            changed.parentId = parentId;
+            changed.name = QStringLiteral("renamed.txt");
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend modifyItem:Xpc::toDictionary(changed)
+                    baseVersion:@{}
+                  changedFields:fields
+                       contents:nil
+                        options:0
+                     transferId:@"t"
+                          reply:^(NSDictionary *, NSUInteger, BOOL, NSError *replyError) {
+                              failure = replyError;
+                              *done = true;
+                          }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto remove = [&](const QString &id) {
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend deleteItemWithIdentifier:id.toNSString()
+                                  baseVersion:@{}
+                                      options:0
+                                        reply:^(NSError *replyError) {
+                                            failure = replyError;
+                                            *done = true;
+                                        }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+        const auto action = [&](const QStringList &ids) {
+            NSMutableArray *identifiers = [NSMutableArray array];
+            for (const auto &id : ids) {
+                [identifiers addObject:id.toNSString()];
+            }
+            auto done = makeFlag();
+            __block NSError *failure = nil;
+            [backend performActionWithIdentifier:@"action"
+                          onItemsWithIdentifiers:identifiers
+                                           reply:^(NSError *replyError) {
+                                               failure = replyError;
+                                               *done = true;
+                                           }];
+            static_cast<void>(QTest::qWaitFor([&] { return done->load(); }, 5000));
+            return failure;
+        };
+
+        // unknown to the store
+        const QString unknown = QStringLiteral("no-such-id");
+        expectMissing("item", item(unknown), unknown);
+        expectMissing("enumerate", list(unknown), unknown);
+        expectMissing("fetch", fetch(unknown), unknown);
+        expectMissing("create", create(unknown), unknown);
+        expectMissing("modify", modify(unknown, QStringLiteral("a-dir"), ItemField::Filename), unknown);
+        // a move to an unknown parent names the parent: the item is there
+        expectMissing("modify, new parent", modify(QStringLiteral("a-file"), unknown, ItemField::ParentItemIdentifier), unknown);
+        expectMissing("delete", remove(unknown), unknown);
+        expectMissing("action", action({QStringLiteral("a-file"), unknown}), unknown);
+
+        // a known item of the Space is the Space's to answer (the stub's)
+        QCOMPARE(item(QStringLiteral("a-file")).code, static_cast<NSInteger>(OCFPErrorCodeNotPermitted));
+        // a deleted item is as unknown
+        QVERIFY(controller->store()->tombstone(QStringLiteral("a-file")) > 0);
+        expectMissing("item, deleted", item(QStringLiteral("a-file")), QStringLiteral("a-file"));
+        expectMissing("create, deleted parent", create(QStringLiteral("a-file")), QStringLiteral("a-file"));
+
+        // an error that is not NoSuchItem carries no missing item
+        NSError *notPermitted = create(QString::fromNSString(OCFPRootContainerId));
+        QVERIFY(notPermitted);
+        QCOMPARE(notPermitted.code, static_cast<NSInteger>(OCFPErrorCodeNotPermitted));
+        QVERIFY(!notPermitted.userInfo[OCFPErrorMissingIdentifierKey]);
+    }
+
+    void testCreateItemNotMatched()
+    {
+        // the backend's "not matched": an item without an id, no error
+        _backend->item = Item();
+        auto done = makeFlag();
+        __block NSDictionary *received = @{};
+        __block NSError *receivedError = [NSError errorWithDomain:@"unset" code:1 userInfo:nil];
+        __block NSUInteger remaining = 99;
+        __block BOOL fetch = YES;
+        [proxy() createItemFromTemplate:Xpc::toDictionary(sampleItem())
+                                 fields:ItemField::Filename | ItemField::ParentItemIdentifier
+                               contents:nil
+                                options:CreateOption::MayAlreadyExist
+                             transferId:@"t1"
+                                  reply:^(NSDictionary *replyItem, NSUInteger remainingFields, BOOL shouldFetchContent, NSError *error) {
+                                      received = replyItem;
+                                      receivedError = error;
+                                      remaining = remainingFields;
+                                      fetch = shouldFetchContent;
+                                      *done = true;
+                                  }];
+        QTRY_VERIFY(done->load());
+        QVERIFY(!received);
+        QVERIFY(!receivedError);
+        QCOMPARE(static_cast<int>(remaining), 0);
+        QVERIFY(!fetch);
+
+        // a modify always answers its item
+        auto modified = makeFlag();
+        __block NSDictionary *modifiedItem = nil;
+        [proxy() modifyItem:Xpc::toDictionary(sampleItem())
+                baseVersion:@{}
+              changedFields:ItemField::Filename
+                   contents:nil
+                    options:0
+                 transferId:@"t2"
+                      reply:^(NSDictionary *replyItem, NSUInteger, BOOL, NSError *) {
+                          modifiedItem = replyItem;
+                          *modified = true;
+                      }];
+        QTRY_VERIFY(modified->load());
+        QVERIFY(modifiedItem);
     }
 
     void testFileDescriptors()

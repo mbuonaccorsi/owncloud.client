@@ -3,9 +3,13 @@
 
 #import "xpcbackendadapter_mac.h"
 
+#import "OCFileProviderInterfaces.h"
+
 #import <FileProvider/FileProvider.h>
 
-#include <QCoreApplication>
+#include "domaincontroller.h"
+#include "fileproviderhost_mac.h"
+
 #include <QLoggingCategory>
 
 #include <atomic>
@@ -24,6 +28,8 @@ Q_LOGGING_CATEGORY(lcXpcAdapter, "plugins.vfs.mac.xpc", QtInfoMsg)
 
 // fptypes.h and OCFileProviderKeys.h mirror the SDK; both operands are cast to an integer type to avoid -Wenum-compare.
 #define OCFP_ASSERT_SAME(a, b) static_assert(static_cast<qint64>(a) == static_cast<qint64>(b), #a " != " #b)
+
+static_assert(DomainController::protocolVersion == OCFP_PROTOCOL_VERSION, "DomainController::protocolVersion != OCFP_PROTOCOL_VERSION");
 
 #pragma clang diagnostic push
 // AllowsEvicting is deprecated, ModifyItemFailOnConflict and IsImmediateUpload... are newer than the deployment target: only their values are used
@@ -198,27 +204,10 @@ NSError *toNSError(const Error &error)
     if (error.item) {
         userInfo[OCFPErrorItemKey] = toDictionary(*error.item);
     }
+    if (!error.missingId.isEmpty()) {
+        userInfo[OCFPErrorMissingIdentifierKey] = error.missingId.toNSString();
+    }
     return [NSError errorWithDomain:OCFPErrorDomain code:static_cast<NSInteger>(error.code) userInfo:userInfo];
-}
-
-NSXPCInterface *backendInterface()
-{
-    NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(OCFPBackendProtocol)];
-
-    NSSet *items = [NSSet setWithObjects:[NSArray class], [NSDictionary class], [NSString class], [NSNumber class], [NSData class], nil];
-    NSSet *identifiers = [NSSet setWithObjects:[NSArray class], [NSString class], nil];
-
-    [interface setClasses:items forSelector:@selector(enumerateItemsInContainer:page:reply:) argumentIndex:0 ofReply:YES];
-    [interface setClasses:items forSelector:@selector(enumerateChangesInContainer:fromAnchor:limit:reply:) argumentIndex:0 ofReply:YES];
-    [interface setClasses:identifiers forSelector:@selector(enumerateChangesInContainer:fromAnchor:limit:reply:) argumentIndex:1 ofReply:YES];
-    [interface setClasses:identifiers forSelector:@selector(materializedItemsChanged:isLastBatch:reply:) argumentIndex:0 ofReply:NO];
-    [interface setClasses:identifiers forSelector:@selector(performActionWithIdentifier:onItemsWithIdentifiers:reply:) argumentIndex:1 ofReply:NO];
-    return interface;
-}
-
-NSXPCInterface *extensionInterface()
-{
-    return [NSXPCInterface interfaceWithProtocol:@protocol(OCFPExtensionProtocol)];
 }
 
 } // namespace OCC::FileProvider::Xpc
@@ -368,14 +357,6 @@ QStringList stringsFromArray(NSArray *array)
     return strings;
 }
 
-/// Posts call to the Qt main thread. Without an application the call is dropped, and its pending reply answers ServerUnreachable.
-void onMainThread(std::function<void()> call)
-{
-    if (auto *app = QCoreApplication::instance()) {
-        QMetaObject::invokeMethod(app, std::move(call), Qt::QueuedConnection);
-    }
-}
-
 } // namespace
 
 #pragma mark - Adapter
@@ -407,7 +388,8 @@ void onMainThread(std::function<void()> call)
 - (void)post:(std::function<void(BackendService *backend)>)call pending:(Pending)pending
 {
     OCFPBackendAdapter *adapter = self;
-    onMainThread([adapter, call = std::move(call), pending = std::move(pending)] {
+    // dropped without an application, or while it is destroyed: the pending reply then answers ServerUnreachable
+    postToMainThread([adapter, call = std::move(call), pending = std::move(pending)] {
         if (BackendService *backend = [adapter currentBackend]) {
             call(backend);
         } else if (pending) {
@@ -554,6 +536,9 @@ void onMainThread(std::function<void()> call)
                 }
                 if (error) {
                     reply(nil, 0, NO, toNSError(error));
+                } else if (result.id.isEmpty()) {
+                    // "not matched" (mayAlreadyExist): no item and no error; the extension decides whether it accepts that
+                    reply(nil, 0, NO, nil);
                 } else {
                     reply(toDictionary(result), static_cast<NSUInteger>(remainingFields), shouldFetchContent, nil);
                 }

@@ -109,6 +109,11 @@ Vfs::AvailabilityResult VfsMac::availability(const QString &)
     return AvailabilityError::NoSuchItem;
 }
 
+QObject *VfsMac::domainController() const
+{
+    return _controller.data();
+}
+
 void VfsMac::startImpl(const VfsSetupParams &params)
 {
     auto *controller = DomainController::forAccount(params.account);

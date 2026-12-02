@@ -414,6 +414,7 @@ private Q_SLOTS:
         const auto unknown = space.item(QStringLiteral("unknown"));
         QCOMPARE(unknown->calls, 1);
         QCOMPARE(unknown->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(unknown->error.missingId, QStringLiteral("unknown"));
         QVERIFY(space.requests.isEmpty());
     }
 
@@ -540,6 +541,7 @@ private Q_SLOTS:
         space.remote().remove(QStringLiteral("A"));
         const auto outcome = space.enumerate(a);
         QCOMPARE(outcome->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(outcome->error.missingId, a);
         // nothing tombstoned by the listing itself: it may have been a rename
         QVERIFY(space.store.item(a));
         QVERIFY(space.store.item(a1));
@@ -551,6 +553,7 @@ private Q_SLOTS:
 
         // unknown containers
         QCOMPARE(space.enumerate(QStringLiteral("unknown"))->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(space.enumerate(QStringLiteral("unknown"))->error.missingId, QStringLiteral("unknown"));
     }
 
     void testRenamedDirectoryHitByAnEnumerate404()
@@ -1001,6 +1004,8 @@ private Q_SLOTS:
         const auto outcome = space.fetch(a1, fd);
         QCOMPARE(outcome->calls, 1);
         QCOMPARE(outcome->error.code, ErrorCode::NoSuchItem);
+        // the server's 404 names the item fetched
+        QCOMPARE(outcome->error.missingId, a1);
         QVERIFY(outcome->fdClosedAtCompletion);
         QVERIFY(!space.store.item(a1));
         QVERIFY(space.store.item(a1, true)->deleted);
@@ -1008,7 +1013,9 @@ private Q_SLOTS:
 
         // unknown ids and directories: the descriptor is closed too
         const auto [fd2, path2] = space.newDestination();
-        QCOMPARE(space.fetch(QStringLiteral("unknown"), fd2)->error.code, ErrorCode::NoSuchItem);
+        const auto unknown = space.fetch(QStringLiteral("unknown"), fd2);
+        QCOMPARE(unknown->error.code, ErrorCode::NoSuchItem);
+        QCOMPARE(unknown->error.missingId, QStringLiteral("unknown"));
         QVERIFY(isClosed(fd2));
         const auto [fd3, path3] = space.newDestination();
         const auto dir = space.fetch(space.idOf(QStringLiteral("A")), fd3);

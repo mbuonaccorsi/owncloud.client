@@ -332,6 +332,98 @@ private Q_SLOTS:
         QCOMPARE(clashKey(a) == clashKey(b), clash || a == b);
     }
 
+    /** The clash key after the scanner took over ConflictPolicy::clashKey(): NFC, case fold, NFC again.
+     *
+     * The scanner used NFC then case fold (the earlier key). Only names whose folded form is no longer NFC
+     * can differ: nothing else that was distinct clashes now, and everything that clashed still does.
+     */
+    void testClashKeyChangeOnlyMergesFoldedNormalisation_data()
+    {
+        QTest::addColumn<QString>("a");
+        QTest::addColumn<QString>("b");
+        QTest::addColumn<bool>("clash");
+        QTest::addColumn<bool>("clashedBefore");
+
+        // unchanged: every kind of name that was told apart stays apart, and what clashed still clashes
+        QTest::newRow("case") << QStringLiteral("Readme.md") << QStringLiteral("README.md") << true << true;
+        QTest::newRow("NFC/NFD") << QStringLiteral("Café") << QStringLiteral("Café") << true << true;
+        QTest::newRow("composed capital/decomposed small") << QStringLiteral("CAFÉ") << QStringLiteral("café") << true << true;
+        QTest::newRow("accent matters") << QStringLiteral("cafe") << QStringLiteral("café") << false << false;
+        QTest::newRow("other accent") << QStringLiteral("café") << QStringLiteral("cafè") << false << false;
+        QTest::newRow("accent on another letter") << QStringLiteral("éa") << QStringLiteral("eá") << false << false;
+        QTest::newRow("two marks, other order") << QStringLiteral("ạ́") << QStringLiteral("ạ́") << true << true;
+        QTest::newRow("trailing space") << QStringLiteral("a") << QStringLiteral("a ") << false << false;
+        QTest::newRow("dot in the name") << QStringLiteral("a.b") << QStringLiteral("ab") << false << false;
+        QTest::newRow("dotless i") << QStringLiteral("ı") << QStringLiteral("i") << false << false;
+        QTest::newRow("Greek final sigma folds to sigma") << QStringLiteral("ς") << QStringLiteral("σ") << true << true;
+        QTest::newRow("Greek capital/small sigma") << QStringLiteral("Σ") << QStringLiteral("σ") << true << true;
+        QTest::newRow("Kelvin sign") << QStringLiteral("K") << QStringLiteral("k") << true << true;
+        QTest::newRow("different letters") << QStringLiteral("a.txt") << QStringLiteral("b.txt") << false << false;
+        QTest::newRow("CJK") << QStringLiteral("文件") << QStringLiteral("文价") << false << false;
+        QTest::newRow("same name") << QStringLiteral("a") << QStringLiteral("a") << true << true;
+
+        // the cases that change: the folded form of one is composed by the final normalisation to the other
+        QTest::newRow("iota with dialytika and tonos") << QStringLiteral("ΐ") << QStringLiteral("Ϊ́") << true << false;
+        QTest::newRow("iota with dialytika and tonos, in a name") << QStringLiteral("Ϊ́.txt") << QStringLiteral("ΐ.TXT") << true << false;
+    }
+
+    void testClashKeyChangeOnlyMergesFoldedNormalisation()
+    {
+        QFETCH(QString, a);
+        QFETCH(QString, b);
+        QFETCH(bool, clash);
+        QFETCH(bool, clashedBefore);
+        const auto earlierKey = [](const QString &name) { return name.normalized(QString::NormalizationForm_C).toCaseFolded(); };
+        QCOMPARE(earlierKey(a) == earlierKey(b), clashedBefore);
+        QCOMPARE(clashKey(a) == clashKey(b), clash);
+        QCOMPARE(namesClash(a, b), clash && a != b);
+        // the new key is the old one, normalised: the two can only differ where the old one is not NFC
+        QCOMPARE(clashKey(a), earlierKey(a).normalized(QString::NormalizationForm_C));
+        if (clashedBefore != clash) {
+            QVERIFY(!clashedBefore);
+            QVERIFY(earlierKey(a) != earlierKey(a).normalized(QString::NormalizationForm_C) || earlierKey(b) != earlierKey(b).normalized(QString::NormalizationForm_C));
+        }
+        // the key is stable
+        QCOMPARE(clashKey(clashKey(a)), clashKey(a));
+    }
+
+    /** Over every BMP character alone and with a mark: the key differs from the earlier one exactly where that one is not NFC,
+     * and no two names with different earlier keys that are NFC clash now.
+     */
+    void testClashKeyAgainstTheEarlierKeyOverTheBmp()
+    {
+        const auto earlierKey = [](const QString &name) { return name.normalized(QString::NormalizationForm_C).toCaseFolded(); };
+        QHash<QString, QString> byNewKey;
+        int changed = 0;
+        for (char32_t c = 0x20; c < 0x10000; ++c) {
+            if (c >= 0xD800 && c < 0xE000) {
+                continue;
+            }
+            for (const QString &mark : {QString(), QString(QChar(0x0301)), QString(QChar(0x0323))}) {
+                const QString name = QString(QChar(c)) + mark;
+                const QString earlier = earlierKey(name);
+                const QString now = clashKey(name);
+                const bool earlierIsNfc = earlier == earlier.normalized(QString::NormalizationForm_C);
+                if (earlierIsNfc) {
+                    QCOMPARE(now, earlier);
+                } else {
+                    ++changed;
+                    QCOMPARE(now, earlier.normalized(QString::NormalizationForm_C));
+                }
+                // two names with NFC earlier keys that are different never share a new key
+                if (earlierIsNfc) {
+                    const auto it = byNewKey.constFind(now);
+                    if (it != byNewKey.cend()) {
+                        QCOMPARE(earlierKey(it.value()), earlier);
+                    }
+                    byNewKey.insert(now, name);
+                }
+            }
+        }
+        // a handful of characters (Greek with dialytika and tonos, ...), not a wholesale change
+        QVERIFY2(changed > 0 && changed < 100, qPrintable(QString::number(changed)));
+    }
+
     void testWithheldNames()
     {
         const QString nfc = QStringLiteral("Café");

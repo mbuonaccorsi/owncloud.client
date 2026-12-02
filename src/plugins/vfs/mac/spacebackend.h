@@ -29,8 +29,9 @@ class TransferManager;
 
 /** The backend of one Space: the read path (plan §4.2-§4.4) and remote change detection (§4.3).
  *
- * Constructed by DomainController through SpaceServiceFactory, after it wrote the SpaceRow.
- * Serves only the calls routed to it (spaceservice.h). Reads only: writable() stays false,
+ * DomainController's SpaceService unless a SpaceServiceFactory is set; constructed after the
+ * SpaceRow was written. Serves only the calls routed to it (spaceservice.h). A NoSuchItem reply
+ * names the item of the request as missing (Error::missingId). Reads only: writable() stays false,
  * createItem, modifyItem, deleteItem and performAction reply NotPermitted.
  *
  * - start(): a depth-0 listing of the Space root; the root row gets parentId rootContainerId()

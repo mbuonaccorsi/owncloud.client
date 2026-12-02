@@ -6,7 +6,7 @@
 #include "fptypes.h"
 #include "itemconversion.h"
 #include "itemstore.h"
-#include "offlinespaceservice.h"
+#include "spacebackend.h"
 #include "spaceservice.h"
 
 #include "common/version.h"
@@ -200,6 +200,8 @@ public:
         Error actionError;
         /// performAction() completes only on finishActions()
         bool deferAction = false;
+        /// stop() leaves a pending start() pending, as a service that ignores the contract would: finishStart() answers it late
+        bool keepStartOnStop = false;
     };
 
     FakeSpaceService(const SpaceRow &row, ItemStore *store, const Config &config, QObject *parent)
@@ -253,6 +255,9 @@ public:
     {
         calls.append(QStringLiteral("stop"));
         // the contract: a pending start() completes with ServerUnreachable
+        if (config.keepStartOnStop) {
+            return;
+        }
         if (auto completion = std::exchange(pendingStart, {})) {
             completion({ErrorCode::ServerUnreachable, QStringLiteral("stopped"), {}}, {});
         }
@@ -593,7 +598,7 @@ private Q_SLOTS:
         QCOMPARE(_host->count(QStringLiteral("connectBackend()")), 1);
     }
 
-    void testAttachesAreServedOneAtATime()
+    void testAttachDoesNotWaitForTheStart()
     {
         auto accountState = createDummyAccount();
         Account *account = accountState->account();
@@ -607,13 +612,23 @@ private Q_SLOTS:
                 order.append(spaceId);
             });
         }
-        // b waits for a's start
-        QCOMPARE(_servicesCreated, QStringList({QStringLiteral("space-a")}));
-        QVERIFY(order.isEmpty());
-
-        service(QStringLiteral("space-a"))->finishStart();
+        // both attached, in order, while a's start() still runs
         QCOMPARE(order, QStringList({QStringLiteral("space-a"), QStringLiteral("space-b")}));
         QCOMPARE(_servicesCreated, order);
+        QCOMPARE(service(QStringLiteral("space-a"))->calls, QStringList({QStringLiteral("start")}));
+        QCOMPARE(service(QStringLiteral("space-a"))->scans, 0);
+        QCOMPARE(service(QStringLiteral("space-b"))->scans, 1);
+
+        // nothing is routed to a before its start succeeded
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), rootA, QStringLiteral("f"))) > 0);
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(service(QStringLiteral("space-a"))->calls, QStringList({QStringLiteral("start")}));
+
+        service(QStringLiteral("space-a"))->finishStart();
+        QCOMPARE(service(QStringLiteral("space-a"))->scans, 1);
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+        QCOMPARE(service(QStringLiteral("space-a"))->calls, QStringList({QStringLiteral("start"), QStringLiteral("item(a-file)")}));
     }
 
     void testAddDomainFailureFailsQueuedAttaches()
@@ -723,6 +738,23 @@ private Q_SLOTS:
         // written before the service was created
         QCOMPARE(controller->store()->space(QStringLiteral("space-b"))->folderName, QStringLiteral("Personal (2)"));
         QCOMPARE(service(QStringLiteral("space-b"))->row.folderName, QStringLiteral("Personal (2)"));
+    }
+
+    /// The folder names clash by the same key as the items: names equal after folding and normalising again get a number.
+    void testFolderNamesClashAfterFolding()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+
+        const QString composed = QStringLiteral("ΐ");
+        const QString capital = QStringLiteral("Ϊ́");
+        QCOMPARE(attach(controller, account, QStringLiteral("space-a"), composed)->root, rootPath + QStringLiteral("/") + composed + QStringLiteral("/"));
+        QCOMPARE(attach(controller, account, QStringLiteral("space-b"), capital)->root, rootPath + QStringLiteral("/") + capital + QStringLiteral(" (2)/"));
+        // a name that only looks alike stays as it is
+        QCOMPARE(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("ί"))->root,
+            rootPath + QStringLiteral("/ί/"));
+        QCOMPARE(controller->store()->space(QStringLiteral("space-b"))->folderName, capital + QStringLiteral(" (2)"));
     }
 
     void testFolderNameIsStable()
@@ -908,16 +940,16 @@ private Q_SLOTS:
         QVERIFY(kept->ok());
         QCOMPARE(_servicesCreated, QStringList({QStringLiteral("space-c")}));
 
-        // while its service starts: the service is stopped and the attach fails
+        // attached while its service starts: detaching stops it, its start() answering ServerUnreachable is ignored
         _serviceConfigs[QStringLiteral("space-d")].deferStart = true;
         auto starting = attach(controller, account, QStringLiteral("space-d"), QStringLiteral("D"));
         QPointer<FakeSpaceService> space = service(QStringLiteral("space-d"));
         QVERIFY(space);
-        QVERIFY(!starting->done());
+        QVERIFY(starting->ok());
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
         controller->detachSpace(QStringLiteral("space-d"));
         QCOMPARE(space->calls, QStringList({QStringLiteral("start"), QStringLiteral("stop")}));
-        QCOMPARE(starting->calls, 1);
-        QVERIFY(!starting->error.isEmpty());
+        QCOMPARE(states.count(), 0);
         processDeferredDeletes();
         QVERIFY(!space);
         // the stored root rows are listed, attached or not; a and b never stored theirs
@@ -929,24 +961,416 @@ private Q_SLOTS:
         QCOMPARE(roots.at(1).id, FakeSpaceService::rootId(QStringLiteral("space-d")));
     }
 
-    void testStartFailure()
+    void testStartFailureIsRetried()
     {
         auto accountState = createDummyAccount();
         Account *account = accountState->account();
         DomainController *controller = DomainController::forAccount(account);
+        QCOMPARE(controller->startRetryInterval(), std::chrono::milliseconds(30000));
         _serviceConfigs[QStringLiteral("space-a")].startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
 
+        // the server can't be reached: the attach succeeds all the same, the Space is offline
         auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
-        QCOMPARE(result->calls, 1);
-        QCOMPARE(result->error, QStringLiteral("offline"));
+        QVERIFY(result->ok());
+        QCOMPARE(result->root, rootPath + QStringLiteral("/A/"));
         QPointer<FakeSpaceService> space = service(QStringLiteral("space-a"));
         processDeferredDeletes();
-        QVERIFY(!space);
-        // the folder name stays reserved
+        QVERIFY(space);
+        QCOMPARE(states.count(), 1);
+        QCOMPARE(states.first().at(0).toString(), QStringLiteral("space-a"));
+        QCOMPARE(states.first().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Offline);
+        QCOMPARE(states.first().at(2).toString(), QStringLiteral("offline"));
+        QCOMPARE(space->scans, 0);
         QCOMPARE(controller->store()->space(QStringLiteral("space-a"))->folderName, QStringLiteral("A"));
+        // requests into it are unreachable, for the system to retry
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), rootA, QStringLiteral("f"))) > 0);
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(space->calls.count(QStringLiteral("start")), 1);
 
-        _serviceConfigs[QStringLiteral("space-a")] = {};
+        // the host comes back online: tried again (and failing again, still offline)
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        QCOMPARE(space->calls.count(QStringLiteral("start")), 1);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(space->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(states.count(), 2);
+        QCOMPARE(states.last().at(1).value<Vfs::BackendState>(), Vfs::BackendState::Offline);
+
+        // the timer, while it keeps failing: signed out of the server is offline too, any other error is an error
+        const auto lastState = [&] { return states.last().at(1).value<Vfs::BackendState>(); };
+        const auto lastMessage = [&] { return states.last().at(2).toString(); };
+        space->config.startError = {ErrorCode::NotAuthenticated, QStringLiteral("who are you"), {}};
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        QTRY_COMPARE(lastMessage(), QStringLiteral("who are you"));
+        QCOMPARE(lastState(), Vfs::BackendState::Offline);
+        space->config.startError = {ErrorCode::CannotSynchronize, QStringLiteral("broken"), {}};
+        QTRY_COMPARE(lastState(), Vfs::BackendState::Error);
+        QCOMPARE(lastMessage(), QStringLiteral("broken"));
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(space->scans, 0);
+
+        // it works at last: scanned, routed, and the Space reports idle
+        space->config.startError = {};
+        QTRY_COMPARE(lastState(), Vfs::BackendState::Idle);
+        QCOMPARE(space->scans, 1);
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+        // and no more attempts
+        const auto startsBefore = space->calls.count(QStringLiteral("start"));
+        const auto statesBefore = states.count();
+        QTest::qWait(100);
+        QCOMPARE(space->calls.count(QStringLiteral("start")), startsBefore);
+        QCOMPARE(states.count(), statesBefore);
+    }
+
+    void testStartWaitsForTheHost()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+
+        // offline before the attach: no start() that could only fail, and nothing reported
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
         QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        QVERIFY(a->calls.isEmpty());
+        QCOMPARE(states.count(), 0);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Paused);
+        QVERIFY(a->calls.isEmpty());
+
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+        QCOMPARE(a->scans, 1);
+        QCOMPARE(states.count(), 0);
+    }
+
+    void testSpaceChangedRetriesTheStart()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"1\"")}}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-a")));
+
+        DomainController *controller = DomainController::forAccount(account);
+        _serviceConfigs[QStringLiteral("space-a")].startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 1);
+        a->config.startError = {};
+
+        // the server reports the Space again: started, then scanned
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"2\"")}}));
+        QSignalSpy changed(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(changed.size(), 1);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(a->scans, 1);
+    }
+
+    /// Nothing starts a Space again while its start() runs: the host coming back online, the server announcing the Space, the retry timer.
+    void testNoSecondStartWhileStarting()
+    {
+        auto accountState = createDummyAccountWithFileSupport({});
+        Account *account = accountState->account();
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"1\"")}}));
+        Q_EMIT account->credentialsFetched();
+        QTRY_VERIFY(account->spacesManager()->space(QStringLiteral("space-a")));
+        DomainController *controller = DomainController::forAccount(account);
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+        // the first start fails, the timer starts the second, which waits
+        _serviceConfigs[QStringLiteral("space-a")].startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        a->config.startError = {};
+        a->config.deferStart = true;
+        QTRY_COMPARE(a->calls.count(QStringLiteral("start")), 2);
+
+        // while it waits
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
+        controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
+        QVERIFY(serveDrives(account, {{QStringLiteral("space-a"), QStringLiteral("\"2\"")}}));
+        QSignalSpy changed(account->spacesManager(), &GraphApi::SpacesManager::spaceChanged);
+        Q_EMIT account->credentialsFetched();
+        QTRY_COMPARE(changed.size(), 1);
+        QTest::qWait(50);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+        QCOMPARE(a->scans, 0);
+
+        // it ends once
+        a->finishStart();
+        QCOMPARE(a->scans, 1);
+        QTest::qWait(50);
+        QCOMPARE(a->calls.count(QStringLiteral("start")), 2);
+    }
+
+    /** A start() that completes after the Space was detached, removed, shut down with the app, or attached again.
+     *
+     * A SpaceService answers a pending start() from stop() (ServerUnreachable) and nothing afterwards, but the
+     * controller does not rely on it: the late answer, a success or a failure, changes nothing and starts no retry.
+     */
+    void testLateStartCompletionIsIgnored_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<int>("errorCode");
+        for (const QString &scenario : {QStringLiteral("detach"), QStringLiteral("remove"), QStringLiteral("quit"), QStringLiteral("reattach")}) {
+            QTest::addRow("%s, succeeds", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::None);
+            QTest::addRow("%s, offline", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::ServerUnreachable);
+            QTest::addRow("%s, error", qPrintable(scenario)) << scenario << static_cast<int>(ErrorCode::CannotSynchronize);
+        }
+    }
+
+    void testLateStartCompletionIsIgnored()
+    {
+        QFETCH(QString, scenario);
+        QFETCH(int, errorCode);
+        const QString spaceA = QStringLiteral("space-a");
+
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        QPointer<DomainController> controller = DomainController::forAccount(account);
+        auto &config = _serviceConfigs[spaceA];
+        config.deferStart = true;
+        config.keepStartOnStop = true;
+        // a stopped service writes nothing
+        config.storeRoot = false;
+        QSignalSpy states(controller, &DomainController::spaceStateChanged);
+        QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+        QPointer<FakeSpaceService> old = service(spaceA);
+        QPointer<FakeHost> host = _host;
+        QVERIFY(old);
+        QCOMPARE(old->calls, QStringList({QStringLiteral("start")}));
+        // a retry would show within the wait below
+        controller->setStartRetryInterval(std::chrono::milliseconds(10));
+
+        if (scenario == QLatin1String("detach")) {
+            controller->detachSpace(spaceA);
+        } else if (scenario == QLatin1String("remove")) {
+            controller->removeSpace(spaceA, {});
+        } else if (scenario == QLatin1String("quit")) {
+            QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit"));
+        } else {
+            controller->detachSpace(spaceA);
+            // the second service starts at once
+            config.deferStart = false;
+            config.keepStartOnStop = false;
+            QVERIFY(attach(controller, account, spaceA, QStringLiteral("A"))->ok());
+            QVERIFY(service(spaceA) != old.data());
+        }
+        QCOMPARE(old->calls, QStringList({QStringLiteral("start"), QStringLiteral("stop")}));
+        const QStringList hostCalls = host->calls;
+        const int created = _servicesCreated.size();
+
+        old->config.startError = errorCode == static_cast<int>(ErrorCode::None) ? Error() : Error{static_cast<ErrorCode>(errorCode), QStringLiteral("late"), {}};
+        old->finishStart();
+        // nothing scanned, signalled or started again by the answer itself
+        QCOMPARE(old->scans, 0);
+        QCOMPARE(old->calls.count(QStringLiteral("start")), 1);
+        QCOMPARE(host->calls, hostCalls);
+        QVERIFY(states.isEmpty());
+        // longer than several retry intervals (the deleted services and the host are gone after it)
+        QTest::qWait(80);
+        QVERIFY(states.isEmpty());
+        QCOMPARE(_servicesCreated.size(), created);
+
+        if (scenario == QLatin1String("remove")) {
+            QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
+        } else {
+            QVERIFY(QFileInfo::exists(itemsDbPath(account)));
+        }
+        if (scenario == QLatin1String("detach")) {
+            QVERIFY(controller->store()->space(spaceA));
+        }
+        if (scenario == QLatin1String("reattach")) {
+            // the new service is the Space's: started once, scanned once, routed to, never reported failing
+            FakeSpaceService *current = service(spaceA);
+            QCOMPARE(current->calls.count(QStringLiteral("start")), 1);
+            QCOMPARE(current->scans, 1);
+            QVERIFY(controller->store()->upsert(storedItem(QStringLiteral("a-file"), spaceA, QStringLiteral("root-parent"), QStringLiteral("f"))) > 0);
+            QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+            QCOMPARE(current->calls.last(), QStringLiteral("item(a-file)"));
+        }
+    }
+
+    /// Every kind of request into a Space whose start() is still running: ServerUnreachable, descriptors closed, nothing reaches the service.
+    void testRoutesIntoAStartingSpace()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        _serviceConfigs[QStringLiteral("space-a")].deferStart = true;
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        QVERIFY(attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"))->ok());
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        FakeSpaceService *b = service(QStringLiteral("space-b"));
+        ItemStore *store = controller->store();
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-dir"), QStringLiteral("space-a"), FakeSpaceService::rootId(QStringLiteral("space-a")), QStringLiteral("dir"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("file"))) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("b-file"), QStringLiteral("space-b"), FakeSpaceService::rootId(QStringLiteral("space-b")), QStringLiteral("file"))) > 0);
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+        b->calls.clear();
+
+        // each call type; the result is the error, and the descriptor handed in is closed
+        const auto list = [&](const QString &container) {
+            Error error;
+            QByteArray next;
+            listContainer(controller, container, {}, &error, &next);
+            return error;
+        };
+        const auto fetch = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            const int fd = makeDescriptor();
+            controller->fetchContents(id, {}, fd, QStringLiteral("t1"), [&](const Error &error, const Item &) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto create = [&](const QString &parentId) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            Item itemTemplate;
+            itemTemplate.id = QStringLiteral("new");
+            itemTemplate.parentId = parentId;
+            itemTemplate.name = QStringLiteral("new.txt");
+            const int fd = makeDescriptor();
+            controller->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("t2"),
+                [&](const Error &error, const Item &, quint64, bool) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto modify = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            Item item;
+            item.id = id;
+            item.name = QStringLiteral("renamed");
+            const int fd = makeDescriptor();
+            controller->modifyItem(item, {}, ItemField::Filename | ItemField::Contents, fd, 0, QStringLiteral("t3"),
+                [&](const Error &error, const Item &, quint64, bool) { result = error; });
+            [&] { QVERIFY(!isOpen(fd)); }();
+            return result;
+        };
+        const auto remove = [&](const QString &id) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            controller->deleteItem(id, {}, 0, [&](const Error &error) { result = error; });
+            return result;
+        };
+        const auto action = [&](const QStringList &ids) {
+            Error result{ErrorCode::Unsupported, QStringLiteral("not called"), {}};
+            controller->performAction(QStringLiteral("act"), ids, [&](const Error &error) { result = error; });
+            return result;
+        };
+
+        QCOMPARE(itemError(controller, QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(list(QStringLiteral("a-dir")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(fetch(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(create(QStringLiteral("a-dir")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(modify(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(remove(QStringLiteral("a-file")).code, ErrorCode::ServerUnreachable);
+        QCOMPARE(action({QStringLiteral("a-file")}).code, ErrorCode::ServerUnreachable);
+        // an action over both Spaces fails as a whole before any Space is called
+        QCOMPARE(action({QStringLiteral("b-file"), QStringLiteral("a-file")}).code, ErrorCode::ServerUnreachable);
+        QVERIFY(b->calls.isEmpty());
+        // the Space is known, so it is not a missing item
+        QVERIFY(itemError(controller, QStringLiteral("a-file")).missingId.isEmpty());
+        // another Space is served meanwhile
+        QVERIFY(!itemError(controller, QStringLiteral("b-file")));
+        // only the transfer cancellation reaches the service (a transfer may have begun with an earlier start)
+        controller->cancelTransfer(QStringLiteral("t9"));
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start"), QStringLiteral("cancel(t9)")}));
+        a->calls.clear();
+
+        // started: each is answered by the Space
+        a->finishStart();
+        QVERIFY(!itemError(controller, QStringLiteral("a-file")));
+        QVERIFY(!list(QStringLiteral("a-dir")));
+        QVERIFY(!fetch(QStringLiteral("a-file")));
+        QVERIFY(!create(QStringLiteral("a-dir")));
+        QVERIFY(!modify(QStringLiteral("a-file")));
+        QVERIFY(!remove(QStringLiteral("a-file")));
+        QVERIFY(!action({QStringLiteral("a-file")}));
+        QCOMPARE(a->calls,
+            QStringList({QStringLiteral("item(a-file)"), QStringLiteral("enumerate(a-dir, )"), QStringLiteral("fetch(a-file, t1)"),
+                QStringLiteral("create(a-dir, new.txt)"), QStringLiteral("modify(a-file, )"), QStringLiteral("delete(a-file)"),
+                QStringLiteral("action(act: a-file)")}));
+    }
+
+    /// NoSuchItem names the item the system should drop: the item of the request, or the new parent of a create or move.
+    void testNoSuchItemNamesTheMissingItem()
+    {
+        auto accountState = createDummyAccount();
+        Account *account = accountState->account();
+        DomainController *controller = DomainController::forAccount(account);
+        QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
+        ItemStore *store = controller->store();
+        const QString rootA = FakeSpaceService::rootId(QStringLiteral("space-a"));
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-dir"), QStringLiteral("space-a"), rootA, QStringLiteral("dir"), true)) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-file"), QStringLiteral("space-a"), QStringLiteral("a-dir"), QStringLiteral("file"))) > 0);
+        QVERIFY(store->upsert(storedItem(QStringLiteral("a-gone"), QStringLiteral("space-a"), rootA, QStringLiteral("gone"))) > 0);
+        QVERIFY(store->tombstone(QStringLiteral("a-gone")) > 0);
+        FakeSpaceService *a = service(QStringLiteral("space-a"));
+        a->calls.clear();
+
+        // each unknown or deleted id is its own missing item
+        for (const QString &missing : {QStringLiteral("unknown"), QStringLiteral("a-gone")}) {
+            QCOMPARE(itemError(controller, missing).code, ErrorCode::NoSuchItem);
+            QCOMPARE(itemError(controller, missing).missingId, missing);
+
+            Error error;
+            QByteArray next;
+            listContainer(controller, missing, {}, &error, &next);
+            QCOMPARE(error.code, ErrorCode::NoSuchItem);
+            QCOMPARE(error.missingId, missing);
+
+            Error result;
+            int fd = makeDescriptor();
+            controller->fetchContents(missing, {}, fd, QStringLiteral("t"), [&](const Error &e, const Item &) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+
+            result = {};
+            controller->deleteItem(missing, {}, 0, [&](const Error &e) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // an action names the first id that is missing
+            result = {};
+            controller->performAction(QStringLiteral("act"), {QStringLiteral("a-file"), missing}, [&](const Error &e) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // a modify names the item, unless the move's new parent is the missing one
+            Item item;
+            item.id = missing;
+            item.parentId = QStringLiteral("a-dir");
+            fd = makeDescriptor();
+            result = {};
+            controller->modifyItem(item, {}, ItemField::Filename, fd, 0, QStringLiteral("t"), [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+
+            item.id = QStringLiteral("a-file");
+            item.parentId = missing;
+            result = {};
+            controller->modifyItem(item, {}, ItemField::ParentItemIdentifier, -1, 0, QStringLiteral("t"),
+                [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+
+            // a create names the parent
+            Item itemTemplate;
+            itemTemplate.id = QStringLiteral("new");
+            itemTemplate.parentId = missing;
+            itemTemplate.name = QStringLiteral("new.txt");
+            fd = makeDescriptor();
+            result = {};
+            controller->createItem(itemTemplate, ItemField::Contents, fd, 0, QStringLiteral("t"),
+                [&](const Error &e, const Item &, quint64, bool) { result = e; });
+            QCOMPARE(result.code, ErrorCode::NoSuchItem);
+            QCOMPARE(result.missingId, missing);
+            QVERIFY(!isOpen(fd));
+        }
+        QVERIFY(a->calls.isEmpty());
     }
 
     void testHello()
@@ -973,7 +1397,15 @@ private Q_SLOTS:
         QCOMPARE(version, appVersion);
         QCOMPARE(_host->calls.filter(QStringLiteral("requestExtensionTermination")).size(), 0);
 
+        // a newer extension is refused and left running: asked to exit, the system would only start it again
         controller->hello(DomainController::protocolVersion + 1, domainId, reply);
+        QVERIFY(!error);
+        QVERIFY(!ok);
+        QCOMPARE(version, appVersion);
+        QCOMPARE(_host->calls.filter(QStringLiteral("requestExtensionTermination")).size(), 0);
+
+        // an older one is also asked to exit
+        controller->hello(DomainController::protocolVersion - 1, domainId, reply);
         QVERIFY(!error);
         QVERIFY(!ok);
         QCOMPARE(version, appVersion);
@@ -1062,9 +1494,9 @@ private Q_SLOTS:
         _serviceConfigs[QStringLiteral("space-b")].deferStart = true;
         const int signalsBefore = _host->workingSetSignals();
 
-        // b's start() has stored its root row but not completed
+        // b's start() has stored its root row but not completed; the attach did
         auto starting = attach(controller, account, QStringLiteral("space-b"), QStringLiteral("B"));
-        QVERIFY(!starting->done());
+        QVERIFY(starting->ok());
         const QString rootB = FakeSpaceService::rootId(QStringLiteral("space-b"));
         Error error;
         QByteArray next;
@@ -1078,8 +1510,8 @@ private Q_SLOTS:
         QCOMPARE(service(QStringLiteral("space-b"))->calls, QStringList({QStringLiteral("start")}));
 
         // the new root row is announced once, when the start completes
+        QCOMPARE(_host->workingSetSignals(), signalsBefore);
         service(QStringLiteral("space-b"))->finishStart();
-        QVERIFY(starting->ok());
         QCOMPARE(_host->workingSetSignals(), signalsBefore + 1);
         listContainer(controller, rootB, {}, &error, &next);
         QVERIFY(!error);
@@ -1092,10 +1524,9 @@ private Q_SLOTS:
 
         // a start that stored its root row and then failed still announces it
         _serviceConfigs[QStringLiteral("space-c")].deferStart = true;
-        auto failing = attach(controller, account, QStringLiteral("space-c"), QStringLiteral("C"));
+        QVERIFY(attach(controller, account, QStringLiteral("space-c"), QStringLiteral("C"))->ok());
         service(QStringLiteral("space-c"))->config.startError = {ErrorCode::ServerUnreachable, QStringLiteral("offline"), {}};
         service(QStringLiteral("space-c"))->finishStart();
-        QCOMPARE(failing->error, QStringLiteral("offline"));
         QCOMPARE(_host->workingSetSignals(), signalsBefore + 2);
     }
 
@@ -1167,7 +1598,10 @@ private Q_SLOTS:
         QVERIFY(!create(QStringLiteral("a-dir")));
         QCOMPARE(a->calls, QStringList({QStringLiteral("create(a-dir, new.txt)")}));
         QCOMPARE(create(rootContainerId()).code, ErrorCode::NotPermitted);
-        QCOMPARE(create(QStringLiteral("unknown")).code, ErrorCode::NoSuchItem);
+        // the missing item is the parent
+        const Error unknownParent = create(QStringLiteral("unknown"));
+        QCOMPARE(unknownParent.code, ErrorCode::NoSuchItem);
+        QCOMPARE(unknownParent.missingId, QStringLiteral("unknown"));
         QCOMPARE(a->calls.size(), 1);
         QVERIFY(b->calls.isEmpty());
         a->calls.clear();
@@ -1185,14 +1619,20 @@ private Q_SLOTS:
         QCOMPARE(modify(QStringLiteral("a-file"), rootB, ItemField::ParentItemIdentifier).code, ErrorCode::CannotSynchronize);
         QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("b-file"), ItemField::ParentItemIdentifier).code, ErrorCode::CannotSynchronize);
         QCOMPARE(modify(QStringLiteral("a-file"), rootContainerId(), ItemField::ParentItemIdentifier).code, ErrorCode::NotPermitted);
-        QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("unknown"), ItemField::ParentItemIdentifier).code, ErrorCode::NoSuchItem);
-        QCOMPARE(modify(QStringLiteral("unknown"), rootA, ItemField::Filename).code, ErrorCode::NoSuchItem);
+        // a move to a missing parent names the parent, not the item moved
+        const Error unknownNewParent = modify(QStringLiteral("a-file"), QStringLiteral("unknown-parent"), ItemField::ParentItemIdentifier);
+        QCOMPARE(unknownNewParent.code, ErrorCode::NoSuchItem);
+        QCOMPARE(unknownNewParent.missingId, QStringLiteral("unknown-parent"));
+        const Error unknownItem = modify(QStringLiteral("unknown"), QStringLiteral("unknown-parent"), ItemField::ParentItemIdentifier);
+        QCOMPARE(unknownItem.code, ErrorCode::NoSuchItem);
+        QCOMPARE(unknownItem.missingId, QStringLiteral("unknown"));
         QCOMPARE(modify(rootContainerId(), rootContainerId(), ItemField::Filename).code, ErrorCode::NotPermitted);
         QVERIFY(a->calls.isEmpty());
         QVERIFY(b->calls.isEmpty());
 
         // unknown ids
         QCOMPARE(itemError(controller, QStringLiteral("unknown")).code, ErrorCode::NoSuchItem);
+        QCOMPARE(itemError(controller, QStringLiteral("unknown")).missingId, QStringLiteral("unknown"));
         QCOMPARE(itemError(controller, workingSetId()).code, ErrorCode::NoSuchItem);
         listContainer(controller, QStringLiteral("unknown"), {}, &error, &next);
         QCOMPARE(error.code, ErrorCode::NoSuchItem);
@@ -1211,6 +1651,10 @@ private Q_SLOTS:
         // tombstoned rows are unknown
         QVERIFY(store->tombstone(QStringLiteral("b-file")) > 0);
         QCOMPARE(itemError(controller, QStringLiteral("b-file")).code, ErrorCode::NoSuchItem);
+        QCOMPARE(itemError(controller, QStringLiteral("b-file")).missingId, QStringLiteral("b-file"));
+        // a create or move into a deleted folder names the folder
+        QCOMPARE(create(QStringLiteral("b-file")).missingId, QStringLiteral("b-file"));
+        QCOMPARE(modify(QStringLiteral("a-file"), QStringLiteral("b-file"), ItemField::ParentItemIdentifier).missingId, QStringLiteral("b-file"));
         QVERIFY(a->calls.isEmpty());
         QVERIFY(b->calls.isEmpty());
 
@@ -1550,15 +1994,19 @@ private Q_SLOTS:
         Account *account = accountState->account();
         DomainController *controller = DomainController::forAccount(account);
 
-        // pushed before the attach: given to the new service
+        // pushed before the attach: given to the new service, which starts when the host is back
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Offline);
         QVERIFY(attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"))->ok());
         FakeSpaceService *a = service(QStringLiteral("space-a"));
         QCOMPARE(a->hostStates, QList<Vfs::HostState>({Vfs::HostState::Offline}));
+        QVERIFY(a->calls.isEmpty());
         _host->calls.clear();
 
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
         QCOMPARE(a->hostStates.last(), Vfs::HostState::Online);
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
+        // (the start announced the Space's new root row)
+        _host->calls.removeAll(QStringLiteral("signalEnumerator(%1)").arg(workingSetId()));
         QCOMPARE(_host->calls,
             QStringList({QStringLiteral("reconnectDomain()"), QStringLiteral("signalErrorResolved(%1)").arg(static_cast<int>(ErrorCode::ServerUnreachable))}));
 
@@ -1572,6 +2020,8 @@ private Q_SLOTS:
         controller->setHostState(QStringLiteral("space-a"), Vfs::HostState::Online);
         QCOMPARE(_host->count(QStringLiteral("reconnectDomain()")), 2);
         QCOMPARE(a->hostStates.size(), 6);
+        // started once
+        QCOMPARE(a->calls, QStringList({QStringLiteral("start")}));
     }
 
     void testSpaceStateAndScanTriggers()
@@ -1618,53 +2068,52 @@ private Q_SLOTS:
         QCOMPARE(states.size(), 1);
     }
 
-    void testOfflineSpaceServiceByDefault()
+    void testSpaceBackendByDefault()
     {
         DomainController::setSpaceServiceFactory({});
-        auto accountState = createDummyAccount();
+        FileInfo remote;
+        remote.mkdir(QStringLiteral("docs"));
+        remote.insert(QStringLiteral("readme.txt"), quint64(12));
+        auto accountState = createDummyAccountWithFileSupport(remote);
         Account *account = accountState->account();
         DomainController *controller = DomainController::forAccount(account);
 
-        auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("Personal"));
+        VfsSetupParams params(account, account->davUrl(), nullptr);
+        params.spaceId = QStringLiteral("space-a");
+        params.folderDisplayName = QStringLiteral("Personal");
+        auto result = std::make_shared<AttachResult>();
+        controller->attachSpace(params, [result](const QString &error, const QString &root) {
+            ++result->calls;
+            result->error = error;
+            result->root = root;
+        });
+        // attached before the server answered
         QVERIFY(result->ok());
         QCOMPARE(result->root, rootPath + QStringLiteral("/Personal/"));
         QVERIFY(_servicesCreated.isEmpty());
+        QVERIFY(controller->findChild<SpaceBackend *>());
 
-        // its root isn't stored: not listed, and its id is unknown
+        // its start() stores the Space's root, then its listing serves the folder
         Error error;
         QByteArray next;
-        QVERIFY(listContainer(controller, rootContainerId(), {}, &error, &next).isEmpty());
-        QVERIFY(!error);
-        QCOMPARE(itemError(controller, OfflineSpaceService::rootItemId(QStringLiteral("space-a"))).code, ErrorCode::NoSuchItem);
-        // it writes nothing
-        QVERIFY(controller->store()->workingSet({}, -1).isEmpty());
-        QCOMPARE(controller->store()->space(QStringLiteral("space-a"))->folderName, QStringLiteral("Personal"));
-        QVERIFY(controller->store()->space(QStringLiteral("space-a"))->rootItemId.isEmpty());
-
-        // the service itself
-        SpaceRow row;
-        row.spaceId = QStringLiteral("space-x");
-        row.folderName = QStringLiteral("Offline");
-        OfflineSpaceService offline(row, nullptr);
-        Item root;
-        offline.start([&](const Error &e, const Item &item) {
-            error = e;
-            root = item;
-        });
-        QVERIFY(!error);
-        QCOMPARE(root.id, QStringLiteral("offline:space-x"));
+        QTRY_COMPARE(listContainer(controller, rootContainerId(), {}, &error, &next).size(), 1);
+        const Item root = listContainer(controller, rootContainerId(), {}, &error, &next).first();
+        QCOMPARE(root.name, QStringLiteral("Personal"));
         QCOMPARE(root.parentId, rootContainerId());
-        QCOMPARE(root.name, QStringLiteral("Offline"));
-        QVERIFY(root.isDir);
-        QCOMPARE(root.caps, FileProvider::Capabilities(Capability::AllowsReading | Capability::AllowsContentEnumerating));
-        offline.itemForIdentifier(root.id, [&](const Error &e, const Item &) { error = e; });
-        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
-        offline.enumerateItems(root.id, {}, [&](const Error &e, const QList<Item> &, const QByteArray &) { error = e; });
-        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
-        const int fd = makeDescriptor();
-        offline.fetchContents(root.id, {}, fd, QStringLiteral("t"), [&](const Error &e, const Item &) { error = e; });
-        QCOMPARE(error.code, ErrorCode::ServerUnreachable);
-        QVERIFY(!isOpen(fd));
+        QCOMPARE(controller->store()->space(QStringLiteral("space-a"))->rootItemId, root.id);
+        bool listed = false;
+        controller->enumerateItems(root.id, {}, [&](const Error &e, const QList<Item> &items, const QByteArray &) {
+            listed = true;
+            error = e;
+            QStringList names;
+            for (const auto &item : items) {
+                names.append(item.name);
+            }
+            names.sort();
+            QCOMPARE(names, QStringList({QStringLiteral("docs"), QStringLiteral("readme.txt")}));
+        });
+        QTRY_VERIFY(listed);
+        QVERIFY(!error);
     }
 
     void testStartReconnectsTheDomain()
@@ -1721,10 +2170,10 @@ private Q_SLOTS:
         _serviceConfigs[QStringLiteral("space-a")].deferStart = true;
 
         auto result = attach(controller, account, QStringLiteral("space-a"), QStringLiteral("A"));
-        QVERIFY(!result->done());
+        QVERIFY(result->ok());
+        QPointer<FakeSpaceService> space = service(QStringLiteral("space-a"));
         controller->removeSpace(QStringLiteral("space-a"), {});
-        QCOMPARE(result->calls, 1);
-        QVERIFY(!result->error.isEmpty());
+        QCOMPARE(space->calls, QStringList({QStringLiteral("start"), QStringLiteral("stop")}));
         QCOMPARE(_host->count(QStringLiteral("removeDomain(PreserveDirtyUserData)")), 1);
         QVERIFY(!QFileInfo::exists(itemsDbPath(account)));
         processDeferredDeletes();

@@ -31,9 +31,19 @@ void closeDescriptor(int fd)
     }
 }
 
+/// NoSuchItem naming id as the missing item (the system deletes the item named).
 Error noSuchItem(const QString &id)
 {
-    return {ErrorCode::NoSuchItem, SpaceBackend::tr("The item %1 does not exist").arg(id), {}};
+    return {ErrorCode::NoSuchItem, SpaceBackend::tr("The item %1 does not exist").arg(id), {}, id};
+}
+
+/// error, naming id as the missing item when it is NoSuchItem (e.g. a 404 from the server).
+Error naming(Error error, const QString &id)
+{
+    if (error.code == ErrorCode::NoSuchItem && error.missingId.isEmpty()) {
+        error.missingId = id;
+    }
+    return error;
 }
 
 Error notPermitted()
@@ -427,7 +437,7 @@ void SpaceBackend::enumerateItems(const QString &containerId, const QByteArray &
                     // maybe renamed or moved rather than deleted: a scan decides, nothing is tombstoned here
                     requestScan();
                 }
-                completion(error, {}, {});
+                completion(naming(error, containerId), {}, {});
                 return;
             }
             if (self.id != containerId) {
@@ -528,7 +538,7 @@ void SpaceBackend::onDownloaded(
         if (error.code == ErrorCode::NoSuchItem) {
             forget(id);
         }
-        completion(error, {});
+        completion(naming(error, id), {});
         return;
     }
     const auto row = _store->item(id);
@@ -556,7 +566,7 @@ void SpaceBackend::onDownloaded(
             }
             if (error.code == ErrorCode::NoSuchItem) {
                 forget(id);
-                completion(error, {});
+                completion(naming(error, id), {});
                 return;
             }
             const auto row = _store->item(id);

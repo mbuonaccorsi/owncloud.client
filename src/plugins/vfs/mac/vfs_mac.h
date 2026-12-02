@@ -25,7 +25,9 @@ namespace FileProvider {
  *
  * start() attaches the folder's Space to the account's DomainController,
  * stop() detaches it and unregisterFolder() removes it. Nothing is emitted
- * for a start that stop() overtook.
+ * for a start that stop() overtook. started() needs no server: the Space
+ * connects in the background and reports Offline through backendStateChanged()
+ * while it can't.
  */
 class VfsMac : public Vfs
 {
@@ -54,6 +56,13 @@ public:
     bool setPinState(const QString &, PinState) override;
     Optional<PinState> pinState(const QString &) override;
     AvailabilityResult availability(const QString &) override;
+
+    /** The account's FileProvider::DomainController since start(), else nullptr.
+     *
+     * For tests of folders that FolderMan created: their VfsMac lives in the plugin module, whose
+     * classes are not the test's, so the test finds the controller through the meta-object system.
+     */
+    Q_INVOKABLE QObject *domainController() const;
 
 public Q_SLOTS:
     void onFileStatusChanged(const QString &, SyncFileStatus) override;

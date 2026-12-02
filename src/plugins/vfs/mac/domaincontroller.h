@@ -19,8 +19,11 @@
 #include <QUrl>
 #include <QUuid>
 
+#include <chrono>
 #include <functional>
 #include <optional>
+
+class QTimer;
 
 namespace OCC {
 class Account;
@@ -47,10 +50,22 @@ class FileProviderHost;
  * Attaches are served one at a time, in the order they arrive; attaches arriving while one is in flight
  * are queued, and a failed domain setup fails every attach queued at that time.
  *
+ * Attaching needs no network: an attach completes once the domain is set up, the SpaceRow written and
+ * the SpaceService created. The service's start() runs in the background (not while the Space's host
+ * state is other than Online); until it succeeded, requests routed to the Space reply ServerUnreachable.
+ * A failed start() reports the Space Offline (ServerUnreachable, NotAuthenticated) or Error
+ * (spaceStateChanged()) and is tried again when the Space's host state returns to Online, on
+ * SpacesManager::spaceChanged for the Space, and every startRetryInterval() while it keeps failing;
+ * a start() succeeding after a failure reports Idle.
+ *
  * The root listing, and itemForIdentifier() of a Space root, come from the stored root row of every
  * SpaceRow, attached or not (a SpaceRow whose root row isn't stored yet is left out); detaching changes
  * nothing there, removeSpace() does. A routed request for a Space that is stored but not attached, or
- * still starting, replies ServerUnreachable.
+ * not started, replies ServerUnreachable.
+ *
+ * hello() refuses an extension speaking another protocol version; only an extension older than the app
+ * is also asked to exit (best effort: it exits by itself when it learns the app is newer), never a newer
+ * one, which waits for the app to be updated.
  *
  * Lifetime: survives its last detachSpace(). Destroyed (deleteLater) only after the domain was removed
  * with the last Space, at QCoreApplication::aboutToQuit, or when its account is destroyed.
@@ -69,6 +84,8 @@ public:
     static constexpr qint64 protocolVersion = 1;
     /// Items per page of the working set enumeration.
     static constexpr int pageSize = 200;
+    /// The default of startRetryInterval().
+    static constexpr std::chrono::milliseconds defaultStartRetryInterval = std::chrono::seconds(30);
 
     /// The account's controller, created on first use.
     static DomainController *forAccount(Account *account);
@@ -76,8 +93,9 @@ public:
     /** Serves the Space of params (spaceId, baseUrl() as the Space's WebDAV url, folderDisplayName).
      *
      * Sets up the domain first if needed, chooses the Space's folder name once (kept in its SpaceRow),
-     * writes the SpaceRow, creates the SpaceService and start()s it. filesystemRoot is
-     * "<domain root>/<folderName>/". Attaching a Space that is already attached succeeds with the same root.
+     * writes the SpaceRow, creates the SpaceService and start()s it; completes without waiting for the
+     * start (see above). filesystemRoot is "<domain root>/<folderName>/". Attaching a Space that is
+     * already attached succeeds with the same root.
      */
     void attachSpace(const VfsSetupParams &params, AttachCompletion completion);
 
@@ -93,10 +111,17 @@ public:
      */
     void removeSpace(const QString &spaceId, std::function<void()> completion);
 
-    /// Forwards the state to the Space's service; back to Online also reconnects the domain and resolves ServerUnreachable.
+    /** Forwards the state to the Space's service.
+     *
+     * Back to Online also reconnects the domain, resolves ServerUnreachable and starts the Space if it isn't started.
+     */
     void setHostState(const QString &spaceId, Vfs::HostState state);
 
-    /// The factory for new SpaceServices; null (the default) creates an OfflineSpaceService.
+    /// How long after a failed start() the Spaces that are not started try again; at least 1 ms.
+    std::chrono::milliseconds startRetryInterval() const;
+    void setStartRetryInterval(std::chrono::milliseconds interval);
+
+    /// The factory for new SpaceServices; null (the default) creates a SpaceBackend.
     static void setSpaceServiceFactory(SpaceServiceFactory factory);
     /// The factory for the domain's host; null (the default) uses createFileProviderHost().
     static void setHostFactory(HostFactory factory);
@@ -127,7 +152,6 @@ Q_SIGNALS:
 private:
     struct PendingAttach
     {
-        quint64 ticket = 0;
         QString spaceId;
         QUrl davUrl;
         QString folderDisplayName;
@@ -140,6 +164,12 @@ private:
     {
         SpaceService *service = nullptr;
         QString folderName;
+        /// its start() succeeded: requests are routed to it
+        bool started = false;
+        /// its start() runs
+        bool starting = false;
+        /// its last start() failed (spaceStateChanged() reported it)
+        bool startFailed = false;
     };
 
     /// The owning Space of an id, or the error to reply with.
@@ -164,6 +194,10 @@ private:
     /// Opens the store if it isn't; the error, empty on success. Never deletes the file on an error.
     QString openStore();
     void attachCurrent();
+    /// Starts the attached Space unless it is started or starting, or its host state isn't Online.
+    void startSpace(const QString &spaceId);
+    /// Starts every attached Space whose start() failed (startRetryInterval()).
+    void retryStarts();
     /// The SpaceRow for the current attach: the existing one, or a new one with a unique folder name.
     SpaceRow spaceRowFor(const PendingAttach &attach);
     QString uniqueFolderName(const QString &displayName, const QString &spaceId);
@@ -213,11 +247,8 @@ private:
     QString _domainRoot;
 
     QList<PendingAttach> _queue;
-    quint64 _nextTicket = 0;
     std::optional<PendingAttach> _current;
-    /// The service of the current attach while its start() runs.
-    QPointer<SpaceService> _starting;
-    /// An attach or the domain removal is in flight.
+    /// An attach's domain setup or the domain removal is in flight.
     bool _busy = false;
     bool _removingDomain = false;
     /// removeSpace() found no Space left but an attach in flight.
@@ -228,6 +259,8 @@ private:
 
     QMap<QString, AttachedSpace> _attached;
     QHash<QString, Vfs::HostState> _hostStates;
+    /// runs retryStarts() while a start() failed
+    QTimer *_startRetryTimer;
     QSet<QString> _materialized;
 };
 
