@@ -389,6 +389,10 @@ struct SpaceBackend::Write
     quint64 options = 0;
     /// modifyItem: the edit was sent again once after the item seemed gone (see onEditOfDeleted())
     bool editRetried = false;
+    /** modifyItem saved as an edit of a deleted file (onEditOfDeleted()): the item's id. A reply under another id makes the
+     * system merge the item away; if the store has the id live after all (a listing found it elsewhere), it is announced again.
+     */
+    QString supersededId;
     /// PUTs that must not overwrite and found the name taken (412): bounded by MaxNameTakenRetries
     int nameTakenRetries = 0;
     WriteCompletion completion;
@@ -1095,7 +1099,46 @@ void SpaceBackend::finishWrite(const WriteRef &write, const Error &error, const 
     if (error) {
         qCInfo(lcFpSpace) << "Write" << write->transferId << "failed:" << static_cast<int>(error.code) << error.message;
     }
+    const QString superseded = error || item.id.isEmpty() || item.id == write->supersededId ? QString() : write->supersededId;
+    QPointer<SpaceBackend> guard(this);
     write->complete(error, item, shouldFetchContent);
+    // after the reply: the system has merged the item away by now
+    if (guard && !superseded.isEmpty()) {
+        announceAgain(superseded);
+    }
+}
+
+void SpaceBackend::announceAgain(const QString &id)
+{
+    const auto row = _store->item(id);
+    if (!row || row->isDir) {
+        return;
+    }
+    // the store has it live (the server has it there): a new change_seq brings it back to the system through the change feed
+    qCInfo(lcFpSpace) << "Announcing" << id << row->name << "again: the system merged it into the reply of its edit, the server still has it";
+    ItemStore::Transaction transaction(*_store);
+    const bool ok = _store->tombstone(id) >= 0 && _store->upsert(*row) > 0;
+    if (!ok || !transaction.commit()) {
+        qCWarning(lcFpSpace) << "Could not announce" << id << "again";
+        return;
+    }
+    signalWorkingSet();
+}
+
+std::optional<QString> SpaceBackend::pathOfEdited(const WriteRef &write, const StoredItem &row)
+{
+    if (auto relPath = _store->relativePath(row.id)) {
+        return relPath;
+    }
+    if (!_store->item(row.id) && !row.isDir && _store->item(row.parentId) && _store->relativePath(row.parentId)) {
+        // a scan tombstoned it while the edit was on its way (moved where nobody listed, or deleted), its folder is there:
+        // as DomainController routes an edit of a tombstoned file
+        qCInfo(lcFpSpace) << row.id << row.name << "was tombstoned while its edit was on its way: saving the edit as one of a deleted file";
+        onEditOfDeleted(write, row);
+        return std::nullopt;
+    }
+    finishWrite(write, noSuchItem(row.id));
+    return std::nullopt;
 }
 
 void SpaceBackend::parentGone(const WriteRef &write, const QString &parentId)
@@ -1706,9 +1749,8 @@ void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool
         onEditConflict(write, row, options);
         return;
     }
-    const auto relPath = _store->relativePath(row.id);
+    const auto relPath = pathOfEdited(write, row);
     if (!relPath) {
-        finishWrite(write, noSuchItem(row.id));
         return;
     }
     if (row.etag.isEmpty()) {
@@ -1767,9 +1809,8 @@ void SpaceBackend::uploadEdit(const WriteRef &write, const StoredItem &row, bool
 
 void SpaceBackend::onEditConflict(const WriteRef &write, const StoredItem &row, quint64 options)
 {
-    const auto relPath = _store->relativePath(row.id);
+    const auto relPath = pathOfEdited(write, row);
     if (!relPath) {
-        finishWrite(write, noSuchItem(row.id));
         return;
     }
     // what the server has at the item's path now: the original, or what replaced it
@@ -1894,6 +1935,7 @@ void SpaceBackend::uploadConflictCopy(
 
 void SpaceBackend::onEditOfDeleted(const WriteRef &write, const StoredItem &row)
 {
+    write->supersededId = row.id;
     const auto parentPath = _store->relativePath(row.parentId);
     if (!parentPath) {
         finishWrite(write, noSuchItem(row.parentId));
@@ -2057,7 +2099,7 @@ void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion,
         list(requestId, *relPath, PropfindJob::Depth::Zero,
             [this, requestId, row = *row, baseVersion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
                 if (error.code == ErrorCode::NoSuchItem) {
-                    onDeleted(requestId, row.id);
+                    onDeleteNotFound(requestId, row);
                     return;
                 }
                 if (error) {
@@ -2095,7 +2137,7 @@ void SpaceBackend::deleteItem(const QString &id, const ItemVersion &baseVersion,
     list(requestId, *relPath, PropfindJob::Depth::One,
         [this, requestId, row = *row, baseVersion](const Error &error, const RemoteItem &self, const QList<RemoteItem> &children) {
             if (error.code == ErrorCode::NoSuchItem) {
-                onDeleted(requestId, row.id);
+                onDeleteNotFound(requestId, row);
                 return;
             }
             if (error) {
@@ -2218,9 +2260,12 @@ void SpaceBackend::sendDelete(quint64 requestId, const StoredItem &row, const QS
         return;
     }
     runWrite(requestId, WriteVerb::Delete, *relPath, ifMatchEtag, [this, requestId, row, baseVersion, retried](const Error &error, const WriteReply &reply) {
-        if (!error || error.code == ErrorCode::NoSuchItem) {
-            // 404: gone already, which is what was asked
+        if (!error) {
             onDeleted(requestId, row.id);
+            return;
+        }
+        if (error.code == ErrorCode::NoSuchItem) {
+            onDeleteNotFound(requestId, row);
             return;
         }
         if (reply.httpStatus == 412 && row.isDir) {
@@ -2247,7 +2292,7 @@ void SpaceBackend::recheckDelete(quint64 requestId, const StoredItem &row, const
     list(requestId, *relPath, PropfindJob::Depth::Zero,
         [this, requestId, row, baseVersion, retried](const Error &error, const RemoteItem &self, const QList<RemoteItem> &) {
             if (error.code == ErrorCode::NoSuchItem) {
-                onDeleted(requestId, row.id);
+                onDeleteNotFound(requestId, row);
                 return;
             }
             if (error) {
@@ -2282,6 +2327,34 @@ void SpaceBackend::recheckDelete(quint64 requestId, const StoredItem &row, const
             qCInfo(lcFpSpace) << "Not deleting" << row.id << row.name << ": changed on the server";
             endPending(requestId, {ErrorCode::DeletionRejected, tr("%1 was changed on the server").arg(row.name), toItem(*stored, writable())});
         });
+}
+
+void SpaceBackend::onDeleteNotFound(quint64 requestId, const StoredItem &row)
+{
+    // nothing at its path. The path may be stale: a folder above it renamed or moved on the server, which a scan learns from
+    // that folder's parent only (the folder's own etag and listing stay as they were). Gone, as asked, only when its folder
+    // is still where the store has it.
+    const auto parentPath = _store->relativePath(row.parentId);
+    if (!parentPath) {
+        // the store has lost its folder meanwhile, and the item with it
+        onDeleted(requestId, row.id);
+        return;
+    }
+    list(requestId, *parentPath, PropfindJob::Depth::Zero, [this, requestId, row](const Error &error, const RemoteItem &parent, const QList<RemoteItem> &) {
+        if (!error && parent.id == row.parentId) {
+            // 404 in its own folder: gone already, which is what was asked
+            onDeleted(requestId, row.id);
+            return;
+        }
+        if (error && error.code != ErrorCode::NoSuchItem) {
+            endPending(requestId, error);
+            return;
+        }
+        // tombstoning it would leave the store without an item the server still has: a scan tells where it is now
+        qCInfo(lcFpSpace) << "Not deleting" << row.id << row.name << ": its folder is not where the store has it";
+        requestScan();
+        endPending(requestId, {ErrorCode::CannotSynchronize, tr("%1 changed on the server, please try again").arg(row.name), {}});
+    });
 }
 
 void SpaceBackend::onDeleted(quint64 requestId, const QString &id)

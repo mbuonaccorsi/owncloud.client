@@ -258,7 +258,17 @@ ApplyResult applyListings(ItemStore *store, const SpaceRow &space, const QList<D
             // other tombstones are held back, so that no two live rows share a name
             bool blocked = false;
             for (const auto &old : storedByKey.value(clashKey(child.name))) {
-                if (old.id == child.id || accepted.contains(old.id) || listedIn.contains(old.id)) {
+                if (old.id == child.id) {
+                    continue;
+                }
+                if (accepted.contains(old.id) || listedIn.contains(old.id)) {
+                    // listed under another name: its own upsert renames it, unless it changed since it was listed and keeps the
+                    // name (see "Not overwriting"): then this one waits for the next pass, or two live rows would share the name
+                    if (options.guardSeq >= 0 && isNewer(store->item(old.id))) {
+                        qCInfo(lcFpScanner) << "Not storing" << child.id << child.name << ":" << old.id << "has the name and changed since it was listed";
+                        blocked = true;
+                        break;
+                    }
                     continue;
                 }
                 if (options.guardSeq >= 0 && subtreeHasNewer(old.id)) {

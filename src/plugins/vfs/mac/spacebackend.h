@@ -99,9 +99,11 @@ class TransferManager;
  *   server's item at that path with shouldFetchContent (another id there: the system merges into
  *   it). PUT 404/409, or a 412 whose listing finds nothing: the parent still there → uploaded as a
  *   new file, replied with its new id (the system merges), the old row tombstoned unless a listing
- *   found it elsewhere meanwhile; a file of another id already at the name with the same content
- *   (an earlier attempt's upload whose reply was lost) is adopted instead of copied; else NoSuchItem
- *   naming the parent. A file the store has tombstoned (moved on the server into a folder nobody
+ *   found it elsewhere meanwhile (then, after the reply, it is announced again: the system merged it
+ *   away); a file of another id already at the name with the same content (an earlier attempt's
+ *   upload whose reply was lost) is adopted instead of copied; else NoSuchItem naming the parent.
+ *   An item a scan tombstoned while its edit was on its way, its folder live: the same edit of a
+ *   deleted file, with the item as the edit found it. A file the store has tombstoned (moved on the server into a folder nobody
  *   listed looks deleted) with contents to save: the same edit of a deleted file, at its place as the
  *   system has it (new parent and name if changed), when that folder is live here; without contents,
  *   or without that folder, NoSuchItem. contentModificationDate without contents is stored in mtime,
@@ -117,7 +119,9 @@ class TransferManager;
  *   (at most DefaultMaxDeleteWalkFolders folders and DefaultMaxDeleteWalkEntries entries) in which
  *   every entry must have a live row with its id, parent, name, type and, for files, content
  *   version; then DELETE with If-Match: <the walked etag>. Anything else, and a 412 on a folder →
- *   DeletionRejected with the stored folder, and a scan. 404 is success; success tombstones the subtree.
+ *   DeletionRejected with the stored folder, and a scan. 404 is success when the item's folder is
+ *   still at its stored path (listed); else that path is stale (a folder above moved on the server)
+ *   → CannotSynchronize and a scan, nothing tombstoned. Success tombstones the subtree.
  * - performAction(): Unsupported (pinning is Wave 5).
  * - Status mapping beyond TransferManager's: 507 → InsufficientQuota, 403 → NotPermitted.
  */
@@ -230,6 +234,14 @@ private:
     void addWrite(const WriteRef &write);
     /// Completes a write once: closes its descriptor first. No-op when it was answered already.
     void finishWrite(const WriteRef &write, const Error &error, const Item &item = {}, bool shouldFetchContent = false);
+    /** After the reply to an edit of a deleted file under another id (Write::supersededId): the store has id live after all,
+     * so it gets a new change_seq and the working set is signalled; the system re-creates the item it merged away.
+     */
+    void announceAgain(const QString &id);
+    /** The path of an edited item; nullopt when the write was completed or handed on: a scan tombstoned the item while its edit
+     * was on its way and its folder is live → onEditOfDeleted() with row as the edit found it; else NoSuchItem.
+     */
+    std::optional<QString> pathOfEdited(const WriteRef &write, const StoredItem &row);
     /// The parent of a write is gone on the server (404/409): NoSuchItem naming it, and a scan to learn where it went.
     void parentGone(const WriteRef &write, const QString &parentId);
     void createDirectory(const WriteRef &write, const QString &parentId, const QString &relPath);
@@ -282,6 +294,10 @@ private:
     bool subtreeListed(const QString &id);
     /// DeletionRejected with the folder as stored now (NoSuchItem when the store has lost it meanwhile), and a scan.
     void rejectDelete(quint64 requestId, const StoredItem &folder, const QString &reason);
+    /** Nothing at the path of an item to delete: gone (onDeleted()) when its folder is still at its stored path with its id;
+     * else the path is stale (a folder above it moved): CannotSynchronize and a scan, nothing tombstoned.
+     */
+    void onDeleteNotFound(quint64 requestId, const StoredItem &row);
     /// The item is gone from the server: tombstones it with its subtree, completes the delete.
     void onDeleted(quint64 requestId, const QString &id);
 

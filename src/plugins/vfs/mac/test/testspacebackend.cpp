@@ -1662,10 +1662,11 @@ private:
                     ++_stats["edit-of-tombstoned-saved-then-no-such-item"];
                 }
             } else if (editOfItem && !_everWritten.contains(op.token) && _space.store.item(op.parentId) && _space.store.relativePath(op.parentId)) {
-                // the item was live when the edit started and a scan tombstoned it while the edit was on its way (the Space
-                // looks up the item's path again after each server answer): its folder is live, yet the edit is dropped
-                knownLimit(QStringLiteral("known-no-such-item-for-an-edit-whose-item-was-tombstoned-in-flight"),
-                    QStringLiteral("op %1 (%2): NoSuchItem names %3, whose folder %4 is live").arg(op.number).arg(describe(op), missing, op.parentId));
+                // the item was live when the edit started and a scan tombstoned it while the edit was on its way: its folder is
+                // live, so the edit is saved as one of a deleted file (SpaceBackend::pathOfEdited()), never dropped
+                _violations.append(QStringLiteral("op %1 (%2): an edit whose item %3 was tombstoned in flight was answered NoSuchItem, its folder %4 is live")
+                                       .arg(op.number)
+                                       .arg(describe(op), missing, op.parentId));
             } else if (const auto path = serverPathOf(missing)) {
                 // moved on the server, to a folder nobody listed (the scanner can only see that it left) or since the last scan
                 knownLimit(inListedFolders(*path) ? QStringLiteral("known-no-such-item-for-an-item-moved-since-the-scan")
@@ -3677,16 +3678,14 @@ private Q_SLOTS:
         QVERIFY(space.duplicateNames().isEmpty());
     }
 
-    /** DEFECT, pinned as it is: the row kept alive by testEditOfDeletedKeepsARowRevivedMeanwhile() is never announced again.
+    /** The row kept alive by testEditOfDeletedKeepsARowRevivedMeanwhile() is announced again after the reply.
      *
      * The reply names the edit's new file; the system merges the item it had (the old id, which it learned at its new place
      * from the listing of B, before the reply) into the new one, so the old id is gone from the system. The store keeps the old
-     * id live, and nothing touches its row afterwards: the change feed carries only the new file. The system never learns of
-     * the moved file again, until its row changes by chance. The model (testModelBasedWrites) ends with "what the system has is
-     * not the server's tree: missing <path>" (and sometimes with two live rows of one name) in about one run in 200 because of it.
-     * When this is fixed (the kept row announced again, e.g. upserted), flip the last two checks.
+     * id live, as the server has it: its row takes a new change_seq after the reply, so the change feed brings it back.
+     * (Found by testModelBasedWrites as "what the system has is not the server's tree: missing <path>"; fixed.)
      */
-    void testKnownKeptRowIsNotAnnouncedAfterTheEditMergedItAway()
+    void testKeptRowIsAnnouncedAgainAfterTheEditMergedItAway()
     {
         Space space(FileInfo::A12_B12_C12_S12());
         QVERIFY(space.opened());
@@ -3733,9 +3732,134 @@ private Q_SLOTS:
         }
         // the new file is there for the system to merge into ...
         QVERIFY(space.store.item(newId));
-        // ... and the old id, which it merged away and which the server still has at B/a1, is neither re-announced nor deleted
-        QVERIFY2(!announced.contains(a1), "fixed: the kept row is announced again; make this the requirement");
+        // ... and the old id, which it merged away and which the server still has at B/a1, is announced again, not deleted
+        QVERIFY(announced.contains(a1));
         QVERIFY(!removed.contains(a1));
+        const auto kept = space.store.item(a1);
+        QVERIFY(kept);
+        QCOMPARE(kept->parentId, b);
+        QVERIFY(kept->changeSeq > space.store.item(newId)->changeSeq);
+    }
+
+    /** An edit starts on a live file; while its PUT is on its way the file is moved on the server into a folder nobody listed and
+     * a scan tombstones it. The PUT's 412 finds the item tombstoned and its folder live: the edit is saved as one of a deleted file
+     * (as DomainController routes it at the start), not answered NoSuchItem.
+     */
+    void testEditOfAnItemTombstonedInFlightIsSaved()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a = space.idOf(QStringLiteral("A"));
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const Item edited = space.stored(a1);
+        const ItemVersion base = space.versionOfStored(a1);
+        const char original = space.remote().find(QStringLiteral("A/a1"))->contentChar;
+
+        bool moved = false;
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            if (!moved && op == QNetworkAccessManager::PutOperation && getFilePathFromUrl(request.url()) == QStringLiteral("A/a1")) {
+                moved = true;
+                // just before the PUT reaches the server: moved away, and (as a scan would) tombstoned
+                space.remote().rename(QStringLiteral("A/a1"), QStringLiteral("B/a1"));
+                [&] { QVERIFY(space.store.tombstone(a1) > 0); }();
+            }
+            return nullptr;
+        });
+        const auto outcome = space.modify(edited, base, ItemField::Contents, space.newSource(QByteArray(6, 'E')));
+        QVERIFY(moved);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(outcome->fdClosedAtCompletion);
+        const FileInfo *saved = space.remote().find(QStringLiteral("A/a1"));
+        QVERIFY(saved);
+        QCOMPARE(saved->contentChar, 'E');
+        QCOMPARE(outcome->item.id, QString::fromUtf8(saved->fileId));
+        QVERIFY(outcome->item.id != a1);
+        QCOMPARE(outcome->item.parentId, a);
+        // the moved original as it was
+        QCOMPARE(QString::fromUtf8(space.remote().find(QStringLiteral("B/a1"))->fileId), a1);
+        QCOMPARE(space.remote().find(QStringLiteral("B/a1"))->contentChar, original);
+        QVERIFY(space.duplicateNames().isEmpty());
+    }
+
+    /** A delete whose item's folder was renamed on the server: the stored path answers 404, yet the item is there, at the new
+     * path. That is not taken for "deleted already": nothing is tombstoned, CannotSynchronize and a scan; the retry deletes it at
+     * its new path. (Found by testModelBasedWrites: a later DELETE of the folder took the item the store had tombstoned.)
+     */
+    void testDeleteAtAStalePathIsNotTakenForDone_data()
+    {
+        QTest::addColumn<bool>("folder");
+        QTest::addRow("file") << false;
+        QTest::addRow("folder, recursive") << true;
+    }
+
+    void testDeleteAtAStalePathIsNotTakenForDone()
+    {
+        QFETCH(bool, folder);
+        FileInfo tree = FileInfo::A12_B12_C12_S12();
+        tree.mkdir(QStringLiteral("A/sub"));
+        tree.insert(QStringLiteral("A/sub/x"), quint64(5), 'X');
+        Space space(tree);
+        QVERIFY(space.opened());
+        QVERIFY(!space.start()->error);
+        QVERIFY(!space.enumerateAll(space.idOf({})).isEmpty());
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A"))).size(), 3);
+        QCOMPARE(space.enumerateAll(space.idOf(QStringLiteral("A/sub"))).size(), 1);
+        const QString name = folder ? QStringLiteral("sub") : QStringLiteral("a1");
+        const QString id = space.idOf(QStringLiteral("A/") + name);
+        const ItemVersion base = space.versionOfStored(id);
+        const quint64 options = folder ? quint64(DeleteOption::Recursive) : 0;
+
+        // another user renames the folder: its own etag stays, the store doesn't know yet
+        space.remote().rename(QStringLiteral("A"), QStringLiteral("A2"));
+        // a DELETE of a path the server doesn't have answers 404 (FakeAM can't)
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            const bool isDelete = op == QNetworkAccessManager::DeleteOperation || request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "DELETE";
+            if (isDelete && !space.remote().find(getFilePathFromUrl(request.url()))) {
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 404);
+            }
+            return nullptr;
+        });
+        const int scansBefore = space.scans.size();
+        auto outcome = space.remove(id, base, options);
+        QCOMPARE(outcome->calls, 1);
+        QCOMPARE(outcome->error.code, ErrorCode::CannotSynchronize);
+        QVERIFY(space.store.item(id));
+        QVERIFY(space.remote().find(QStringLiteral("A2/") + name));
+        QVERIFY(!space.writes().contains(QStringLiteral("DELETE A2/") + name));
+        QTRY_VERIFY(space.scans.size() > scansBefore);
+        QTRY_COMPARE(space.store.relativePath(id).value_or(QString()), QStringLiteral("A2/") + name);
+
+        // the system's retry: at the item's place now
+        outcome = space.remove(id, base, options);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(!space.remote().find(QStringLiteral("A2/") + name));
+        QVERIFY(!space.store.item(id));
+    }
+
+    /// The other side of the rule: the item's folder is where the store has it, the item isn't: gone already, which is what was asked.
+    void testDeleteOfAnItemGoneFromItsFolderIsDone()
+    {
+        Space space(FileInfo::A12_B12_C12_S12());
+        QVERIFY(space.opened());
+        QVERIFY(space.startAndListA());
+        const QString a1 = space.idOf(QStringLiteral("A/a1"));
+        const ItemVersion base = space.versionOfStored(a1);
+        space.remote().remove(QStringLiteral("A/a1"));
+        // a DELETE of a path the server doesn't have answers 404 (FakeAM can't)
+        space.recordRequests([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
+            const bool isDelete = op == QNetworkAccessManager::DeleteOperation || request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray() == "DELETE";
+            if (isDelete && !space.remote().find(getFilePathFromUrl(request.url()))) {
+                return new FakeErrorReply(op, request, fakeAm(space.account()), 404);
+            }
+            return nullptr;
+        });
+        const auto outcome = space.remove(a1, base);
+        QCOMPARE(outcome->calls, 1);
+        QVERIFY2(!outcome->error, qPrintable(outcome->error.message));
+        QVERIFY(!space.store.item(a1));
     }
 
     /// A tombstoned file without contents to save, or whose folder is gone too: NoSuchItem, and nothing reaches the server.
