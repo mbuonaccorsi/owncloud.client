@@ -31,6 +31,12 @@ namespace OCC {
 
 void Utility::setupFavLink(const QString &folder)
 {
+    // the tests set this, so they don't add their folders to the user's bookmarks
+    if (qEnvironmentVariableIsSet("OWNCLOUD_DISABLE_FAVLINKS")) {
+        qCDebug(lcUtility) << "Not adding a favorite link, OWNCLOUD_DISABLE_FAVLINKS is set:" << folder;
+        return;
+    }
+
     // Nautilus: add to ~/.gtk-bookmarks
     QFile gtkBookmarks(QDir::homePath() + QLatin1String("/.config/gtk-3.0/bookmarks"));
     const QByteArray folderUrl = QUrl::fromLocalFile(folder).toEncoded(QUrl::ComponentFormattingOption::EncodeSpaces);
