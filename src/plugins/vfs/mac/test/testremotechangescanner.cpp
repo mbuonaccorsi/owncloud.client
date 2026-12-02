@@ -625,23 +625,10 @@ private:
 
     QString rootId() { return idOfInfo(_space.remote()); }
 
-    /// Notes that something moved out of the directories above path, which may then not be replaced (a known defect, see testReplacedDirectoryKeepsWhatMovedOut).
-    void noteMovedOut(const QString &path)
-    {
-        for (QString dir = parentPathOf(path); !dir.isEmpty(); dir = parentPathOf(dir)) {
-            if (const FileInfo *info = findDir(_space.remote(), dir)) {
-                _movedOutOf.insert(idOfInfo(*info));
-            }
-        }
-        if (const FileInfo *info = findDir(_space.remote(), parentPathOf(path))) {
-            _movedOutOf.insert(idOfInfo(*info));
-        }
-    }
-
     bool mayBeReplaced(const QString &path)
     {
-        const FileInfo *info = _space.remote().find(path);
-        return info && !_movedOutOf.contains(idOfInfo(*info));
+        // replacing what something moved out of used to lose that (testReplacedDirectoryKeepsWhatMovedOut)
+        return _space.remote().find(path) != nullptr;
     }
 
     void markAtRisk(const QString &path)
@@ -728,7 +715,6 @@ private:
                 if (!intoItself && target != parentPathOf(path)) {
                     if (const QString name = newName(remote, target); !name.isEmpty()) {
                         markAtRisk(path);
-                        noteMovedOut(path);
                         remote.rename(path, joinPath(target, name));
                     }
                 }
@@ -763,7 +749,6 @@ private:
                     markAtRisk(path);
                     markAtRisk(joinPath(target, name));
                     _deletesExcused = true;
-                    noteMovedOut(path);
                     remote.rename(path, joinPath(target, name));
                 }
             }
@@ -839,7 +824,7 @@ private:
         auto &store = _space.store();
         QList<StoredItem> leaves;
         for (const auto &row : store.workingSet({}, -1)) {
-            if (!row.isDir || row.id == rootId()) {
+            if (!row.isDir) {
                 continue;
             }
             bool listedBelow = false;
@@ -852,9 +837,8 @@ private:
                     }
                 }
             }
-            if (!listedBelow) {
-                leaves.append(row);
-            }
+            Q_UNUSED(listedBelow)
+            leaves.append(row);
         }
         // the ids are random: the order must not depend on them, or a seed would not repeat
         std::sort(leaves.begin(), leaves.end(), [&](const StoredItem &a, const StoredItem &b) { return store.relativePath(a.id) < store.relativePath(b.id); });
@@ -897,7 +881,7 @@ private:
                 }
             }
             const auto result = applyListings(&store, *store.space(spaceId), {enumerationOf(store, *info)}, ApplyOptions{});
-            if (result.ok && !result.skipped) {
+            if (result.ok && !result.skipped && !result.childrenEtagHeld) {
                 _everListed.insert(dir.id);
                 for (const auto &child : info->children) {
                     if (!child.isDir) {
@@ -952,8 +936,7 @@ private:
         if (_mode == Mode::Clean || _mode == Mode::Outages) {
             return false;
         }
-        const auto errors = fakeAm(_space.account())->errorPaths();
-        return std::none_of(errors.cbegin(), errors.cend(), [](int code) { return code == 403 || code == 404; });
+        return true;
     }
 
     QString syncReplica(QStringList *deleted = nullptr)
@@ -1207,8 +1190,6 @@ private:
     /// file id -> the etag another writer stored since the last pass: no pass may take it back
     QHash<QString, QString> _written;
     bool _serverChangedWhileWalking = false;
-    /// directories something moved out of
-    QSet<QString> _movedOutOf;
     QHash<QString, int> _lastFailures;
     int _outageLeft = 0;
     int _names = 0;
