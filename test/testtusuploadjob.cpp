@@ -653,6 +653,9 @@ private Q_SLOTS:
 
     void testPropagatorResumeOfACompleteUploadOpensNothing()
     {
+#ifdef Q_OS_WIN
+        QSKIP("QFile::setPermissions can't make a file unreadable on Windows");
+#endif
         std::unique_ptr<FakeTusServer> server;
         auto fakeFolder = tusFolder(4, server);
         QVERIFY(fakeFolder);
@@ -698,6 +701,9 @@ private Q_SLOTS:
 
     void testPropagatorOpensTheFilePerChunk()
     {
+#ifdef Q_OS_WIN
+        QSKIP("QFile::setPermissions can't make a file unreadable on Windows");
+#endif
         std::unique_ptr<FakeTusServer> server;
         auto fakeFolder = tusFolder(4, server);
         QVERIFY(fakeFolder);
@@ -2745,6 +2751,23 @@ private Q_SLOTS:
             QVERIFY2(sent.at(i) <= 10, qPrintable(QString::number(sent.at(i))));
             QVERIFY(i == 0 || sent.at(i) >= sent.at(i - 1));
         }
+        QCOMPARE(sent.last(), qint64(10));
+    }
+
+    void testJobLateProgressCountsFromItsOwnRequest()
+    {
+        std::unique_ptr<FakeTusServer> server;
+        auto fakeFolder = tusFolder(0, server, false);
+        QVERIFY(fakeFolder);
+        auto *job = makeJob(*fakeFolder, randomBytes(10), fakeFolder.get());
+        QList<qint64> sent;
+        connect(job, &TusUploadJob::progress, this, [&](qint64 bytesSent, qint64) { sent.append(bytesSent); });
+        // the reply reports its progress once more when the job already took over the new offset
+        connect(job, &TusUploadJob::offsetConfirmed, this, [job] { Q_EMIT job->lastRequest()->reply()->uploadProgress(10, 10); });
+        QSignalSpy finished(job, &TusUploadJob::finished);
+        job->start();
+        QVERIFY(finished.wait());
+        QVERIFY(!sent.isEmpty());
         QCOMPARE(sent.last(), qint64(10));
     }
 

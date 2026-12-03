@@ -159,8 +159,9 @@ void TusUploadJob::startNextChunk()
     job->setPriority(QNetworkRequest::LowPriority);
     qCDebug(lcTusUploadJob) << "Offset:" << _offset << _offset / (_size + 1) * 100 << "Chunk:" << chunkSize << chunkSize / (_size + 1) * 100;
 
-    job->addNewReplyHook([this](QNetworkReply *reply) {
-        connect(reply, &QNetworkReply::uploadProgress, this, [this](qint64 bytesSent, qint64) { Q_EMIT progress(_offset + bytesSent, _size); });
+    // the offset of this request: _offset has moved on when a report arrives after the request finished
+    job->addNewReplyHook([this, offset = _offset](QNetworkReply *reply) {
+        connect(reply, &QNetworkReply::uploadProgress, this, [this, offset](qint64 bytesSent, qint64) { Q_EMIT progress(offset + bytesSent, _size); });
     });
     startRequest(job);
 }
