@@ -106,6 +106,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Make the workspace available as /__w/client/client
+        # the paths below and in test/gui name the checkout of a repository called "client"; a fork may have another name
+        run: |
+          if [ ! -e /__w/client/client ]; then
+            mkdir -p /__w/client
+            ln -s "$GITHUB_WORKSPACE" /__w/client/client
+          fi
+
       - name: Build client
         run: |
           mkdir -p build
