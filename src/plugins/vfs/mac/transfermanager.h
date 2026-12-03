@@ -117,7 +117,7 @@ public:
      * The descriptor is written from its current offset (the extension hands over a fresh file).
      * expectedEtag: empty accepts whatever the server has (plan §4.4: a newer version is fine);
      * non-empty fails with VersionConflict when the server's etag differs, before a byte is written.
-     * The body is validated like propagatedownload.cpp: OC-Checksum (best of), else Content-MD5;
+     * The body is validated like propagatedownload.cpp: OC-Checksum (best of);
      * a mismatch, a short body, a 2xx without an etag or a local write failure → CannotSynchronize.
      * Success needs a 2xx: the AccessManager doesn't follow redirects, and a 3xx (captive portal,
      * login redirect) → ServerUnreachable. HTTP and network errors map as errorForFailedRequest()

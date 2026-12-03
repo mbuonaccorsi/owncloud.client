@@ -65,7 +65,6 @@ public:
         case CheckSums::Algorithm::SHA3_256:
         case CheckSums::Algorithm::SHA256:
         case CheckSums::Algorithm::SHA1:
-        case CheckSums::Algorithm::MD5:
             _hash = std::make_unique<QCryptographicHash>(static_cast<QCryptographicHash::Algorithm>(type));
             break;
         default:
@@ -79,7 +78,6 @@ public:
         case CheckSums::Algorithm::SHA3_256:
         case CheckSums::Algorithm::SHA256:
         case CheckSums::Algorithm::SHA1:
-        case CheckSums::Algorithm::MD5:
         case CheckSums::Algorithm::ADLER32:
         case CheckSums::Algorithm::DUMMY_FOR_TESTS:
             return true;
@@ -765,14 +763,8 @@ void TransferManager::startDownload(Transfer *download)
         if (!job) {
             return QByteArray();
         }
-        // as propagatedownload.cpp: OC-Checksum (the best one), else Content-MD5
-        auto reply = job->reply();
-        QByteArray header = findBestChecksum(reply->rawHeader(checkSumHeaderC));
-        const QByteArray contentMd5 = reply->rawHeader(contentMd5HeaderC);
-        if (header.isEmpty() && !contentMd5.isEmpty()) {
-            header = "MD5:" + contentMd5;
-        }
-        return header;
+        // as propagatedownload.cpp: OC-Checksum (the best one)
+        return findBestChecksum(job->reply()->rawHeader(checkSumHeaderC));
     });
 
     // download stays valid while connected: complete() disconnects before destroying it

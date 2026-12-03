@@ -344,7 +344,7 @@ anything but the ad hoc identity. Its exit status is the number of failed checks
 ### Continuous integration
 
 The macOS jobs of [.github/workflows/conan-build.yml](../../.github/workflows/conan-build.yml)
-build with `BUILD_FILE_PROVIDER=ON`; Craft's macOS job in `main.yml` keeps testing the default.
+build with `BUILD_FILE_PROVIDER=ON`; no CI job builds the macOS default (`OFF`).
 
 | Job | Configuration | Runs |
 |---|---|---|
@@ -525,5 +525,5 @@ otherwise. The probe's usage text lists all control commands; `test/fileprovider
 - Packages, symbolic links and other non-regular files are not uploaded.
 - An account uses either virtual files or synchronized folders for all its Spaces, never both.
 - Orphaned domains are not cleaned up automatically.
-- Release signing, notarisation, the Craft pipeline and Sparkle updates with the extension are
+- Release signing, notarisation, the release pipeline and Sparkle updates with the extension are
   not done.

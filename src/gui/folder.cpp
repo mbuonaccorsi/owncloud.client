@@ -293,7 +293,7 @@ bool Folder::canSync() const
     // the plugin does its own server I/O and the engine never runs (implied by the missing folder watcher, made explicit here)
     if (!_vfs->usesSyncEngine())
         return false;
-    return isAvailable() && !syncPaused() && _accountState->readyForSync() && isReady() && _accountState->account()->hasCapabilities();
+    return isAvailable() && !syncPaused() && _accountState->readyForSync() && isReady();
 }
 
 bool Folder::isReady() const

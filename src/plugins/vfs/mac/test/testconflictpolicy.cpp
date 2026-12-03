@@ -226,7 +226,7 @@ private Q_SLOTS:
         QTest::newRow("same content, hex case") << quint64(0) << fileSide(5, "SHA1:ABC") << fileSide(5, "SHA1:abc") << adopt;
         QTest::newRow("different checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, "SHA1:abd") << conflictName;
         QTest::newRow("different size") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(6, "SHA1:abc") << conflictName;
-        QTest::newRow("different algorithm") << quint64(0) << fileSide(5, "MD5:abc") << fileSide(5, "SHA1:abc") << conflictName;
+        QTest::newRow("different algorithm") << quint64(0) << fileSide(5, "SHA256:abc") << fileSide(5, "SHA1:abc") << conflictName;
         QTest::newRow("server has no checksum") << quint64(0) << fileSide(5, "SHA1:abc") << fileSide(5, {}) << conflictName;
         QTest::newRow("local not hashed") << quint64(0) << fileSide(5, {}) << fileSide(5, "SHA1:abc") << conflictName;
         QTest::newRow("both unknown") << quint64(0) << fileSide(5, {}) << fileSide(5, {}) << conflictName;
@@ -328,7 +328,7 @@ private Q_SLOTS:
         // as int: QTest finds CheckSums::toString (a string_view) by ADL
         const auto type = [](const QByteArray &header) { return static_cast<int>(checksumTypeToCompare(header)); };
         QCOMPARE(type("SHA1:abc"), static_cast<int>(CheckSums::Algorithm::SHA1));
-        QCOMPARE(type("MD5:abc"), static_cast<int>(CheckSums::Algorithm::MD5));
+        QCOMPARE(type("MD5:abc"), static_cast<int>(CheckSums::Algorithm::NONE)); // not supported
         QCOMPARE(type("ADLER32:1a2b"), static_cast<int>(CheckSums::Algorithm::ADLER32));
         QCOMPARE(type("SHA256:abc"), static_cast<int>(CheckSums::Algorithm::SHA256));
         QCOMPARE(type(QByteArray()), static_cast<int>(CheckSums::Algorithm::NONE));
@@ -342,7 +342,7 @@ private Q_SLOTS:
         QVERIFY(sameContent(3, "SHA1:abc", 3, "SHA1:abc"));
         QVERIFY(sameContent(3, "sha1:abc", 3, "SHA1:ABC"));
         QVERIFY(!sameContent(3, "SHA1:abc", 4, "SHA1:abc"));
-        QVERIFY(!sameContent(3, "SHA1:abc", 3, "MD5:abc"));
+        QVERIFY(!sameContent(3, "SHA1:abc", 3, "SHA256:abc"));
         QVERIFY(!sameContent(3, "SHA1:abc", 3, "SHA1:abcd"));
         QVERIFY(!sameContent(3, {}, 3, {}));
         QVERIFY(!sameContent(3, "SHA1:", 3, "SHA1:"));

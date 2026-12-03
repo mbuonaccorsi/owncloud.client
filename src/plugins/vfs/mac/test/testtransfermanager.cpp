@@ -358,7 +358,7 @@ void setTusCapabilities(Account *account, quint64 maxChunkSize, CheckSums::Algor
 {
     auto capabilities = TestUtils::testCapabilities(checksum);
     if (checksum == CheckSums::Algorithm::PARSE_ERROR) {
-        // a type the client doesn't know: no checksum is sent
+        // a type the client doesn't know: it sends SHA1
         capabilities.insert(QStringLiteral("checksums"),
             QVariantMap{{QStringLiteral("preferredUploadType"), QStringLiteral("FOO")}, {QStringLiteral("supportedTypes"), QVariantList{}}});
     }
@@ -1730,7 +1730,6 @@ private Q_SLOTS:
 
         const QByteArray body = QByteArray(70000, 'z') + "tail";
         const auto sha1 = checksumOf(body, CheckSums::Algorithm::SHA1);
-        const auto md5 = checksumOf(body, CheckSums::Algorithm::MD5);
         const auto sha256 = checksumOf(body, CheckSums::Algorithm::SHA256);
         const auto sha3 = checksumOf(body, CheckSums::Algorithm::SHA3_256);
         const auto adler = checksumOf(body, CheckSums::Algorithm::ADLER32);
@@ -1738,15 +1737,15 @@ private Q_SLOTS:
         QTest::newRow("SHA1") << QByteArrayLiteral("OC-Checksum") << "SHA1:" + sha1 << "SHA1:" + sha1 << true;
         QTest::newRow("SHA256") << QByteArrayLiteral("OC-Checksum") << "SHA256:" + sha256 << "SHA256:" + sha256 << true;
         QTest::newRow("SHA3-256") << QByteArrayLiteral("OC-Checksum") << "SHA3-256:" + sha3 << "SHA3-256:" + sha3 << true;
-        QTest::newRow("MD5") << QByteArrayLiteral("OC-Checksum") << "MD5:" + md5 << "MD5:" + md5 << true;
         QTest::newRow("ADLER32") << QByteArrayLiteral("OC-Checksum") << "ADLER32:" + adler << "ADLER32:" + adler << true;
         // the best of several, as findBestChecksum picks it
-        QTest::newRow("best of") << QByteArrayLiteral("OC-Checksum") << "ADLER32:" + adler + " SHA1:" + sha1 + " MD5:" + md5 << "SHA1:" + sha1 << true;
-        QTest::newRow("Content-MD5") << QByteArrayLiteral("Content-MD5") << md5 << "MD5:" + md5 << true;
+        QTest::newRow("best of") << QByteArrayLiteral("OC-Checksum") << "ADLER32:" + adler + " SHA1:" + sha1 + " MD5:ffff" << "SHA1:" + sha1 << true;
+        // MD5 is not supported: as if the server had sent no checksum
+        QTest::newRow("MD5 ignored") << QByteArrayLiteral("OC-Checksum") << QByteArrayLiteral("MD5:ffff") << QByteArray() << true;
+        QTest::newRow("Content-MD5 ignored") << QByteArrayLiteral("Content-MD5") << QByteArrayLiteral("ffff") << QByteArray() << true;
 
         QTest::newRow("SHA1 mismatch") << QByteArrayLiteral("OC-Checksum") << QByteArrayLiteral("SHA1:0000") << QByteArray() << false;
         QTest::newRow("ADLER32 mismatch") << QByteArrayLiteral("OC-Checksum") << QByteArrayLiteral("ADLER32:1") << QByteArray() << false;
-        QTest::newRow("Content-MD5 mismatch") << QByteArrayLiteral("Content-MD5") << QByteArrayLiteral("ffff") << QByteArray() << false;
     }
 
     void testChecksumValidated()
@@ -2479,7 +2478,6 @@ private Q_SLOTS:
         QTest::addColumn<int>("algorithm");
         QTest::newRow("ADLER32") << int(CheckSums::Algorithm::ADLER32);
         QTest::newRow("SHA1") << int(CheckSums::Algorithm::SHA1);
-        QTest::newRow("MD5") << int(CheckSums::Algorithm::MD5);
         QTest::newRow("SHA256") << int(CheckSums::Algorithm::SHA256);
     }
 
@@ -2892,7 +2890,6 @@ private Q_SLOTS:
     {
         QTest::addColumn<int>("algorithm");
         QTest::newRow("SHA1") << int(CheckSums::Algorithm::SHA1);
-        QTest::newRow("MD5") << int(CheckSums::Algorithm::MD5);
         QTest::newRow("SHA256") << int(CheckSums::Algorithm::SHA256);
         QTest::newRow("ADLER32") << int(CheckSums::Algorithm::ADLER32);
         QTest::newRow("DUMMY_FOR_TESTS") << int(CheckSums::Algorithm::DUMMY_FOR_TESTS);
@@ -2928,7 +2925,7 @@ private Q_SLOTS:
         QCOMPARE(header, ChecksumHeader(type, ComputeChecksum::computeNowOnFile(path, type)).makeChecksumHeader());
     }
 
-    void testNoChecksumForUnknownType()
+    void testSha1ForUnknownChecksumType()
     {
         auto accountState = createDummyAccountWithFileSupport({});
         auto account = accountState->account();
@@ -2936,7 +2933,7 @@ private Q_SLOTS:
         capabilities.insert(QStringLiteral("checksums"),
             QVariantMap{{QStringLiteral("preferredUploadType"), QStringLiteral("FOO")}, {QStringLiteral("supportedTypes"), QVariantList{}}});
         account->setCapabilities({account->url(), capabilities});
-        QCOMPARE(static_cast<int>(account->capabilities().uploadChecksumType()), static_cast<int>(CheckSums::Algorithm::PARSE_ERROR));
+        QCOMPARE(static_cast<int>(account->capabilities().uploadChecksumType()), static_cast<int>(CheckSums::Algorithm::SHA1));
         QList<SeenPut> puts;
         fakeAm(account)->setOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *body) -> QNetworkReply * {
             puts.append(seePut(request, body));
@@ -2949,7 +2946,7 @@ private Q_SLOTS:
         QTRY_COMPARE(outcome.calls, 1);
         QVERIFY2(!outcome.error, qPrintable(outcome.error.message));
         QCOMPARE(puts.size(), 1);
-        QVERIFY(!puts.first().request.hasRawHeader("OC-Checksum"));
+        QCOMPARE(puts.first().request.rawHeader("OC-Checksum"), "SHA1:" + checksumOf("data", CheckSums::Algorithm::SHA1));
         QCOMPARE(puts.first().body, QByteArrayLiteral("data"));
     }
 
@@ -4348,8 +4345,8 @@ private Q_SLOTS:
         QTest::newRow("If-Match any: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(1) << QStringLiteral("*") << false << false << QStringLiteral("yes");
         QTest::newRow("no creation-with-upload: PUT") << qint64(500) << quint64(100) << QStringLiteral("creation") << sha1 << qint64(1) << QString() << false
                                                       << false << QStringLiteral("yes");
-        QTest::newRow("no checksum: PUT") << qint64(500) << quint64(100) << creation << int(CheckSums::Algorithm::PARSE_ERROR) << qint64(1) << QString()
-                                          << false << false << QStringLiteral("yes");
+        QTest::newRow("unknown checksum type: TUS") << qint64(500) << quint64(100) << creation << int(CheckSums::Algorithm::PARSE_ERROR) << qint64(1) << QString()
+                                                    << false << true << QStringLiteral("yes");
         QTest::newRow("no mtime: PUT") << qint64(500) << quint64(100) << creation << sha1 << qint64(0) << QString() << false << false << QStringLiteral("yes");
         QTest::newRow("no max chunk size, small: PUT") << qint64(500) << quint64(0) << creation << sha1 << qint64(1) << QString() << false << false << QStringLiteral("yes");
         QTest::newRow("no max chunk size, large: TUS in one request")
@@ -4402,8 +4399,8 @@ private Q_SLOTS:
         QCOMPARE(server.count("PUT"), expectTus ? 0 : 1);
         QCOMPARE(server.count("POST"), expectTus ? 1 : 0);
         QCOMPARE(fakeAm(account)->currentRemoteState().find(target)->contentSize, size);
-        // both paths report the checksum sent, when one was
-        QCOMPARE(outcome.checksum.isEmpty(), checksum == int(CheckSums::Algorithm::PARSE_ERROR));
+        // both paths report the checksum sent
+        QVERIFY(outcome.checksum.startsWith("SHA1:"));
         if (expectTus && maxChunkSize == 0) {
             // the whole file in the creation
             QCOMPARE(server.takeVerbs(), QStringList({QStringLiteral("POST")}));

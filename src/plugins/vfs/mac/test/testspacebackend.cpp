@@ -558,7 +558,7 @@ public:
 
     QStringList verbs;
     QMap<QString, Upload> uploads;
-    /// the type of the oc:checksums a finished upload gets: "SHA1", or e.g. "MD5" for a server without the type sent
+    /// the type of the oc:checksums a finished upload gets: "SHA1", or "SHA256" for a server without the type sent
     QByteArray checksumType = "SHA1";
     /// a finished upload's reply names the file (OC-FileID)
     bool sendFileId = true;
@@ -646,7 +646,7 @@ private:
             }
             info->fileSize = info->contentSize;
             info->setLastModifiedFromSecondsUTC(upload.mtime);
-            const auto algorithm = checksumType == "SHA1" ? CheckSums::Algorithm::SHA1 : CheckSums::Algorithm::MD5;
+            const auto algorithm = checksumType == "SHA1" ? CheckSums::Algorithm::SHA1 : CheckSums::Algorithm::SHA256;
             info->checksums = checksumType + ':' + checksumOf(QByteArray(upload.length, upload.data.at(0)), algorithm);
             root.find(upload.path, /*invalidate_etags=*/true);
             // as oCIS: an OC-FileID (when it sends one), no etag
@@ -4161,7 +4161,7 @@ private Q_SLOTS:
             if (op == QNetworkAccessManager::GetOperation) {
                 return new ScriptedReply(op, request, fakeAm(space.account()), 200, body,
                     {{"ETag", '"' + newEtag + '"'}, {"Content-Length", QByteArray::number(body.size())},
-                        {"OC-Checksum", "MD5:" + checksumOf(body, CheckSums::Algorithm::MD5)}});
+                        {"OC-Checksum", "SHA256:" + checksumOf(body, CheckSums::Algorithm::SHA256)}});
             }
             return nullptr;
         });
@@ -8125,7 +8125,7 @@ private Q_SLOTS:
         QCOMPARE(created->item.id, space.idOf(QStringLiteral("A/big.bin")));
 
         // the server has no checksum of the type sent: unknown, the system fetches
-        tus.checksumType = "MD5";
+        tus.checksumType = "SHA256";
         tus.verbs.clear();
         created = space.create(Space::newItem(a, QStringLiteral("other.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w2"));
         QVERIFY2(!created->error, qPrintable(created->error.message));
@@ -8177,7 +8177,7 @@ private Q_SLOTS:
         // a create the server names no item for, with no checksum of the type sent: equal size and mtime are what was uploaded
         tus.beforeHead = {};
         tus.sendFileId = false;
-        tus.checksumType = "MD5";
+        tus.checksumType = "SHA256";
         tus.verbs.clear();
         created = space.create(Space::newItem(a, QStringLiteral("unnamed.bin"), false, mtime), space.newSource(content), 0, QStringLiteral("w5"));
         QVERIFY2(!created->error, qPrintable(created->error.message));
