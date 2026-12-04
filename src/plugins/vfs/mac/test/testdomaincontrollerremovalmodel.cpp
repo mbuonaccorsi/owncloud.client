@@ -1975,11 +1975,20 @@ private Q_SLOTS:
             item.id = QStringLiteral("t-") + name;
             item.parentId = parent;
             item.name = name;
-            Error result{ErrorCode::Unsupported, QStringLiteral("not answered"), {}};
+            struct R
+            {
+                bool called = false;
+                Error error{ErrorCode::Unsupported, QStringLiteral("not answered"), {}};
+            };
+            auto r = std::make_shared<R>();
             f.controller->createItem(item, ItemField::Filename | ItemField::ParentItemIdentifier | ItemField::Contents, fd, options, QStringLiteral("t"),
-                [&](const Error &e, const Item &, quint64, bool) { result = e; });
-            QTest::qWait(20);
-            return std::make_pair(result, isOpen(fd));
+                [r](const Error &e, const Item &, quint64, bool) {
+                    r->called = true;
+                    r->error = e;
+                });
+            // the descriptor may be closed only after the answer
+            QTest::qWaitFor([&] { return r->called && !isOpen(fd); }, 10s);
+            return std::make_pair(r->error, isOpen(fd));
         };
         for (const QString &parent : {rootS0, QStringLiteral("unknown-folder"), rootContainerId()}) {
             const auto [result, open] = create(parent, CreateOption::DeletionConflicted, QStringLiteral("late.txt"));
