@@ -56,8 +56,8 @@ class AccountConnectionWizard:
         "visible": True,
     }
     SELECT_LOCAL_FOLDER = {
+        "name": "RootDirEdit",
         "type": "QLineEdit",
-        "unnamed": 1,
         "visible": 1,
         "window": names.welcome_to_ownCloud_OCC_NewAccountWizard,
     }
