@@ -1416,10 +1416,12 @@ private Q_SLOTS:
         QVERIFY(show);
         QVERIFY(show->isEnabled());
 
+#ifndef Q_OS_WIN // Windows doesn't delete a folder that is in use, as a synced folder is
         QVERIFY(dir.remove());
         QVERIFY(!QFileInfo::exists(classic->userVisiblePath()));
         QVERIFY(page.select(classic));
         QVERIFY(!show->isEnabled());
+#endif
 
         folderMan->removeFolderFromGui(classic);
     }
@@ -1641,6 +1643,9 @@ private Q_SLOTS:
         QTRY_VERIFY(folder->vfs().availability(QString()));
         auto *host = loopbackHostOf(folder);
         QVERIFY(host);
+        // listed before the availability is cached: the listing runs the event loop, where a late state change would drop the cache
+        const QStringList fileIds = listSpaceFiles(folder);
+        QCOMPARE(fileIds.size(), 2);
 
         // the availability is cached: a change behind the controller's back shows once the folder's state changes
         const auto cacheTime = AccountFoldersController::availabilityCacheTime;
@@ -1650,7 +1655,7 @@ private Q_SLOTS:
         QVERIFY(page.select(folder));
         auto *availability = page.action(QStringLiteral("availabilityAction"));
         QCOMPARE(availability->text(), Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
-        QCOMPARE(materializeSpaceFiles(folder).size(), 2);
+        domainControllerOf(folder)->materializedItemsChanged(fileIds, /*isLastBatch=*/true, [] { });
         Q_EMIT page.menu()->aboutToShow();
         QCOMPARE(availability->text(), Utility::enumToDisplayName(VfsItemAvailability::AllDehydrated));
         Q_EMIT folder->syncStateChange();
