@@ -75,6 +75,15 @@ struct OCSYNC_EXPORT VfsSetupParams
      */
     bool multipleAccountsRegistered = false;
 
+    /// The id of the Folder (FolderDefinition::id()) this instance serves
+    QByteArray folderId;
+
+    /// The id of the Space the folder syncs (FolderDefinition::spaceId())
+    QString spaceId;
+
+    /// The folder's display name, usually the Space name (Folder::displayName())
+    QString folderDisplayName;
+
     const QUrl &baseUrl() const
     {
         return _baseUrl;
@@ -113,8 +122,35 @@ public:
      *
      * Currently plugins and modes are one-to-one but that's not required.
      */
-    enum Mode { Off, WindowsCfApi };
+    enum Mode { Off, WindowsCfApi, MacFileProvider };
     Q_ENUM(Mode)
+
+    /** What the plugin's backend is doing, for plugins that don't run the sync engine.
+     *
+     * See usesSyncEngine() and backendStateChanged().
+     */
+    enum class BackendState {
+        Idle,
+        Busy,
+        Offline,
+        Error,
+        /// The user switched the plugin's provider off in the system settings: nothing syncs until it is switched on again (see openProviderSettings())
+        DisabledByUser
+    };
+    Q_ENUM(BackendState)
+
+    /** The state of the account and folder hosting this instance, as seen by the client.
+     *
+     * Pushed by Folder through setHostState(), since plugins can't see AccountState.
+     */
+    enum class HostState {
+        Online,
+        Offline,
+        SignedOut,
+        Paused
+    };
+    Q_ENUM(HostState)
+
     enum class ConvertToPlaceholderResult {
         Ok,
         Locked
@@ -167,6 +203,47 @@ public:
 
     /// Deregister the folder with the sync provider, like when a folder is removed.
     virtual void unregisterFolder() = 0;
+
+    /** Whether the folder's sync engine and journal are used at all.
+     *
+     * Plugins returning false do their own server I/O: the folder never syncs,
+     * gets no folder watcher and no socket api registration, and the engine and
+     * journal stay idle.
+     */
+    virtual bool usesSyncEngine() const { return true; }
+
+    /** The directory the user sees and works in.
+     *
+     * Defaults to params().filesystemPath. Plugins that present the files
+     * somewhere else (macOS File Provider) return that location, which is only
+     * known after started(). Empty before start(). Always ends with / when set.
+     */
+    virtual QString filesystemRoot() const;
+
+    /** Tells the plugin about the account and folder state.
+     *
+     * The default implementation ignores it.
+     */
+    virtual void setHostState(HostState state);
+
+    /** Shows the system settings where the user switches the plugin's provider on or off.
+     *
+     * For BackendState::DisabledByUser. The default implementation does nothing.
+     */
+    virtual void openProviderSettings() {}
+
+    /** Where the last removal of the plugin's provider data for this folder's account kept the user's unsynced files; empty
+     * when none (see preservedUserDataLocation()). Kept by the plugin until the account's next such removal, also after the
+     * folder is gone and across restarts. The default implementation returns an empty string.
+     */
+    virtual QString lastPreservedUserDataLocation() const { return {}; }
+
+    /** Finishes removals of the plugin's provider data that a quit interrupted, for an account none of whose folders uses this
+     * plugin any more (nothing else would run them). Call at startup on an instance made for the purpose
+     * (VfsPluginManager::createVfsFromPlugin()), once per such account; the instance may be deleted right after: the work
+     * goes on without it. The default implementation does nothing.
+     */
+    virtual void resumeInterruptedRemovals(Account *account) { Q_UNUSED(account); }
 
 
     /** Whether the socket api should show pin state options
@@ -255,6 +332,25 @@ Q_SIGNALS:
     /// The vfs plugin detected that the metadata are out of sync and requests a sync with the server
     void needSync();
 
+    /// The backend of a plugin that doesn't use the sync engine changed its state (see usesSyncEngine())
+    void backendStateChanged(OCC::Vfs::BackendState state);
+
+    /** Removing the plugin's provider data (a folder's or account's removal, leaving the plugin's mode) kept the user's
+     * unsynced files at path, for the user to look at. Only from plugins that don't use the sync engine; emitted by every
+     * instance of the account that still exists when the removal ends, which may be after unregisterFolder() returned, and
+     * may be none: lastPreservedUserDataLocation() keeps it.
+     *
+     * Delivery is not guaranteed once the folder is removed: its instance goes with it, usually before the removal ends. The
+     * GUI therefore doesn't use this signal; it reads OCC::FileProviderPreservedData and follows its notifier().
+     */
+    void preservedUserDataLocation(const QString &path);
+
+    /** Freeing up space (setPinState() with OnlineOnly) could not remove count of the downloaded files at or below relFilePath
+     * from this computer. Emitted once the removals of that call ended, which may be after setPinState() returned (also when it
+     * returned false for them). Only from plugins that don't use the sync engine.
+     */
+    void evictionsFailed(const QString &relFilePath, int count);
+
 protected:
     /** Update placeholder metadata during discovery.
      *
@@ -304,6 +400,13 @@ public:
 
     /// Return the best available VFS mode.
     Vfs::Mode bestAvailableVfsMode() const;
+
+    /** Return the VFS mode to offer when a new folder is created.
+     *
+     * Unlike bestAvailableVfsMode() this also considers MacFileProvider, which
+     * can't be switched to in place and must only be chosen when a folder is created.
+     */
+    Vfs::Mode preferredVfsModeForNewFolders() const;
 
     /// Create a VFS instance for the mode, returns nullptr on failure.
     Vfs *createVfsFromPlugin(Vfs::Mode mode, QObject *parent) const;

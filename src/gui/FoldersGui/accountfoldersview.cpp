@@ -16,6 +16,7 @@
 
 #include <QApplication>
 #include <QFocusEvent>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -74,9 +75,46 @@ void AccountFoldersView::buildView()
     _addFolderButton->setObjectName("addFolderSyncButton");
     _addFolderButton->setFocusPolicy(Qt::StrongFocus);
     connect(_addFolderButton, &QPushButton::clicked, this, &AccountFoldersView::addFolderTriggered);
+
+    // the text is set by the controller, when the switch is offered
+    _virtualFilesSwitchButton = new QPushButton(this);
+    _virtualFilesSwitchButton->setObjectName("virtualFilesSwitchButton");
+    _virtualFilesSwitchButton->setFocusPolicy(Qt::StrongFocus);
+    _virtualFilesSwitchButton->setVisible(false);
+    connect(_virtualFilesSwitchButton, &QPushButton::clicked, this, &AccountFoldersView::virtualFilesSwitchTriggered);
+
     buttonLineLayout->addStretch(1);
+    buttonLineLayout->addWidget(_virtualFilesSwitchButton, 0, Qt::AlignRight);
     buttonLineLayout->addWidget(_addFolderButton, 0, Qt::AlignRight);
     mainLayout->addLayout(buttonLineLayout);
+
+    // shown by the controller while the account's File Provider is switched off in the system settings
+    auto *notice = new QFrame(this);
+    notice->setObjectName("providerSettingsNotice");
+    notice->setFrameShape(QFrame::StyledPanel);
+    auto *noticeLayout = new QHBoxLayout(notice);
+    auto *noticeLabel = new QLabel(tr("Finder access for this account is switched off in System Settings: its files can't be opened or "
+                                      "synchronized until you switch it on."),
+        notice);
+    noticeLabel->setWordWrap(true);
+    noticeLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    noticeLayout->addWidget(noticeLabel, 1);
+    auto *noticeButton = new QPushButton(tr("Open System Settings"), notice);
+    noticeButton->setObjectName("openProviderSettingsButton");
+    noticeButton->setFocusPolicy(Qt::StrongFocus);
+    connect(noticeButton, &QPushButton::clicked, this, &AccountFoldersView::openProviderSettingsTriggered);
+    noticeLayout->addWidget(noticeButton, 0, Qt::AlignRight | Qt::AlignVCenter);
+    notice->setVisible(false);
+    _providerSettingsNotice = notice;
+    mainLayout->addWidget(notice);
+
+    // filled by the controller: where the system kept unsynced files when File Provider data was removed
+    _preservedDataNotices = new QWidget(this);
+    _preservedDataNotices->setObjectName("preservedDataNotices");
+    auto *preservedLayout = new QVBoxLayout(_preservedDataNotices);
+    preservedLayout->setContentsMargins(0, 0, 0, 0);
+    _preservedDataNotices->setVisible(false);
+    mainLayout->addWidget(_preservedDataNotices);
 
     _treeView = new QTreeView(this);
     _treeView->setObjectName("accountFoldersTreeView");
@@ -263,6 +301,60 @@ void AccountFoldersView::setSyncedFolderCount(int synced, int total)
 void AccountFoldersView::enableAddFolder(bool enableAdd)
 {
     _addFolderButton->setEnabled(enableAdd);
+}
+
+void AccountFoldersView::setVirtualFilesSwitch(const QString &text)
+{
+    _virtualFilesSwitchButton->setText(text);
+    _virtualFilesSwitchButton->setVisible(!text.isEmpty());
+}
+
+void AccountFoldersView::setProviderSettingsNotice(bool visible)
+{
+    _providerSettingsNotice->setVisible(visible);
+}
+
+void AccountFoldersView::setPreservedDataNotices(const QList<PreservedDataNotice> &notices)
+{
+    auto *layout = _preservedDataNotices->layout();
+    // a notice may go while its own button's click is handled (dismissed): later
+    for (auto *old : _preservedDataNotices->findChildren<QFrame *>(QString(), Qt::FindDirectChildrenOnly)) {
+        layout->removeWidget(old);
+        old->hide();
+        old->deleteLater();
+    }
+
+    for (const auto &notice : notices) {
+        auto *frame = new QFrame(_preservedDataNotices);
+        frame->setObjectName("preservedDataNotice");
+        frame->setFrameShape(QFrame::StyledPanel);
+        auto *frameLayout = new QHBoxLayout(frame);
+        auto *label = new QLabel(notice.text, frame);
+        label->setObjectName("preservedDataNoticeLabel");
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        // the user may want to copy the path
+        label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        frameLayout->addWidget(label, 1);
+
+        auto *showButton = new QPushButton(CommonStrings::showInFileBrowser(), frame);
+        showButton->setObjectName("showPreservedDataButton");
+        showButton->setFocusPolicy(Qt::StrongFocus);
+        showButton->setEnabled(notice.pathExists);
+        connect(showButton, &QPushButton::clicked, this, [this, path = notice.path] { Q_EMIT showPreservedDataTriggered(path); });
+        frameLayout->addWidget(showButton, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+        auto *dismissButton = new QPushButton(tr("Dismiss"), frame);
+        dismissButton->setObjectName("dismissPreservedDataButton");
+        dismissButton->setFocusPolicy(Qt::StrongFocus);
+        connect(dismissButton, &QPushButton::clicked, this,
+            [this, accountId = notice.accountId, path = notice.path] { Q_EMIT dismissPreservedDataTriggered(accountId, path); });
+        frameLayout->addWidget(dismissButton, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+        layout->addWidget(frame);
+    }
+    _preservedDataNotices->setVisible(!notices.isEmpty());
 }
 
 void AccountFoldersView::setFolderActions(QList<QAction *> actions)

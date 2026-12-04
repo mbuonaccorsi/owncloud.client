@@ -309,6 +309,8 @@ void PropagateUploadCommon::addChildJob(AbstractNetworkJob *job)
             _childJobs.erase(job);
         },
         Qt::DirectConnection);
+    // a job aborted while it waited in a blocked JobQueue is deleted without finishing
+    connect(job, &QObject::destroyed, this, [job, this] { _childJobs.erase(job); }, Qt::DirectConnection);
 }
 
 QMap<QByteArray, QByteArray> PropagateUploadCommon::headers()
@@ -418,8 +420,15 @@ void PropagateUploadCommon::abortNetworkJobs(
     // perform actions on a copy as aborted jobs will be removed from _childJobs
     const auto children = _childJobs;
     for (auto *job : children) {
+        if (!job->hasReply()) {
+            // waiting in a blocked JobQueue: never sent, so there is nothing to wait for
+            if (mayAbortJob(job)) {
+                job->abort();
+            }
+            continue;
+        }
         auto reply = job->reply();
-        if (!reply || !reply->isRunning())
+        if (!reply->isRunning())
             continue;
 
         (*runningCount)++;

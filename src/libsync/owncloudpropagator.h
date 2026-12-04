@@ -135,7 +135,9 @@ protected:
     OwncloudPropagator *propagator() const;
 
 private:
-    OwncloudPropagator *_propagator;
+    // The jobs are children of the propagator: those left when it is destroyed are deleted by ~QObject,
+    // after its members. The QPointer is null by then, so that they don't touch its _activeJobList.
+    QPointer<OwncloudPropagator> _propagator;
     QString _path;
     JobState _jobState;
 };

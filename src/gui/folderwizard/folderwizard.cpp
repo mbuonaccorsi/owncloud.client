@@ -33,13 +33,37 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QLabel>
 #include <QMessageBox>
 #include <QUrl>
+#include <QVBoxLayout>
 
 
 namespace OCC {
 
 Q_LOGGING_CATEGORY(lcFolderWizard, "gui.folderwizard", QtInfoMsg)
+
+namespace {
+    // shown instead of the spaces when the account's folders use the File Provider and this build can't load it: never complete
+    class FileProviderUnavailablePage : public QWizardPage
+    {
+    public:
+        explicit FileProviderUnavailablePage(QWidget *parent)
+            : QWizardPage(parent)
+        {
+            auto *label = new QLabel(FolderWizard::tr("The folders of this account use the macOS File Provider, which is not available in this "
+                                                      "version of %1. No folder can be added to the account until it is.")
+                                         .arg(Theme::instance()->appNameGUI()),
+                this);
+            label->setWordWrap(true);
+            auto *layout = new QVBoxLayout(this);
+            layout->addWidget(label);
+            layout->addStretch(1);
+        }
+
+        bool isComplete() const override { return false; }
+    };
+}
 
 QString FolderWizardPrivate::formatWarnings(const QStringList &warnings, bool isError)
 {
@@ -80,19 +104,34 @@ QUuid FolderWizardPrivate::uuid() const
 FolderWizardPrivate::FolderWizardPrivate(FolderWizard *q, Account *account)
     : q_ptr(q)
     , _account(account)
-    , _folderWizardSourcePage(new FolderWizardLocalPath(this))
+    , _setup(FolderWizard::setup(VfsPluginManager::instance().preferredVfsModeForNewFolders(), Theme::instance()->forceVirtualFilesOption(),
+          account && FolderMan::instance()->accountUsesFileProvider(account->uuid())))
+    , _folderWizardSourcePage(nullptr)
     , _folderWizardSelectiveSyncPage(nullptr)
 {
+    // mixing classic folders into the account is no way out
+    if (_setup.fileProviderUnavailable) {
+        qCWarning(lcFolderWizard) << "The account's folders use the File Provider, which is not available: no folder can be added";
+        q->setPage(FolderWizard::Page_Space, new FileProviderUnavailablePage(q));
+        return;
+    }
+
     if (_account) {
         _spacesPage = new SpacesPage(account->spacesManager(), q);
         q->setPage(FolderWizard::Page_Space, _spacesPage);
     }
 
-    q->setPage(FolderWizard::Page_Source, _folderWizardSourcePage);
+    // the File Provider presents the Space as a whole in its domain: choosing the Space is all there is to it
+    if (_setup.useFileProvider) {
+        qCInfo(lcFolderWizard) << "The new folder uses the File Provider: no local path and no selective sync";
+    }
 
-    // When VFS is available (currently only with Windows' CFApi), and it is forced on, Spaces are meant to be synced as a whole.
-    const bool showPage = VfsPluginManager::instance().bestAvailableVfsMode() != Vfs::WindowsCfApi || !Theme::instance()->forceVirtualFilesOption();
-    if (showPage) {
+    if (_setup.showLocalPathPage) {
+        _folderWizardSourcePage = new FolderWizardLocalPath(this);
+        q->setPage(FolderWizard::Page_Source, _folderWizardSourcePage);
+    }
+
+    if (_setup.showSelectiveSyncPage) {
         _folderWizardSelectiveSyncPage = new FolderWizardSelectiveSync(_account, this);
         q->setPage(FolderWizard::Page_SelectiveSync, _folderWizardSelectiveSyncPage);
     }
@@ -130,10 +169,13 @@ bool FolderWizardPrivate::useVirtualFiles() const
     // todo: see other todo's related to DC-219. Basically we should simply not allow user to pick a local path that is not supported
     // for vfs if vfs is generally available. "Use virtual files" should not rely on the folder path check at all, as we should
     // block use of unsupported paths from the start (generally via account wizard and folder wizard gui's)
-    const auto mode = VfsPluginManager::instance().bestAvailableVfsMode();
-    const bool useVirtualFiles = (Theme::instance()->forceVirtualFilesOption() && mode == Vfs::WindowsCfApi) || (_folderWizardSelectiveSyncPage && _folderWizardSelectiveSyncPage->useVirtualFiles());
+    // the File Provider has no local path to check
+    if (_setup.useFileProvider)
+        return true;
+    const bool useVirtualFiles = (Theme::instance()->forceVirtualFilesOption() && _setup.localVfsMode != Vfs::Off)
+        || (_folderWizardSelectiveSyncPage && _folderWizardSelectiveSyncPage->useVirtualFiles());
     if (useVirtualFiles) {
-        QString vfsSupported = Vfs::pathSupportDetail(initialLocalPath(), mode);
+        QString vfsSupported = Vfs::pathSupportDetail(initialLocalPath(), _setup.localVfsMode);
         if (!vfsSupported.isEmpty()) {
             auto msg = new QMessageBox(QMessageBox::Warning, FolderWizard::tr("Virtual files are not available for the selected folder"), vfsSupported,
                 QMessageBox::Ok, ocApp()->mainWindow());
@@ -166,6 +208,28 @@ void FolderWizard::sendResult()
 FolderMan::SyncConnectionDescription FolderWizard::result()
 {
     Q_D(FolderWizard);
+    // its only page never completes, so this is a safety net: an empty description, which FolderMan refuses for the account
+    if (d->_setup.fileProviderUnavailable) {
+        qCWarning(lcFolderWizard) << "No result: the account's folders use the File Provider, which is not available";
+        return {};
+    }
+
+    // the files live in the File Provider domain: FolderMan gives the folder its (stub) local path, there is no selective sync
+    if (d->_setup.useFileProvider) {
+        // clang-format off
+        return fileProviderResult({
+            d->davUrl(),
+            d->spaceId(),
+            QString(),
+            d->remotePath(),
+            d->displayName(),
+            true,
+            d->priority(),
+            QSet<QString>{}
+        });
+        // clang-format on
+    }
+
     // DC-219 todo:
     // check this local path to see if it supports vfs if vfs is in play - this check should happen before the wizard is completed,
     //     eg validate whatever page has the user choice of local path

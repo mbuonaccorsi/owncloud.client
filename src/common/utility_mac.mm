@@ -38,6 +38,12 @@ namespace OCC {
 
 void Utility::setupFavLink(const QString &folder)
 {
+    // the tests set this, so they don't add their folders to the user's sidebar
+    if (qEnvironmentVariableIsSet("OWNCLOUD_DISABLE_FAVLINKS")) {
+        qCDebug(lcUtility) << "Not adding a favorite link, OWNCLOUD_DISABLE_FAVLINKS is set:" << folder;
+        return;
+    }
+
     // Finder: Place under "Places"/"Favorites" on the left sidebar
     CFStringRef folderCFStr = CFStringCreateWithCString(nullptr, folder.toUtf8().data(), kCFStringEncodingUTF8);
     QScopeGuard freeFolder([folderCFStr]() { CFRelease(folderCFStr); });

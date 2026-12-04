@@ -39,6 +39,7 @@ set(libsync_SRCS
     syncresult.cpp
     syncoptions.cpp
     theme.cpp
+    tusuploadjob.cpp
     uploaddevice.cpp
 
     creds/credentialmanager.cpp

@@ -21,6 +21,9 @@ void setUpTests()
 
     OCC::Account::setCommonCacheDirectory(QStringLiteral("%1/cache").arg(dir.path()));
 
+    // we don't want to add the test folders to the user's Finder sidebar or GTK bookmarks
+    qputenv("OWNCLOUD_DISABLE_FAVLINKS", "1");
+
     // ensure we have an instance of NetworkInformation
     OCC::NetworkInformation::instance();
 }

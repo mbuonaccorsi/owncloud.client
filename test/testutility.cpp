@@ -5,6 +5,8 @@
 */
 
 #include <QtTest>
+
+#include <memory>
 #include <QTemporaryDir>
 
 #include "filesystem.h"
@@ -12,8 +14,12 @@
 
 #include "common/filesystembase.h"
 #include "common/utility.h"
+#include "common/vfs.h"
 #ifdef Q_OS_WIN
 #include "common/utility_win.h"
+#endif
+#ifdef Q_OS_MACOS
+#include <CoreServices/CoreServices.h>
 #endif
 
 using namespace std::chrono_literals;
@@ -23,6 +29,54 @@ using namespace OCC::Utility;
 namespace OCC {
 OCSYNC_EXPORT extern bool fsCasePreserving_override;
 }
+
+#ifdef Q_OS_MACOS
+namespace {
+// Calls f(list, item, canonical path) for each item of the user's Finder sidebar favorites (read-only).
+template <typename F>
+void forEachFinderFavorite(F &&f)
+{
+    LSSharedFileListRef favorites = LSSharedFileListCreate(nullptr, kLSSharedFileListFavoriteItems, nullptr);
+    if (!favorites) {
+        return;
+    }
+    QScopeGuard freeFavorites([favorites]() { CFRelease(favorites); });
+    UInt32 seed;
+    CFArrayRef snapshot = LSSharedFileListCopySnapshot(favorites, &seed);
+    if (!snapshot) {
+        return;
+    }
+    QScopeGuard freeSnapshot([snapshot]() { CFRelease(snapshot); });
+    for (CFIndex i = 0; i < CFArrayGetCount(snapshot); ++i) {
+        auto item = static_cast<LSSharedFileListItemRef>(const_cast<void *>(CFArrayGetValueAtIndex(snapshot, i)));
+        QString path;
+        if (CFURLRef url = LSSharedFileListItemCopyResolvedURL(item, kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes, nullptr)) {
+            path = QFileInfo(QUrl::fromCFURL(url).toLocalFile()).canonicalFilePath();
+            CFRelease(url);
+        }
+        f(favorites, item, path);
+    }
+}
+
+QStringList finderFavorites()
+{
+    QStringList paths;
+    forEachFinderFavorite([&paths](LSSharedFileListRef, LSSharedFileListItemRef, const QString &path) { paths.append(path); });
+    return paths;
+}
+
+// Removes the favorites of exactly this folder, should a test have added one.
+void removeFinderFavorite(const QString &folder)
+{
+    const QString canonical = QFileInfo(folder).canonicalFilePath();
+    forEachFinderFavorite([&canonical](LSSharedFileListRef favorites, LSSharedFileListItemRef item, const QString &path) {
+        if (!canonical.isEmpty() && path == canonical) {
+            LSSharedFileListItemRemove(favorites, item);
+        }
+    });
+}
+}
+#endif
 
 class TestUtility : public QObject
 {
@@ -346,6 +400,58 @@ private Q_SLOTS:
         QCOMPARE(out.QuadPart, 137930652000000000);
     }
 #endif
+
+    void testVfsModeStrings()
+    {
+        // the strings are stored in users' configs
+        QCOMPARE(enumToString(OCC::Vfs::MacFileProvider), QStringLiteral("macfileprovider"));
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("macfileprovider")), OCC::Vfs::MacFileProvider);
+        // unknown strings (matching is exact) fall back to off
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("nonsense")), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QString()), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("MacFileProvider")), OCC::Vfs::Off);
+        QCOMPARE(OCC::Vfs::modeFromString(QStringLiteral("suffix")), OCC::Vfs::Off);
+    }
+
+    void testSetupFavLinkDisabledInTests()
+    {
+        // the test loader sets it, so no test adds its folders to the user's sidebar or bookmarks
+        QVERIFY(qEnvironmentVariableIsSet("OWNCLOUD_DISABLE_FAVLINKS"));
+
+        auto dir = OCC::TestUtils::createTempDir();
+        QVERIFY(dir.isValid());
+#if defined(Q_OS_MACOS)
+        auto cleanup = qScopeGuard([&dir] { removeFinderFavorite(dir.path()); });
+        setupFavLink(dir.path());
+        QVERIFY(!finderFavorites().contains(QFileInfo(dir.path()).canonicalFilePath()));
+#elif defined(Q_OS_UNIX)
+        QFile bookmarks(QDir::homePath() + QLatin1String("/.config/gtk-3.0/bookmarks"));
+        const QByteArray before = bookmarks.open(QFile::ReadOnly) ? bookmarks.readAll() : QByteArray();
+        bookmarks.close();
+        setupFavLink(dir.path());
+        const QByteArray after = bookmarks.open(QFile::ReadOnly) ? bookmarks.readAll() : QByteArray();
+        QCOMPARE(after, before);
+#else
+        setupFavLink(dir.path());
+#endif
+    }
+
+    void testMacFileProviderPluginAvailability()
+    {
+        // holds in builds with and without the plugin: a plugin that is not built is neither available nor preferred
+        const auto &manager = OCC::VfsPluginManager::instance();
+        const bool available = manager.isVfsPluginAvailable(OCC::Vfs::MacFileProvider);
+#ifndef Q_OS_MACOS
+        QVERIFY(!available);
+#endif
+        std::unique_ptr<OCC::Vfs> vfs(manager.createVfsFromPlugin(OCC::Vfs::MacFileProvider, nullptr));
+        QCOMPARE(bool(vfs), available);
+        if (!available) {
+            QVERIFY(manager.preferredVfsModeForNewFolders() != OCC::Vfs::MacFileProvider);
+        }
+        // the default for existing folders never becomes the File Provider
+        QVERIFY(manager.bestAvailableVfsMode() != OCC::Vfs::MacFileProvider);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestUtility)

@@ -25,7 +25,7 @@ Q_DECLARE_LOGGING_CATEGORY(lcPutJob)
  * @brief The PUTFileJob class
  * @ingroup libsync
  */
-class PUTFileJob : public AbstractNetworkJob
+class OWNCLOUDSYNC_EXPORT PUTFileJob : public AbstractNetworkJob
 {
     Q_OBJECT
 

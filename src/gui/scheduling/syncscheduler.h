@@ -50,6 +50,9 @@ public:
 
     void enqueueFolder(Folder *folder, Priority priority = Priority::Low);
 
+    /// Whether the folder waits in the queue for its sync to start
+    bool isQueued(Folder *folder) const;
+
     void start();
 
     void stop();
@@ -57,6 +60,10 @@ public:
     void setPauseSyncWhenMetered(bool pauseSyncWhenMetered);
 
     void connectSpacesManager(OCC::GraphApi::SpacesManager *spaceMan);
+
+Q_SIGNALS:
+    /// The folder was put in the queue, or already was in it
+    void folderEnqueued(OCC::Folder *folder);
 
 public Q_SLOTS:
 
